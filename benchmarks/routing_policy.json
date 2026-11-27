@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "calibrated": true,
+  "calibrated_at": "2026-11-27T00:00:00Z",
+  "baseline_reference": "sample-baseline",
+  "calibration_thresholds": {
+    "min_completion_rate": 0.8,
+    "min_avg_score": 0.85
+  },
+  "below_threshold_categories": [],
+  "default_route_met_threshold": true,
+  "default_route": {
+    "primary_model": "gemini-3.8-flash-low",
+    "fallback_models": [
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-high",
+      "claude-sonnet-4-6"
+    ],
+    "max_wall_ms": 59721.0,
+    "max_tool_calls": 14,
+    "max_tokens": 43342
+  },
+  "category_routes": {
+    "arch_infra_plan": {
+      "primary_model": "gemini-3.8-flash-low",
+      "fallback_models": [
+        "claude-sonnet-4-6",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high"
+      ],
+      "max_wall_ms": 59721.0,
+      "max_tool_calls": 14,
+      "max_tokens": 43342
+    },
+    "bigquery_sql": {
+      "primary_model": "gemini-4-hydrogen-medium",
+      "fallback_models": [
+        "gemini-4-hydrogen-high",
+        "gemini-3.8-flash-low",
+        "claude-sonnet-4-6"
+      ],
+      "max_wall_ms": 71296.2,
+      "max_tool_calls": 14,
+      "max_tokens": 43342
+    },
+    "python_impl": {
+      "primary_model": "gemini-3.8-flash-low",
+      "fallback_models": [
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "claude-sonnet-4-6"
+      ],
+      "max_wall_ms": 59721.0,
+      "max_tool_calls": 14,
+      "max_tokens": 43342
+    },
+    "repo_investigation": {
+      "primary_model": "gemini-4-hydrogen-medium",
+      "fallback_models": [
+        "gemini-4-hydrogen-high",
+        "gemini-3.8-flash-low",
+        "claude-sonnet-4-6"
+      ],
+      "max_wall_ms": 59721.0,
+      "max_tool_calls": 14,
+      "max_tokens": 43342
+    },
+    "terminal_debugging": {
+      "primary_model": "gemini-3.8-flash-low",
+      "fallback_models": [
+        "claude-sonnet-4-6",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high"
+      ],
+      "max_wall_ms": 59721.0,
+      "max_tool_calls": 14,
+      "max_tokens": 43342
+    }
+  }
+}

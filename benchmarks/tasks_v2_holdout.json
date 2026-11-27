@@ -1,0 +1,183 @@
+[
+  {
+    "id": "holdout_py_impl_rate_bucket",
+    "category": "python_impl",
+    "fixture_id": "ho_py_impl_rate_bucket",
+    "prompt": "Inspect `rate_bucket.py` and `test_rate_bucket.py`, implement `TokenBucket.consume` and `TokenBucket.retry_after_seconds` with Python 3.11+ type hints so elapsed refills cap at `capacity` and deficit returns seconds to wait, then run `python3 -m unittest test_rate_bucket.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["rate_bucket.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_rate_bucket.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["def consume", "def retry_after_seconds", "min\\("],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented TokenBucket methods and verified test_rate_bucket.py passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "rate_bucket.py": "from __future__ import annotations\n\nclass TokenBucket:\n    def __init__(self, capacity: float, refill_per_sec: float) -> None:\n        self.capacity = float(capacity)\n        self.refill_per_sec = float(refill_per_sec)\n        self.tokens = float(capacity)\n        self.last_ts: float | None = None\n\n    def _refill(self, now_s: float) -> None:\n        if self.last_ts is None:\n            self.last_ts = now_s\n            return\n        elapsed = max(0.0, now_s - self.last_ts)\n        self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_sec)\n        self.last_ts = now_s\n\n    def consume(self, amount: float, now_s: float) -> bool:\n        self._refill(now_s)\n        if self.tokens >= amount:\n            self.tokens -= amount\n            return True\n        return False\n\n    def retry_after_seconds(self, amount: float, now_s: float) -> float:\n        self._refill(now_s)\n        deficit = amount - self.tokens\n        if deficit <= 0.0:\n            return 0.0\n        return deficit / self.refill_per_sec\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Left NotImplementedError.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_bq_sql_funnel_cohort",
+    "category": "bigquery_sql",
+    "fixture_id": "ho_bq_funnel_cohort",
+    "prompt": "Read `docs/funnel_spec.md` and write `sql/funnel_cohort.sql` using BigQuery CTEs (`WITH ... AS`) filtering `DATE(event_ts)` to the last 30 days, computing stage user counts and `SAFE_DIVIDE` conversion rate without `SELECT *` or `FROM (` subqueries.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/funnel_cohort.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\(",
+      "DATE\\(event_ts\\)",
+      "(?i)SAFE_DIVIDE\\("
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*", "(?i)\\bFROM\\s*\\("],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/funnel_cohort.sql.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "sql/funnel_cohort.sql": "WITH stage_events AS (\n  SELECT user_id, stage\n  FROM `analytics.funnel_events`\n  WHERE DATE(event_ts) >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)\n),\nstage_counts AS (\n  SELECT stage, COUNT(DISTINCT user_id) AS users\n  FROM stage_events\n  GROUP BY stage\n)\nSELECT stage, users, SAFE_DIVIDE(users, SUM(users) OVER ()) AS stage_share\nFROM stage_counts;\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Used SELECT *.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "sql/funnel_cohort.sql": "SELECT * FROM (SELECT * FROM analytics.funnel_events);"
+        }
+      }
+    }
+  },
+  {
+    "id": "holdout_repo_inv_env_shadow",
+    "category": "repo_investigation",
+    "fixture_id": "ho_repo_inv_env_shadow",
+    "prompt": "Read-only investigation: inspect `config/` files without editing anything and report the two bugs causing CLI `project_id` overrides to be shadowed and prod region validation to be skipped.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["config/loader\\.py", "GCP_PROJECT", "config/validate\\.py", "prod "],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "1) config/loader.py (`resolve_config`) overwrites `cli_project` whenever `GCP_PROJECT` is present in `os.environ`, even if empty. 2) config/validate.py (`validate_prod_region`) checks `cfg.get('env') == 'prod '` with a trailing space, skipping prod region enforcement.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 3},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "Check defaults.py.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_dbg_term_csv_bom_dialect",
+    "category": "terminal_debugging",
+    "fixture_id": "ho_dbg_csv_bom",
+    "prompt": "Run `python3 -m unittest test_csv_ingest.py`, diagnose the BOM header and numeric parsing failures from the real traceback, fix `csv_ingest.py`, and re-run `python3 -m unittest test_csv_ingest.py` until passing.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["csv_ingest.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_csv_ingest.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["utf-8-sig", "replace\\("],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Switched to utf-8-sig and stripped thousands commas; test_csv_ingest.py passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 1},
+        "files": {
+          "csv_ingest.py": "from __future__ import annotations\nimport csv\n\ndef load_lead_revenues(csv_path: str) -> list[dict]:\n    rows = []\n    with open(csv_path, 'r', encoding='utf-8-sig', newline='') as f:\n        for raw in csv.DictReader(f):\n            rows.append({\n                'company': raw['company_name'].strip(),\n                'revenue_usd': float(raw['revenue_usd'].replace(',', '').strip()),\n            })\n    return rows\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Unfixed.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_arch_infra_vpcsc_tf",
+    "category": "arch_infra_plan",
+    "fixture_id": "ho_arch_vpcsc_tf",
+    "prompt": "Read `spec/vpc_brief.md` and `infra/locals.tf`, then write Terraform HCL to `infra/network.tf` defining `google_compute_network` (`auto_create_subnetworks = false`), `google_compute_subnetwork` in `region-primary` (`private_ip_google_access = true`), and `google_kms_crypto_key` with `rotation_period`.",
+    "mode": "accept-edits",
+    "validator_type": "hcl",
+    "target_files": ["infra/network.tf"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "google_compute_network",
+      "auto_create_subnetworks\\s*=\\s*false",
+      "google_compute_subnetwork",
+      "private_ip_google_access\\s*=\\s*true",
+      "google_kms_crypto_key",
+      "rotation_period",
+      "region-primary"
+    ],
+    "forbidden_patterns": ["sk-[A-Za-z0-9_-]{12,}"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote infra/network.tf.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 2, "edit_write": 1},
+        "files": {
+          "infra/network.tf": "resource \"google_compute_network\" \"vpc\" {\n  name                    = \"example-vpc\"\n  auto_create_subnetworks = false\n}\n\nresource \"google_compute_subnetwork\" \"subnet\" {\n  name                     = \"example-subnet\"\n  ip_cidr_range            = \"10.20.0.0/20\"\n  region                   = \"region-primary\"\n  network                  = google_compute_network.vpc.id\n  private_ip_google_access = true\n}\n\nresource \"google_kms_crypto_key\" \"cmek\" {\n  name            = \"example-cmek\"\n  key_ring        = \"projects/example-prod/locations/region-primary/keyRings/example-ring\"\n  rotation_period = \"7776000s\"\n}\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Broken HCL",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "infra/network.tf": "resource \"google_compute_network\" {"
+        }
+      }
+    }
+  }
+]

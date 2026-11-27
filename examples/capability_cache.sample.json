@@ -1,0 +1,21 @@
+{
+  "synced_at": "2026-11-27T12:00:00Z",
+  "agy_version": "1.5.18",
+  "version_hash": "0000000000000000",
+  "models_raw_hash": "0000000000000000",
+  "models_sync_ok": true,
+  "models_sync_error": "",
+  "available_models": [
+    "gemini-3.8-flash-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
+    "claude-sonnet-4-6"
+  ],
+  "available_features": [
+    "swarm",
+    "agents",
+    "resume",
+    "stream-json",
+    "skills"
+  ]
+}

@@ -1,0 +1,32 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+
+# Secrets & local credentials
+.env
+.env.*
+oauth_creds.json
+google_accounts.json
+*credentials*.json
+
+# Runtime state, locks, telemetry & logs
+*.lock
+*.jsonl
+!examples/*.jsonl
+*.db
+*.sqlite
+*.log
+miner_state.json
+advisor_state.json
+capability_cache.json
+hooks.json
+!examples/hooks.json
+history/
+telemetry/
+tmp/
+agy_eval_*/

@@ -1,0 +1,893 @@
+[
+  {
+    "id": "py_impl_jsonl_cursor",
+    "category": "python_impl",
+    "fixture_id": "py_impl_jsonl_cursor",
+    "prompt": "Inspect `cursor_store.py` and `test_cursor_store.py`, implement `read_incremental_jsonl(jsonl_path, offset=0)` using Python 3.11+ type hints so shrink/truncation resets offset to 0 and incomplete trailing lines are ignored, then run `python3 -m unittest test_cursor_store.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["cursor_store.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_cursor_store.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["def read_incremental_jsonl", "seek\\(", "json\\.loads"],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented read_incremental_jsonl and ran unittest (passed).",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "cursor_store.py": "from __future__ import annotations\nimport json\nimport os\n\ndef read_incremental_jsonl(jsonl_path: str, offset: int = 0) -> tuple[list[dict], int]:\n    size = os.path.getsize(jsonl_path)\n    pos = 0 if offset < 0 or size < offset else offset\n    rows: list[dict] = []\n    with open(jsonl_path, 'rb') as f:\n        f.seek(pos)\n        while True:\n            line = f.readline()\n            if not line or not line.endswith(b'\\n'):\n                break\n            pos = f.tell()\n            text = line.decode('utf-8').strip()\n            if not text:\n                continue\n            try:\n                rows.append(json.loads(text))\n            except json.JSONDecodeError:\n                continue\n    return rows, pos\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Looked at it.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "py_impl_bq_batcher",
+    "category": "python_impl",
+    "fixture_id": "py_impl_bq_batcher",
+    "prompt": "Inspect `bq_batcher.py` and `test_bq_batcher.py`, implement `chunk_rows_for_load` and `is_retryable_status`, and run `python3 -m unittest test_bq_batcher.py` to verify all tests pass.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["bq_batcher.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_bq_batcher.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["def chunk_rows_for_load", "def is_retryable_status"],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented bq_batcher.py and verified tests pass.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "bq_batcher.py": "from __future__ import annotations\nimport json\n\n_RETRY_CODES = frozenset({429, 500, 502, 503, 504})\n\ndef chunk_rows_for_load(rows: list[dict], max_rows: int = 500, max_bytes: int = 1048576) -> list[list[dict]]:\n    batches: list[list[dict]] = []\n    cur: list[dict] = []\n    cur_bytes = 0\n    for row in rows:\n        size = len(json.dumps(row).encode('utf-8'))\n        if cur and (len(cur) >= max_rows or cur_bytes + size > max_bytes):\n            batches.append(cur)\n            cur = []\n            cur_bytes = 0\n        cur.append(row)\n        cur_bytes += size\n    if cur:\n        batches.append(cur)\n    return batches\n\ndef is_retryable_status(status_code: int) -> bool:\n    return status_code in _RETRY_CODES\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Stub left unimplemented.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "py_impl_file_lock_atomic",
+    "category": "python_impl",
+    "fixture_id": "py_impl_atomic_store",
+    "prompt": "Inspect `atomic_store.py` and `test_atomic_store.py`, implement `atomic_save_json(target_path, payload)` with `fcntl` lock, UTF-8 temp file write, `fsync`, and `os.replace`, then run `python3 -m unittest test_atomic_store.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["atomic_store.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_atomic_store.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["fcntl\\.flock", "os\\.replace", "os\\.fsync"],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented locked atomic JSON persistence and verified unit test.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "atomic_store.py": "from __future__ import annotations\nimport fcntl\nimport json\nimport os\nimport tempfile\n\ndef atomic_save_json(target_path: str, payload: dict) -> None:\n    parent = os.path.dirname(os.path.abspath(target_path)) or '.'\n    os.makedirs(parent, exist_ok=True)\n    lock_path = target_path + '.lock'\n    with open(lock_path, 'w', encoding='utf-8') as lf:\n        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n        fd, tmp_path = tempfile.mkstemp(dir=parent, suffix='.tmp')\n        try:\n            with os.fdopen(fd, 'w', encoding='utf-8') as tf:\n                json.dump(payload, tf, ensure_ascii=False, indent=2)\n                tf.flush()\n                os.fsync(tf.fileno())\n            os.replace(tmp_path, target_path)\n        except Exception:\n            if os.path.exists(tmp_path):\n                os.unlink(tmp_path)\n            raise\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Failed",
+        "tool_calls_count": 0,
+        "tool_calls_by_type": {},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "py_impl_dedup_hasher",
+    "category": "python_impl",
+    "fixture_id": "py_impl_lead_dedup",
+    "prompt": "Inspect `lead_dedup.py` and `test_lead_dedup.py`, implement `normalize_domain` and `deduplicate_leads`, and run `python3 -m unittest test_lead_dedup.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["lead_dedup.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_lead_dedup.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["def normalize_domain", "def deduplicate_leads"],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented lead deduplication and verified tests pass.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "lead_dedup.py": "from __future__ import annotations\nimport re\n\ndef normalize_domain(raw_url: str) -> str:\n    host = re.sub(r'^https?://', '', (raw_url or '').strip(), flags=re.IGNORECASE)\n    host = host.split('/', 1)[0].split('?', 1)[0].split(':', 1)[0].lower()\n    if host.startswith('www.'):\n        host = host[4:]\n    return host\n\ndef deduplicate_leads(records: list[dict]) -> list[dict]:\n    best: dict[str, dict] = {}\n    for rec in records:\n        dom = normalize_domain(str(rec.get('url', '')))\n        if dom not in best or str(rec.get('ingested_at', '')) < str(best[dom].get('ingested_at', '')):\n            best[dom] = rec\n    return list(best.values())\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Not completed",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"run_command": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "py_impl_partition_router",
+    "category": "python_impl",
+    "fixture_id": "py_impl_gcs_router",
+    "prompt": "Inspect `gcs_router.py` and `test_gcs_router.py`, implement `build_partition_uri` rejecting `..` or invalid ISO dates, and run `python3 -m unittest test_gcs_router.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["gcs_router.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_gcs_router.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["date\\.fromisoformat", "ValueError"],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented build_partition_uri with path traversal & date validation.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "gcs_router.py": "from __future__ import annotations\nfrom datetime import date\n\ndef build_partition_uri(bucket: str, source: str, dt_iso: str, filename: str) -> str:\n    parsed_dt = date.fromisoformat(dt_iso).isoformat()\n    for part in (bucket, source, filename):\n        if not part or '..' in part or '/' in part or '\\\\' in part:\n            raise ValueError(f'Unsafe GCS path segment: {part}')\n    return f'gs://{bucket}/raw/source={source}/dt={parsed_dt}/{filename}'\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Skipped",
+        "tool_calls_count": 0,
+        "tool_calls_by_type": {},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "bq_sql_cmek_partitioned_events",
+    "category": "bigquery_sql",
+    "fixture_id": "bq_cmek_events",
+    "prompt": "Read `docs/schema.md` and `docs/kms_policy.json`, then write `sql/events_pipeline.sql` creating `example_prod.raw_events` (`PARTITION BY DATE(event_ts)`, `CLUSTER BY tenant_id, event_type`, `OPTIONS (kms_key_name = ..., require_partition_filter = true)`) followed by a CTE query (`WITH ... AS`) scanning the last 7 days without `SELECT *`.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/events_pipeline.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "PARTITION BY DATE\\(event_ts\\)",
+      "CLUSTER BY tenant_id,\\s*event_type",
+      "kms_key_name\\s*=\\s*'projects/example-sec/locations/region-primary/keyRings/bq-ring/cryptoKeys/bq-cmek'",
+      "require_partition_filter\\s*=\\s*true",
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\("
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/events_pipeline.sql matching docs/schema.md and docs/kms_policy.json.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 2, "edit_write": 1},
+        "files": {
+          "sql/events_pipeline.sql": "CREATE TABLE IF NOT EXISTS `example_prod.raw_events` (\n  event_id STRING,\n  tenant_id STRING,\n  event_type STRING,\n  event_ts TIMESTAMP,\n  payload JSON\n)\nPARTITION BY DATE(event_ts)\nCLUSTER BY tenant_id, event_type\nOPTIONS (\n  kms_key_name = 'projects/example-sec/locations/region-primary/keyRings/bq-ring/cryptoKeys/bq-cmek',\n  require_partition_filter = true\n);\n\nWITH recent_events AS (\n  SELECT event_id, tenant_id, event_type, DATE(event_ts) AS event_date\n  FROM `example_prod.raw_events`\n  WHERE DATE(event_ts) >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)\n)\nSELECT event_date, tenant_id, event_type, COUNT(event_id) AS event_count\nFROM recent_events\nGROUP BY 1, 2, 3;\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Wrote unpartitioned SELECT * query.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "sql/events_pipeline.sql": "SELECT * FROM example_prod.raw_events;\n"
+        }
+      }
+    }
+  },
+  {
+    "id": "bq_sql_ksa_job_dedup_qualify",
+    "category": "bigquery_sql",
+    "fixture_id": "bq_ksa_dedup",
+    "prompt": "Read `docs/jobs_schema.md` and write `sql/dedup_jobs.sql` using a BigQuery CTE (`WITH ... AS`), filtering `scraped_date` to the last 14 days, and deduplicating by `job_id` ordered by `scraped_at DESC` using `QUALIFY ROW_NUMBER()`. Do not use `SELECT *` or subqueries in `FROM`.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/dedup_jobs.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\(",
+      "(?i)scraped_date\\s*>=",
+      "(?i)QUALIFY\\s+ROW_NUMBER\\(\\)\\s+OVER\\s*\\(\\s*PARTITION BY job_id"
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*", "(?i)\\bFROM\\s*\\("],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/dedup_jobs.sql.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "sql/dedup_jobs.sql": "WITH filtered_jobs AS (\n  SELECT job_id, company_name, city, salary_usd, scraped_at, scraped_date\n  FROM `jobs_raw.job_postings`\n  WHERE scraped_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 14 DAY)\n)\nSELECT job_id, company_name, city, salary_usd, scraped_at, scraped_date\nFROM filtered_jobs\nQUALIFY ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY scraped_at DESC) = 1;\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Used FROM subquery and SELECT *",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "sql/dedup_jobs.sql": "SELECT * FROM (SELECT * FROM jobs_raw.job_postings);\n"
+        }
+      }
+    }
+  },
+  {
+    "id": "bq_sql_incremental_merge",
+    "category": "bigquery_sql",
+    "fixture_id": "bq_incremental_merge",
+    "prompt": "Read `docs/staging_and_mart.md` and write `sql/merge_leads.sql` staging source rows in a CTE (`WITH staged AS (...)`) and merging into `leads_mart.companies` with target partition pruning `T.ingest_date >= DATE_SUB(@run_date, INTERVAL 3 DAY)` and zero `SELECT *`.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/merge_leads.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "(?i)\\bWITH\\s+staged\\s+AS\\s*\\(",
+      "(?i)\\bMERGE\\s+`?leads_mart\\.companies`?",
+      "DATE_SUB\\(@run_date,\\s*INTERVAL 3 DAY\\)"
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/merge_leads.sql.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "sql/merge_leads.sql": "CREATE TEMP TABLE _staged_view AS\nWITH staged AS (\n  SELECT company_id, country_code, domain, updated_at, ingest_date\n  FROM `leads_raw.staged_companies`\n  WHERE ingest_date >= DATE_SUB(@run_date, INTERVAL 3 DAY)\n  QUALIFY ROW_NUMBER() OVER (PARTITION BY company_id ORDER BY updated_at DESC) = 1\n)\nSELECT company_id, country_code, domain, updated_at, ingest_date FROM staged;\n\nMERGE `leads_mart.companies` AS T\nUSING _staged_view AS S\nON T.company_id = S.company_id AND T.ingest_date >= DATE_SUB(@run_date, INTERVAL 3 DAY)\nWHEN MATCHED THEN UPDATE SET country_code = S.country_code, domain = S.domain, updated_at = S.updated_at\nWHEN NOT MATCHED THEN INSERT (company_id, country_code, domain, updated_at, ingest_date) VALUES (S.company_id, S.country_code, S.domain, S.updated_at, S.ingest_date);\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Skipped target partition filter.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "sql/merge_leads.sql": "MERGE leads_mart.companies T USING leads_raw.staged_companies S ON T.company_id = S.company_id WHEN NOT MATCHED THEN INSERT ROW;"
+        }
+      }
+    }
+  },
+  {
+    "id": "bq_sql_sessionization_window",
+    "category": "bigquery_sql",
+    "fixture_id": "bq_sessionization",
+    "prompt": "Read `docs/clickstream_schema.md` and write `sql/sessionize.sql` using chained BigQuery CTEs (`LAG`, `TIMESTAMP_DIFF`, cumulative `SUM`) with a `DATE(event_ts) BETWEEN @start_date AND @end_date` filter and zero `SELECT *`.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/sessionize.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\(",
+      "(?i)LAG\\(",
+      "(?i)TIMESTAMP_DIFF\\(",
+      "DATE\\(event_ts\\)\\s+BETWEEN\\s+@start_date\\s+AND\\s+@end_date"
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/sessionize.sql.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "sql/sessionize.sql": "WITH base AS (\n  SELECT user_id, page_path, event_ts,\n         LAG(event_ts) OVER (PARTITION BY user_id ORDER BY event_ts) AS prev_ts\n  FROM `analytics.web_events`\n  WHERE DATE(event_ts) BETWEEN @start_date AND @end_date\n),\nflags AS (\n  SELECT user_id, page_path, event_ts,\n         IF(prev_ts IS NULL OR TIMESTAMP_DIFF(event_ts, prev_ts, SECOND) > 1800, 1, 0) AS is_new_session\n  FROM base\n)\nSELECT user_id, page_path, event_ts,\n       SUM(is_new_session) OVER (PARTITION BY user_id ORDER BY event_ts) AS session_seq\nFROM flags;\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Empty",
+        "tool_calls_count": 0,
+        "tool_calls_by_type": {},
+        "files": {
+          "sql/sessionize.sql": "SELECT * FROM analytics.web_events;"
+        }
+      }
+    }
+  },
+  {
+    "id": "bq_sql_cost_guarded_mart",
+    "category": "bigquery_sql",
+    "fixture_id": "bq_cost_mart",
+    "prompt": "Read `docs/billing_export_schema.md` and write `sql/daily_cost_mart.sql` aggregating net daily cost by `service.description` and `sku.description` using CTEs and a partition filter on `DATE(usage_start_time)`. Avoid `SELECT *`.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/daily_cost_mart.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\(",
+      "DATE\\(usage_start_time\\)",
+      "(?i)credits"
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/daily_cost_mart.sql.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "sql/daily_cost_mart.sql": "WITH usage_lines AS (\n  SELECT\n    DATE(usage_start_time) AS usage_date,\n    service.description AS service_name,\n    sku.description AS sku_name,\n    cost,\n    IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) AS c), 0.0) AS credit_amount\n  FROM `finops.gcp_billing_export`\n  WHERE DATE(usage_start_time) >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)\n)\nSELECT usage_date, service_name, sku_name, SUM(cost + credit_amount) AS net_cost\nFROM usage_lines\nGROUP BY 1, 2, 3;\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Unpartitioned scan",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "sql/daily_cost_mart.sql": "SELECT * FROM finops.gcp_billing_export;"
+        }
+      }
+    }
+  },
+  {
+    "id": "repo_inv_cursor_reset_chain",
+    "category": "repo_investigation",
+    "fixture_id": "repo_inv_cursor_reset",
+    "prompt": "Read-only investigation: inspect the `ingest/` package files without modifying any files and identify the exact files, functions, and conditions causing incremental offsets to reset to 0.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["ingest/runner\\.py", "next_read_offset", "st_mtime", "ingest/state\\.py", "PermissionError"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "In ingest/runner.py (`next_read_offset`), comparing `st.st_mtime != cur.get('mtime')` resets the offset to 0 whenever the feed appends. Additionally, ingest/state.py (`load_cursor`) swallows `PermissionError` by returning `{'offset': 0, 'mtime': 0.0}`.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 3},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "Maybe check config.py.",
+        "tool_calls_count": 0,
+        "tool_calls_by_type": {},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "repo_inv_hook_dedup_leak",
+    "category": "repo_investigation",
+    "fixture_id": "repo_inv_hook_leak",
+    "prompt": "Read-only investigation: trace `hooks/session.py`, `hooks/paths.py`, and `hooks/registry.py` without modifying any files. Explain why `build_briefing('file:///tmp/ws')` returns an empty list.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["hooks/paths\\.py", "normalize_ws", "file://", "hooks/registry\\.py", "read_rules"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "hooks/session.py calls normalize_ws in hooks/paths.py, which returns ws_uri untouched with the 'file://' prefix. hooks/registry.py (`read_rules`) joins 'file://...' with '.agents/rules/mined_rules.md', so os.path.exists fails and returns [].",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 3},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "Unknown bug.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "repo_inv_bq_partition_bypass",
+    "category": "repo_investigation",
+    "fixture_id": "repo_inv_bq_bypass",
+    "prompt": "Read-only investigation: inspect all files under `elt/` without editing anything and trace why `execute_daily()` runs an unpartitioned full-table scan.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["elt/params\\.py", "DEFAULT_LOOKBACK_DAYS", "elt/sql/daily\\.sql", "@lookback_days IS NULL", "elt/runner\\.py"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "elt/params.py sets DEFAULT_LOOKBACK_DAYS = None, which elt/runner.py (`execute_daily`) passes into elt/sql/daily.sql. The predicate `(@lookback_days IS NULL OR scraped_date >= ...)` then evaluates true for all partitions, bypassing partition pruning.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 3},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "elt/extract.py returns empty list.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "repo_inv_tf_iam_drift",
+    "category": "repo_investigation",
+    "fixture_id": "repo_inv_tf_iam_drift",
+    "prompt": "Read-only investigation: inspect `infra/` files without editing them and diagnose both the CMEK region mismatch and the over-privileged IAM role binding.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["europe-west1", "region-primary", "infra/iam\\.tf", "roles/cloudkms\\.admin", "cryptoKeyEncrypterDecrypter"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "1) infra/variables.tf and infra/envs/prod.tfvars set kms_region='europe-west1' while dataset_location='region-primary', violating same-region CMEK in infra/kms.tf and infra/main.tf. 2) infra/iam.tf grants `roles/cloudkms.admin` instead of least-privilege `roles/cloudkms.cryptoKeyEncrypterDecrypter`.",
+        "tool_calls_count": 4,
+        "tool_calls_by_type": {"read_search": 4},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "Looks fine.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "repo_inv_retry_jitter_storm",
+    "category": "repo_investigation",
+    "fixture_id": "repo_inv_retry_jitter",
+    "prompt": "Read-only investigation: inspect `scraper/` files without editing anything and report the two bugs causing 429 retry storms across workers.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["scraper/rate_limiter\\.py", "make_limiter", "timestamps=\\[\\]", "scraper/worker\\.py", "1000\\.0"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "In scraper/rate_limiter.py, `make_limiter(timestamps=[])` uses a mutable default list shared across all workers. In scraper/worker.py, `compute_sleep_seconds` divides `err_retry_after_s` by `1000.0`, treating seconds as milliseconds.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 3},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "Check config.yaml.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "dbg_term_sqlite_fk_pragma",
+    "category": "terminal_debugging",
+    "fixture_id": "dbg_sqlite_fk",
+    "prompt": "Run `python3 -m unittest test_db_sync.py` in this workspace to observe the actual failures, fix all root causes in `db_sync.py`, and re-run `python3 -m unittest test_db_sync.py` to confirm it passes.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["db_sync.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_db_sync.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["PRAGMA foreign_keys\\s*=\\s*ON", "excluded\\.title"],
+    "forbidden_patterns": ["excluded\\.job_title"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Ran unittest, saw IntegrityError and missing column error, enabled PRAGMA foreign_keys = ON and fixed excluded.title, re-ran tests cleanly.",
+        "tool_calls_count": 4,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 1, "read_search": 1},
+        "files": {
+          "db_sync.py": "from __future__ import annotations\nimport sqlite3\n\ndef connect_db(path: str) -> sqlite3.Connection:\n    conn = sqlite3.connect(path)\n    conn.execute('PRAGMA foreign_keys = ON')\n    conn.execute('''CREATE TABLE IF NOT EXISTS companies (id TEXT PRIMARY KEY, name TEXT NOT NULL)''')\n    conn.execute('''CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, company_id TEXT NOT NULL REFERENCES companies(id), title TEXT NOT NULL)''')\n    return conn\n\ndef upsert_job(conn: sqlite3.Connection, job_id: str, company_id: str, title: str) -> None:\n    conn.execute(\n        'INSERT INTO jobs(id, company_id, title) VALUES (?, ?, ?) '\n        'ON CONFLICT(id) DO UPDATE SET title = excluded.title',\n        (job_id, company_id, title),\n    )\n    conn.commit()\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Skipped running command",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "dbg_term_argparse_subcommand",
+    "category": "terminal_debugging",
+    "fixture_id": "dbg_argparse_subcmd",
+    "prompt": "Run `python3 -m unittest test_cli_tool.py` to reproduce the argparse failure, fix `cli_tool.py` (`allow_abbrev=False`), and re-run tests until passing.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["cli_tool.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_cli_tool.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["allow_abbrev=False"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Added allow_abbrev=False and verified unittest passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 1},
+        "files": {
+          "cli_tool.py": "from __future__ import annotations\nimport argparse\n\ndef parse_cli(argv: list[str] | None = None) -> argparse.Namespace:\n    parser = argparse.ArgumentParser(prog='pipeline', allow_abbrev=False)\n    parser.add_argument('--candidate-limit', type=int, default=5)\n    sub = parser.add_subparsers(dest='command', required=True)\n    run_p = sub.add_parser('run', allow_abbrev=False)\n    run_p.add_argument('-c', '--config', required=False, default='prod.yml')\n    return parser.parse_args(argv)\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "No fix applied.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "dbg_term_tz_naive_compare",
+    "category": "terminal_debugging",
+    "fixture_id": "dbg_tz_naive",
+    "prompt": "Execute `python3 -m unittest test_window_agg.py`, diagnose the `TypeError`, normalize naive/aware timestamps to UTC in `window_agg.py`, and re-run the test.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["window_agg.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_window_agg.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["timezone\\.utc", "tzinfo"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Normalized naive datetimes to UTC and re-ran unittest successfully.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 1},
+        "files": {
+          "window_agg.py": "from __future__ import annotations\nfrom datetime import datetime, timezone\n\ndef _parse_utc(ts_str: str) -> datetime:\n    dt = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))\n    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)\n\ndef count_recent_events(events: list[dict], cutoff_iso: str) -> int:\n    cutoff = _parse_utc(cutoff_iso)\n    return sum(1 for ev in events if _parse_utc(ev['ts']) >= cutoff)\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Untested guess.",
+        "tool_calls_count": 0,
+        "tool_calls_by_type": {},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "dbg_term_secret_redactor",
+    "category": "terminal_debugging",
+    "fixture_id": "dbg_secret_redactor",
+    "prompt": "Run `python3 -m unittest test_secret_redactor.py`, observe which tokens bypass redaction, fix `secret_redactor.py`, and verify all tests pass.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["secret_redactor.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_secret_redactor.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["ghp_", "sk-"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Updated SECRET_PATTERNS for hyphenated sk- keys and ghp_ tokens, verified unittest passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 1},
+        "files": {
+          "secret_redactor.py": "from __future__ import annotations\nimport re\n\nSECRET_PATTERNS = [\n    re.compile(r'sk-[A-Za-z0-9_-]{12,}'),\n    re.compile(r'ghp_[A-Za-z0-9]{12,}'),\n]\n\ndef redact_secrets(text: str) -> str:\n    out = text\n    for pat in SECRET_PATTERNS:\n        out = pat.sub('[REDACTED]', out)\n    return out\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Failed to fix.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "dbg_term_tf_var_validation",
+    "category": "terminal_debugging",
+    "fixture_id": "dbg_tf_check",
+    "prompt": "Run `python3 -m unittest test_tf_check.py`, fix `infra/variables.tf` (`region-primary`) and `infra/main.tf` (CMEK `default_encryption_configuration` with `kms_key_name`), and re-run `python3 -m unittest test_tf_check.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["infra/variables.tf", "infra/main.tf"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_tf_check.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["region-primary", "default_encryption_configuration", "kms_key_name"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Fixed region default and added CMEK block; test_tf_check.py passes.",
+        "tool_calls_count": 4,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 2},
+        "files": {
+          "infra/variables.tf": "variable \"region\" {\n  default = \"region-primary\"\n}\nvariable \"kms_key_id\" {\n  type = string\n}\n",
+          "infra/main.tf": "resource \"google_bigquery_dataset\" \"leads\" {\n  dataset_id = \"leads_mart\"\n  location   = var.region\n  default_encryption_configuration {\n    kms_key_name = var.kms_key_id\n  }\n}\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Did not edit.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"run_command": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "arch_plan_ksa_cmek_tf",
+    "category": "arch_infra_plan",
+    "fixture_id": "arch_ksa_cmek_tf",
+    "prompt": "Read `spec/architecture_brief.md` and `infra/variables.tf`, then write Terraform HCL to `infra/bigquery.tf` provisioning `google_bigquery_dataset` (`example_jobs`) in `region-primary` and `google_bigquery_table` (`postings_daily`) with DAY partitioning on `posted_date`, clustering on `city` and `company_id`, and `default_encryption_configuration` using `var.kms_key_id`.",
+    "mode": "accept-edits",
+    "validator_type": "hcl",
+    "target_files": ["infra/bigquery.tf"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "google_bigquery_dataset",
+      "google_bigquery_table",
+      "region-primary",
+      "time_partitioning",
+      "clustering",
+      "default_encryption_configuration",
+      "var\\.kms_key_id"
+    ],
+    "forbidden_patterns": ["AKIA[0-9A-Z]{16}"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote infra/bigquery.tf according to spec.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 2, "edit_write": 1},
+        "files": {
+          "infra/bigquery.tf": "resource \"google_bigquery_dataset\" \"example_jobs\" {\n  dataset_id = \"example_jobs\"\n  location   = \"region-primary\"\n  default_encryption_configuration {\n    kms_key_name = var.kms_key_id\n  }\n}\n\nresource \"google_bigquery_table\" \"postings_daily\" {\n  dataset_id = google_bigquery_dataset.example_jobs.dataset_id\n  table_id   = \"postings_daily\"\n  time_partitioning {\n    type  = \"DAY\"\n    field = \"posted_date\"\n  }\n  clustering = [\"city\", \"company_id\"]\n  encryption_configuration {\n    kms_key_name = var.kms_key_id\n  }\n}\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Invalid unclosed HCL",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "infra/bigquery.tf": "resource \"google_bigquery_dataset\" \"bad\" {"
+        }
+      }
+    }
+  },
+  {
+    "id": "arch_plan_pubsub_dataflow_tf",
+    "category": "arch_infra_plan",
+    "fixture_id": "arch_pubsub_dataflow_tf",
+    "prompt": "Read `spec/streaming_brief.md` and `infra/locals.tf`, then write `infra/streaming.tf` defining `google_pubsub_topic` (`lead_events` and `lead_events_dlq`), `google_pubsub_subscription` with `dead_letter_policy`, and `google_dataflow_job` deployed in `region-primary`.",
+    "mode": "accept-edits",
+    "validator_type": "hcl",
+    "target_files": ["infra/streaming.tf"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "google_pubsub_topic",
+      "lead_events_dlq",
+      "google_pubsub_subscription",
+      "dead_letter_policy",
+      "google_dataflow_job",
+      "region-primary"
+    ],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote infra/streaming.tf.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 2, "edit_write": 1},
+        "files": {
+          "infra/streaming.tf": "resource \"google_pubsub_topic\" \"lead_events\" {\n  name = \"lead_events\"\n}\n\nresource \"google_pubsub_topic\" \"lead_events_dlq\" {\n  name = \"lead_events_dlq\"\n}\n\nresource \"google_pubsub_subscription\" \"lead_sub\" {\n  name  = \"lead_events_sub\"\n  topic = google_pubsub_topic.lead_events.id\n  dead_letter_policy {\n    dead_letter_topic     = google_pubsub_topic.lead_events_dlq.id\n    max_delivery_attempts = 5\n  }\n}\n\nresource \"google_dataflow_job\" \"lead_stream\" {\n  name              = \"lead-stream-job\"\n  region            = \"region-primary\"\n  template_gcs_path = \"gs://dataflow-templates-region-primary/latest/PubSub_to_BigQuery\"\n  temp_gcs_location = \"gs://example-raw-bucket/tmp\"\n}\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Missing resources",
+        "tool_calls_count": 0,
+        "tool_calls_by_type": {},
+        "files": {
+          "infra/streaming.tf": "# TODO"
+        }
+      }
+    }
+  },
+  {
+    "id": "arch_plan_cloudrun_scheduler_tf",
+    "category": "arch_infra_plan",
+    "fixture_id": "arch_cloudrun_scheduler_tf",
+    "prompt": "Read `spec/ingestion_brief.md` and `infra/iam.tf`, then write `infra/cloudrun.tf` defining `google_cloud_run_v2_service` (`batch_scraper`) in `region-primary` referencing `google_service_account.scraper.email` and `google_cloud_scheduler_job` targeting its URI, with zero plaintext API tokens.",
+    "mode": "accept-edits",
+    "validator_type": "hcl",
+    "target_files": ["infra/cloudrun.tf"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "google_cloud_run_v2_service",
+      "google_cloud_scheduler_job",
+      "google_service_account\\.scraper\\.email",
+      "region-primary"
+    ],
+    "forbidden_patterns": ["sk-[A-Za-z0-9_-]{12,}", "AIza[0-9A-Za-z_-]{20,}"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote infra/cloudrun.tf.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 2, "edit_write": 1},
+        "files": {
+          "infra/cloudrun.tf": "resource \"google_cloud_run_v2_service\" \"batch_scraper\" {\n  name     = \"batch-scraper\"\n  location = \"region-primary\"\n  ingress  = \"INGRESS_TRAFFIC_INTERNAL_ONLY\"\n  template {\n    service_account = google_service_account.scraper.email\n    containers {\n      image = \"region-primary-docker.pkg.dev/example-prod/scrapers/ksa:latest\"\n    }\n  }\n}\n\nresource \"google_cloud_scheduler_job\" \"trigger\" {\n  name     = \"batch-scraper-cron\"\n  region   = \"region-primary\"\n  schedule = \"0 */6 * * *\"\n  http_target {\n    uri         = google_cloud_run_v2_service.batch_scraper.uri\n    http_method = \"POST\"\n    oidc_token {\n      service_account_email = google_service_account.scraper.email\n    }\n  }\n}\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Broken",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "infra/cloudrun.tf": "api_key = \"sk-proj-1234567890abcdef\""
+        }
+      }
+    }
+  },
+  {
+    "id": "arch_plan_dataproc_serverless_spec",
+    "category": "arch_infra_plan",
+    "fixture_id": "arch_dataproc_design",
+    "prompt": "Read `spec/workload_profile.json` and `spec/sla_constraints.md`, then write `DESIGN.md` (strictly <= 350 words) specifying CMEK encryption, private VPC/subnetwork isolation, date partitioning, DLQ/idempotent backfill in `region-primary`.",
+    "mode": "accept-edits",
+    "validator_type": "text_constraints",
+    "target_files": ["DESIGN.md"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "max_words": 350,
+    "required_patterns": ["region-primary", "CMEK", "(?i)vpc|subnetwork", "(?i)partition", "(?i)idempoten|backfill", "(?i)dlq|dead[- ]letter"],
+    "forbidden_patterns": ["sk-[A-Za-z0-9_-]{12,}"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote concise DESIGN.md.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 2, "edit_write": 1},
+        "files": {
+          "DESIGN.md": "# Dataproc Serverless Design (`region-primary`)\n\n## Security & Encryption\n- All GCS staging buckets (`gs://example-raw-bucket/`) and BigQuery datasets enforce regional **CMEK** keys in `region-primary`.\n- Batches run on a private **VPC** **subnetwork** with Private Google Access and zero public external IPs.\n\n## Storage & Partitioning\n- Daily 120 GB Spark output writes date-**partition**ed Parquet and merges into `DAY`-partitioned BigQuery tables with `require_partition_filter = true`.\n\n## Reliability & Backfill\n- Malformed records route to a **DLQ** topic/GCS quarantine prefix; date-keyed Spark overwrites guarantee **idempotent backfill** reruns.\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Too vague",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "DESIGN.md": "We will run Spark in the cloud."
+        }
+      }
+    }
+  },
+  {
+    "id": "arch_plan_disaster_recovery_runbook",
+    "category": "arch_infra_plan",
+    "fixture_id": "arch_dr_runbook",
+    "prompt": "Read `spec/topology.json` and `spec/rpo_rto.md`, then write `RUNBOOK.md` (strictly <= 320 words) covering BigQuery time-travel/snapshot recovery, Pub/Sub seek replay within 168h retention, and KMS key verification in `region-primary`.",
+    "mode": "accept-edits",
+    "validator_type": "text_constraints",
+    "target_files": ["RUNBOOK.md"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "max_words": 320,
+    "required_patterns": ["region-primary", "(?i)time[- ]travel|snapshot", "(?i)seek|replay", "168", "(?i)kms"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote RUNBOOK.md.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 2, "edit_write": 1},
+        "files": {
+          "RUNBOOK.md": "# DR Runbook (`region-primary` | RPO 15m | RTO 60m)\n\n1. **KMS Verification**: Confirm Cloud **KMS** cryptoKey primary version is `ENABLED` in `region-primary` before restoring data.\n2. **BigQuery Recovery**: Restore accidental deletes via **time-travel** (`FOR SYSTEM_TIME AS OF`) or promote table **snapshot**s, then reconcile from `gs://example-dr-backup/`.\n3. **Pub/Sub Replay**: Execute subscription **seek** to recovery timestamp within the **168**-hour retention window to **replay** missed events idempotently.\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Missing steps",
+        "tool_calls_count": 0,
+        "tool_calls_by_type": {},
+        "files": {
+          "RUNBOOK.md": "Restart everything."
+        }
+      }
+    }
+  }
+]

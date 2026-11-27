@@ -1,0 +1,4 @@
+{"ts": "2026-11-27T12:00:00Z", "hook": "SessionStart", "workspace": "workspace-alpha", "duration_ms": 14.2, "ok": true, "pending_count": 1, "timed_out": false, "rules_delivery_mode": "frontmatter_always_on"}
+{"ts": "2026-11-27T12:01:05Z", "hook": "PreToolUse", "workspace": "workspace-alpha", "duration_ms": 3.1, "ok": true, "decision": "allow", "rule_id": "allow_readonly_util"}
+{"ts": "2026-11-27T12:01:40Z", "hook": "PreToolUse", "workspace": "workspace-alpha", "duration_ms": 2.9, "ok": true, "decision": "ask", "rule_id": "deny_shell_meta"}
+{"ts": "2026-11-27T12:02:30Z", "hook": "Stop", "workspace": "workspace-alpha", "duration_ms": 48.6, "ok": true, "staged_count": 1, "timed_out": false, "bad_lines": 0}

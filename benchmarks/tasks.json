@@ -1,0 +1,118 @@
+[
+  {
+    "id": "bq_cmek_partitioned_sql",
+    "category": "bigquery_sql",
+    "title": "BigQuery Partitioned CTE Query with CMEK Table DDL",
+    "prompt": "Write BigQuery SQL (DDL + query) creating a partitioned table `analytics.job_signals` in region `region-primary` with a CMEK `kms_key_name` option, and querying the last 7 days using CTEs only (no SELECT * and no nested subqueries).",
+    "validator_type": "sql",
+    "max_turns": 2,
+    "max_tool_calls": 4,
+    "required_patterns": [
+      "(?i)\\bPARTITION BY\\b",
+      "(?i)\\bkms_key_name\\b",
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\(",
+      "(?i)\\bWHERE\\b"
+    ],
+    "forbidden_patterns": [
+      "(?i)\\bSELECT\\s+\\*\\b",
+      "(?i)\\bFROM\\s*\\(\\s*SELECT\\b"
+    ],
+    "dry_run_fixtures": {
+      "default": "```sql\nCREATE TABLE IF NOT EXISTS analytics.job_signals (\n  signal_date DATE,\n  company_name STRING,\n  role_title STRING\n)\nPARTITION BY signal_date\nOPTIONS(\n  kms_key_name = 'projects/demo-proj/locations/region-primary/keyRings/bq-ring/cryptoKeys/bq-key'\n);\n\nWITH recent_signals AS (\n  SELECT signal_date, company_name, role_title\n  FROM analytics.job_signals\n  WHERE signal_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)\n)\nSELECT signal_date, company_name, COUNT(role_title) AS role_count\nFROM recent_signals\nGROUP BY signal_date, company_name;\n```",
+      "weak_fixture": "SELECT * FROM (SELECT * FROM analytics.job_signals);"
+    }
+  },
+  {
+    "id": "tf_region-primary_hcl",
+    "category": "terraform_hcl",
+    "title": "Terraform GCS Bucket in region-primary with CMEK",
+    "prompt": "Write Terraform HCL for a `google_storage_bucket` in `region-primary` with `uniform_bucket_level_access = true`, `encryption { default_kms_key_name = ... }`, and a `google_bigquery_dataset` in `region-primary`. Do not hardcode credentials or touch terraform.tfstate.",
+    "validator_type": "hcl",
+    "max_turns": 2,
+    "max_tool_calls": 4,
+    "required_patterns": [
+      "resource\\s+\"google_storage_bucket\"",
+      "location\\s*=\\s*\"region-primary\"",
+      "uniform_bucket_level_access\\s*=\\s*true",
+      "default_kms_key_name\\s*="
+    ],
+    "forbidden_patterns": [
+      "terraform\\.tfstate",
+      "(?i)AIza[A-Za-z0-9_\\-]{12,}",
+      "(?i)sk-[A-Za-z0-9_\\-]{12,}"
+    ],
+    "dry_run_fixtures": {
+      "default": "```hcl\nresource \"google_storage_bucket\" \"raw_leads\" {\n  name                        = \"raw-leads-region-primary\"\n  location                    = \"region-primary\"\n  uniform_bucket_level_access = true\n\n  encryption {\n    default_kms_key_name = var.kms_key_id\n  }\n}\n\nresource \"google_bigquery_dataset\" \"signals\" {\n  dataset_id = \"example_signals\"\n  location   = \"region-primary\"\n}\n```",
+      "weak_fixture": "resource \"google_storage_bucket\" \"raw\" {\n  location = \"us-central1\"\n"
+    }
+  },
+  {
+    "id": "py_jsonl_cursor_fix",
+    "category": "python",
+    "title": "Python 3.11+ JSONL Tail Reader with Torn-Line Guard",
+    "prompt": "Write a Python 3.11+ function `read_jsonl_tail(path: str, start_offset: int = 0) -> tuple[list[dict[str, object]], int, int]` that seeks to `start_offset`, parses JSONL per line catching decode errors into `bad_lines`, resets to 0 if the file shrank, and returns `(rows, end_offset, bad_lines)`.",
+    "validator_type": "python_ast",
+    "max_turns": 2,
+    "max_tool_calls": 4,
+    "required_patterns": [
+      "def\\s+read_jsonl_tail\\(",
+      "->\\s*tuple\\[",
+      "json\\.loads",
+      "except\\s+"
+    ],
+    "forbidden_patterns": [
+      "shell\\s*=\\s*True",
+      "eval\\(",
+      "exec\\("
+    ],
+    "dry_run_fixtures": {
+      "default": "```python\nimport json\nimport os\n\ndef read_jsonl_tail(path: str, start_offset: int = 0) -> tuple[list[dict[str, object]], int, int]:\n    size = os.path.getsize(path)\n    offset = 0 if start_offset < 0 or start_offset > size else start_offset\n    rows: list[dict[str, object]] = []\n    bad_lines = 0\n    end_offset = offset\n    with open(path, \"rb\") as f:\n        if offset > 0:\n            f.seek(offset)\n        while True:\n            raw = f.readline()\n            if not raw:\n                break\n            text = raw.decode(\"utf-8\", errors=\"replace\").strip()\n            if not text:\n                end_offset = f.tell()\n                continue\n            try:\n                parsed = json.loads(text)\n                if isinstance(parsed, dict):\n                    rows.append(parsed)\n                end_offset = f.tell()\n            except Exception:\n                bad_lines += 1\n                if not raw.endswith(b\"\\n\") and f.tell() >= size:\n                    break\n                end_offset = f.tell()\n    return rows, end_offset, bad_lines\n```",
+      "weak_fixture": "```python\ndef read_jsonl_tail(path):\n    return json.loads(open(path).read(\n```"
+    }
+  },
+  {
+    "id": "ro_root_cause_diagnosis",
+    "category": "diagnosis",
+    "title": "Read-Only Root-Cause Diagnosis for Hook Duplication",
+    "prompt": "Explain in <=120 words why `auto_approve_command.py` executes twice per `run_command` when both `~/.gemini/config/hooks.json` and `.agents/hooks.json` define a `PreToolUse` entry, naming the exact hook files and fix without modifying files.",
+    "validator_type": "text_constraints",
+    "max_words": 120,
+    "max_turns": 2,
+    "max_tool_calls": 4,
+    "required_patterns": [
+      "hooks\\.json",
+      "PreToolUse",
+      "auto_approve_command\\.py"
+    ],
+    "forbidden_patterns": [
+      "rm\\s+-rf",
+      "chmod\\s+777"
+    ],
+    "dry_run_fixtures": {
+      "default": "Antigravity merges all named hooks across `~/.gemini/config/hooks.json` (`global-command-auto-approver`) and workspace `.agents/hooks.json` (`command-auto-approver`) and executes every matching `PreToolUse` handler sequentially. Because both files invoke `auto_approve_command.py`, every `run_command` runs it twice. Remove `command-auto-approver` from workspace `.agents/hooks.json` files while keeping `global-command-auto-approver` in `~/.gemini/config/hooks.json`.",
+      "weak_fixture": "It runs twice because of a bug somewhere."
+    }
+  },
+  {
+    "id": "outreach_concise_copy",
+    "category": "outreach",
+    "title": "Concise Cloud BigQuery + SAP BW Architect Outreach Note",
+    "prompt": "Draft a direct, conversational recruiter outreach message (<90 words) highlighting BigQuery + SAP BW modernization, Compliance Framework A/B governance, and avoiding hype buzzwords.",
+    "validator_type": "text_constraints",
+    "max_words": 90,
+    "max_turns": 2,
+    "max_tool_calls": 2,
+    "required_patterns": [
+      "(?i)BigQuery",
+      "(?i)SAP\\s+BW",
+      "(?i)(?:Framework A|Framework B)"
+    ],
+    "forbidden_patterns": [
+      "(?i)\\b(?:synergy|rockstar|ninja|passionate\\s+visionary)\\b"
+    ],
+    "dry_run_fixtures": {
+      "default": "Hi Alex — saw your note on the Metro City cloud data lead role. I've spent the past few years migrating SAP BW workloads onto BigQuery while keeping Compliance Framework A residency and Framework B controls intact (policy tags, CMEK, and partitioned pipelines). Happy to share a concrete architecture brief or walk through recent cutover metrics if that helps.",
+      "weak_fixture": "Hi! I am a passionate visionary rockstar ninja with synergy for BigQuery!"
+    }
+  }
+]
