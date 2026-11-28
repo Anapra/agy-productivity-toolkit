@@ -9,14 +9,52 @@ description = "AGY Engineering Productivity & Human-Supervised Continuous Improv
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
+authors = [
+  { name = "Anand Prakash" },
+]
+keywords = [
+  "ai-agents",
+  "ai-coding-assistant",
+  "antigravity",
+  "gemini-cli",
+  "llm-evaluation",
+  "model-routing",
+  "prompt-engineering",
+  "developer-productivity",
+  "devtools",
+  "continuous-improvement",
+  "agent-memory",
+  "human-in-the-loop",
+  "telemetry",
+  "cli-automation",
+  "benchmarking",
+  "ai-safety",
+  "llmops",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/Anapra/agy-productivity-toolkit"
+Repository = "https://github.com/Anapra/agy-productivity-toolkit"
+Issues = "https://github.com/Anapra/agy-productivity-toolkit/issues"
+Documentation = "https://github.com/Anapra/agy-productivity-toolkit#readme"
+
 [project.scripts]
-agy-routed = "agy_toolkit.agy_routed:main"
 agy-promote = "agy_toolkit.promote_candidate:main"
-agy-quality = "agy_toolkit.learning_quality_report:main"
 agy-advisor = "agy_toolkit.efficiency_advisor:main"
+agy-quality-report = "agy_toolkit.learning_quality_report:main"
 agy-eval-models = "agy_toolkit.eval_models:main"
+agy-routed = "agy_toolkit.agy_routed:main"
 agy-latency = "agy_toolkit.hook_latency_report:main"
 
 [tool.setuptools.packages.find]

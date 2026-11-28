@@ -1,5 +1,7 @@
 """AGY Engineering Productivity & Continuous Improvement Toolkit (Stdlib-Only)."""
 
+__version__ = "0.2.0"
+
 from agy_toolkit.config import (
     BENCHMARKS_DIR,
     PACKAGE_DIR,
@@ -11,6 +13,7 @@ from agy_toolkit.config import (
 )
 
 __all__ = [
+    "__version__",
     "BENCHMARKS_DIR",
     "PACKAGE_DIR",
     "REPO_ROOT",

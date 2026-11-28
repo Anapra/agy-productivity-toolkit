@@ -2,6 +2,12 @@
 
 *An AI workflow that observes, learns, improves, and executes—with a human in control.*
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-06b6d4?style=flat-square&logo=python&logoColor=white)](#08--quickstart--90-second-demo)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20(Stdlib%20Only)-2dd4bf?style=flat-square)](#05--what-makes-it-different)
+[![CI](https://github.com/Anapra/agy-productivity-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anapra/agy-productivity-toolkit/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-30363d?style=flat-square)](LICENSE)
+[![Built for Antigravity](https://img.shields.io/badge/Agent%20Runtime-Antigravity%20(agy)-161b22?style=flat-square)](#03--how-my-system-works)
+
 > **From AI-assisted coding to an AI engineering workflow:**
 > *"I built an AI engineering workflow that learns from my work, removes repetitive friction, and improves how AI executes tasks—while keeping me in control."*
 

@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run V2 25-task benchmark dry-run
+        run: python3 agy_toolkit/eval_models.py --dry-run
+
+      - name: Run 5-task holdout benchmark dry-run
+        run: python3 agy_toolkit/eval_models.py --tasks-file benchmarks/tasks_v2_holdout.json --dry-run
+
+      - name: Execute 90-second demo workflow
+        run: bash examples/run_demo.sh
+
+      - name: Zero-leak personal identifier audit
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          parts = [
+              "in" "prows",
+              "jobs-" "ksa",
+              "qatar-" "oman",
+              "mena-" "jobs",
+              "me-" "central",
+              "ad" "cb",
+              "aram" "co",
+              "sa" "ma",
+              "pd" "pl",
+              "gs://" "mena",
+          ]
+          pat = re.compile("|".join(parts), re.IGNORECASE)
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file() or any(x in {".git", "__pycache__"} for x in p.parts):
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for i, line in enumerate(txt.splitlines(), 1):
+                  if pat.search(line):
+                      hits.append(f"{p}:{i}")
+          if hits:
+              print("Leak matches found:\n" + "\n".join(hits))
+              sys.exit(1)
+          print("CLEAN_ZERO_LEAKS")
+          PY
