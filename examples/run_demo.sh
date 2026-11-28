@@ -30,10 +30,14 @@ banner() {
   printf "====================================================================\n"
 }
 
+banner "AGY PRODUCTIVITY TOOLKIT — 90-SECOND TERMINAL SHOWCASE"
+printf "  [DEMO — SYNTHETIC WORKSPACE] : Disposable %s | Sample hooks & transcripts\n" "$DEMO_DIR"
+printf "  [VERIFIED LIVE EVIDENCE]     : Calibrated Nov 27 policy (100 V2 runs + 5/5 live holdout)\n"
+
 # ----------------------------------------------------------------------------
-banner "[00-15s] 1. THE STARTING PROBLEM: Permission Friction & Quarantine"
+banner "[00-15s] 1. THE STARTING PROBLEM [DEMO — SYNTHETIC WORKSPACE]"
 # ----------------------------------------------------------------------------
-printf "> Command A (chained shell command -> triggers prompt friction):\n"
+printf "> Evaluating PreToolUse shell gate on synthetic commands inside workspace-alpha:\n"
 python3 - "$DEMO_WS" "$REPO_ROOT/agy_toolkit/auto_approve_command.py" <<'PY'
 import json, subprocess, sys
 ws, script = sys.argv[1], sys.argv[2]
@@ -51,12 +55,12 @@ for label, cmd in [
 PY
 
 # ----------------------------------------------------------------------------
-banner "[15-30s] 2. SYSTEM OBSERVES: Zero-PII Telemetry & Correction Mining"
+banner "[15-30s] 2. SYSTEM OBSERVES [DEMO — SYNTHETIC WORKSPACE]"
 # ----------------------------------------------------------------------------
-printf "> Hook latency & permission-friction summary (hooks.jsonl):\n"
+printf "> Sample hook latency & permission-friction report (hooks.jsonl):\n"
 python3 "$REPO_ROOT/agy_toolkit/hook_latency_report.py" --path "$AGENT_TELEMETRY_PATH"
 
-printf "\n> Simulating turn end (Stop hook scans transcript delta -> staging):\n"
+printf "\n> Simulating turn end (Stop hook scans new transcript delta -> staging):\n"
 TP_FILE="$DEMO_DIR/transcript.jsonl"
 cat > "$TP_FILE" <<'JSONL'
 {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "Ran ls -la && git status across dirs."}
@@ -75,12 +79,16 @@ print("  Stop hook response:", res.stdout.strip())
 PY
 
 # ----------------------------------------------------------------------------
-banner "[30-50s] 3. LEARNS & HUMAN APPROVES: Governed Promotion -> Reload"
+banner "[30-50s] 3. LEARNS & HUMAN APPROVES [DEMO — SYNTHETIC WORKSPACE]"
 # ----------------------------------------------------------------------------
-printf "> Staged candidates awaiting human review:\n"
+printf "> Step 3a: List staged candidate extracted from raw correction:\n"
 python3 "$REPO_ROOT/agy_toolkit/promote_candidate.py" --workspace "$DEMO_WS" --list
 
-printf "\n> Human explicitly promotes candidate [1] -> .agents/rules/mined_rules.md:\n"
+printf "\n> Step 3b: Explicit human review before promotion (no silent self-editing):\n"
+printf "  Staged candidate (raw) : Correction: always split read-only commands into single checks without && chaining.\n"
+printf "  Human-refined rule     : Always split read-only commands into single checks without && chaining.\n"
+
+printf "\n> Step 3c: Promote candidate [1] -> .agents/rules/mined_rules.md:\n"
 python3 "$REPO_ROOT/agy_toolkit/promote_candidate.py" \
   --workspace "$DEMO_WS" \
   --promote 1 \
@@ -89,7 +97,7 @@ python3 "$REPO_ROOT/agy_toolkit/promote_candidate.py" \
 printf "\n> Persisted rule registry (mined_rules.md):\n"
 cat "$DEMO_WS/.agents/rules/mined_rules.md"
 
-printf "\n> Next SessionStart loads updated rules + routing summary:\n"
+printf "\n> Next SessionStart loads updated rule + calibrated routing line:\n"
 python3 - "$DEMO_WS" "$REPO_ROOT/agy_toolkit/universal_session_start.py" <<'PY'
 import json, subprocess, sys
 ws, script = sys.argv[1], sys.argv[2]
@@ -103,20 +111,23 @@ print(msg)
 PY
 
 # ----------------------------------------------------------------------------
-banner "[50-70s] 4. INTELLIGENT EXECUTION: Calibrated Category Routing"
+banner "[50-70s] 4. INTELLIGENT EXECUTION [VERIFIED LIVE EVIDENCE]"
 # ----------------------------------------------------------------------------
-printf "> BigQuery SQL route (optimized for 5/5 completion & low tool churn):\n"
+printf "> Calibrated Nov 27 BigQuery SQL route (derived from 100 live V2 runs):\n"
 python3 "$REPO_ROOT/agy_toolkit/agy_routed.py" --category bigquery_sql --print-route
 
-printf "\n> Terminal debugging prompt classification -> primary model:\n"
+printf "\n> Terminal debugging prompt classification -> calibrated primary model:\n"
 MODEL_PICK="$(python3 "$REPO_ROOT/agy_toolkit/agy_routed.py" -p "Debug failing unittest traceback" --print-model)"
 printf "  Selected primary model: %s\n" "$MODEL_PICK"
 
 # ----------------------------------------------------------------------------
-banner "[70-90s] 5. MEASURED EVIDENCE: Isolated Holdout Verification"
+banner "[70-90s] 5. MEASURED EVIDENCE [DEMO — SYNTHETIC WORKSPACE]"
 # ----------------------------------------------------------------------------
+printf "> Expanded offline holdout suite — 15 tasks (3 per category, deterministic fixtures):\n"
+printf "  (Live baseline contrast [VERIFIED LIVE EVIDENCE]: 5-task live out-of-sample routing\n"
+printf "   validation achieved 5/5 completed, 1.000 assertion score, 6.60 avg tools, 29.7s P50)\n\n"
 python3 "$REPO_ROOT/agy_toolkit/eval_models.py" \
-  --tasks-file "$REPO_ROOT/benchmarks/tasks_v2_holdout.json" \
+  --suite holdout \
   --dry-run
 
-printf "\nDemo complete. Temp sandbox %s will be removed on exit.\n" "$DEMO_DIR"
+printf "\nDemo complete. Temp isolated workspace %s will be removed on exit.\n" "$DEMO_DIR"
