@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="250" viewBox="0 0 960 250" role="img" aria-label="AI shouldn't need to be managed every session: Observe, Learn, Approve, Improve">
+  <!-- Light card surface for clean contrast in both light and dark GitHub themes -->
+  <rect x="1" y="1" width="958" height="248" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" />
+
+  <!-- Top-left bold headline -->
+  <text x="36" y="48" fill="#0f172a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="700">AI shouldn&#39;t need to be managed every session.</text>
+
+  <!-- Two-line human-relatable subcopy -->
+  <text x="36" y="80" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="400">It should remember what matters, recognize its own workflow friction, learn from corrections, and</text>
+  <text x="36" y="104" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="400">execute more intelligently next time.</text>
+
+  <!-- Four equal-width rounded loop pills -->
+  <rect x="36" y="130" width="210" height="54" rx="10" fill="#0f6b6e" />
+  <text x="141" y="163" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="1">OBSERVE</text>
+
+  <rect x="262" y="130" width="210" height="54" rx="10" fill="#0f6b6e" />
+  <text x="367" y="163" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="1">LEARN</text>
+
+  <rect x="488" y="130" width="210" height="54" rx="10" fill="#b44c00" />
+  <text x="593" y="163" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="1">APPROVE</text>
+
+  <rect x="714" y="130" width="210" height="54" rx="10" fill="#2d3f54" />
+  <text x="819" y="163" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="1">IMPROVE</text>
+
+  <!-- Centered subtle footer caption -->
+  <text x="480" y="220" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="400">A continuous improvement loop for personal AI-assisted engineering.</text>
+</svg>

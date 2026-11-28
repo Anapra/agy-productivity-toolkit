@@ -6,53 +6,38 @@
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20(Stdlib%20Only)-2dd4bf?style=flat-square)](#05--what-makes-it-different)
 [![CI](https://github.com/Anapra/agy-productivity-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anapra/agy-productivity-toolkit/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-30363d?style=flat-square)](LICENSE)
-[![Built for Antigravity](https://img.shields.io/badge/Agent%20Runtime-Antigravity%20(agy)-161b22?style=flat-square)](#03--how-my-system-works)
+[![Built for Antigravity](https://img.shields.io/badge/Agent%20Runtime-Antigravity%20(agy)-161b22?style=flat-square)](#07--architecture--engineering-deep-dive)
 
-> *"AI shouldn't need to be managed every session. It should remember what matters, recognize its own workflow friction, learn from corrections, and execute more intelligently next time."*
+![Observe Learn Approve Improve](docs/assets/hero-loop-card.svg)
 
-<p align="center">
-  <img src="docs/assets/feedback-loop.svg" alt="Observe -> Learn -> Approve -> Improve Closed Feedback Loop" width="960" /><br />
-  <sub><strong>OBSERVE → LEARN → APPROVE → IMPROVE</strong> — A continuous improvement loop for personal AI-assisted engineering</sub>
-</p>
+![90-Second Terminal Demo](docs/assets/demo.gif)
 
-### 🚀 See It Run in 90 Seconds
-Run the self-contained **[90-Second Terminal Demo](#08--quickstart--90-second-demo)** (`bash examples/run_demo.sh`) inside an isolated disposable workspace, or preview the governed promotion and category routing flow below:
-
-<p align="center">
-  <img src="docs/assets/terminal-demo.svg" alt="AGY Toolkit Terminal Demo Preview: promote_candidate --list to --promote to agy_routed --print-route" width="960" />
-</p>
+*Real toolkit commands running end-to-end in an isolated workspace — replay locally with `bash examples/run_demo.sh`.*
 
 ---
 
 ## 02 — The Problem
 
-Out-of-the-box AI coding assistants perform well in single-file snippets, then break down across real multi-repository workflows:
+Out-of-the-box AI coding assistants perform well on single-file edits, then break down across real multi-repository engineering work:
 
-1. **Cold-start amnesia:** Every new terminal session starts from scratch, forcing engineers to repeat workspace conventions, SQL/IaC guardrails, and formatting expectations.
-2. **Repeated mistakes:** Verbal corrections during one conversation disappear when the session closes instead of hardening into durable project memory.
-3. **Constant permission fatigue:** Without granular shell validation, safe read-only checks get interrupted alongside dangerous commands—or developers over-grant permissions blindly.
-4. **One-size-fits-all model execution:** Sending every task to the heaviest reasoning model slows routine coding and debugging, while fast models underperform on specialized SQL or schema work unless routed intentionally.
+1. **Cold-start amnesia:** Every new terminal session starts from scratch, forcing you to repeat workspace conventions, SQL/IaC guardrails, and formatting expectations.
+2. **Repeated mistakes:** Verbal corrections made in one conversation vanish when the window closes instead of becoming durable workspace memory.
+3. **Constant permission fatigue:** Without safe command awareness, routine read-only checks get interrupted alongside risky commands—or developers over-approve blindly.
+4. **One-size-fits-all model execution:** Sending every task to the same default model slows down debugging and code edits while under-delivering on specialized SQL or schema work.
 
 ---
 
-## 03 — How My System Works (`Observe -> Learn -> Approve -> Improve`)
+## 03 — How It Works (5 Human Outcomes)
 
-The toolkit closes the loop across four tightly governed stages:
+The toolkit turns day-to-day AI usage into an explicit closed loop—**[Observe → Learn → Approve → Improve](docs/assets/feedback-loop.svg)**—built around five practical outcomes:
 
-1. **Observe (`SessionStart` + `PreToolUse`):** Loads workspace-scoped context and enforces fail-closed command safety while recording zero-PII latency and permission-friction telemetry.
-2. **Learn (`Stop` + `efficiency_advisor`):** Incrementally scans new transcript bytes (under a `1.5s` latency budget), scrubs secrets, and surfaces recurring shell/tool inefficiencies.
-3. **Approve (`promote_candidate`):** Stages findings in `.agents/staging/candidates.jsonl` so a human engineer reviews provenance and promotes, rejects, or retires rules explicitly.
-4. **Improve (`mined_rules.md` + `agy_routed`):** Approved rules load automatically in future sessions while calibrated model routing assigns each task to the strongest category-fit model with fallback recovery.
-
-### 5 Human-Centered Capabilities
-
-| Capability | What It Solves | Outcome |
-|------------|----------------|---------|
-| **1. Context that survives** | Cold-start re-prompting across 13+ project repositories | Workspace-scoped rules load automatically without polluting private sessions |
-| **2. Less workflow friction** | Repetitive approval prompts on harmless utilities & chained checks | Read-only inspections auto-approve safely; recurring friction patterns get flagged |
-| **3. Learns from corrections** | Verbal fixes lost when chat windows close | Incremental byte-offset mining extracts durable rules directly from transcripts |
-| **4. Human stays in control** | Uncontrolled agent self-editing or hidden rule drift | Nothing reaches `.agents/rules/mined_rules.md` without explicit human promotion |
-| **5. Uses the right AI for the job** | Slower, costlier, or error-prone default model selection | Calibrated task routing picks category winners with isolated fallback escalation |
+| Outcome | What It Solves | How Your Day Changes |
+|---------|----------------|----------------------|
+| **1. Context that survives** | Cold-start re-prompting across 13+ project repositories | Project rules load automatically per workspace without polluting private folders |
+| **2. Less workflow friction** | Repetitive approval prompts on harmless utilities & chained checks | Safe read-only inspections run cleanly; recurring friction patterns get surfaced |
+| **3. Learns from corrections** | Verbal fixes lost whenever a chat session ends | Corrections are captured incrementally from transcripts with secrets scrubbed |
+| **4. Human stays in control** | Uncontrolled agent self-editing or hidden rule drift | Proposed rules wait in staging until you explicitly approve, refine, or reject them |
+| **5. Uses the right AI for the job** | Slower, costlier, or error-prone default model selection | Tasks route to the best category-fit model with automatic clean-workspace fallback |
 
 ---
 
@@ -117,6 +102,10 @@ Rather than guessing how the workflow slowed down day-to-day work, the toolkit i
 
 ## 07 — Architecture & Engineering Deep Dive
 
+<p align="center">
+  <img src="docs/assets/feedback-loop.svg" alt="Observe -> Learn -> Approve -> Improve Technical Architecture" width="960" />
+</p>
+
 ### Origin Story
 This framework began as a personal productivity project after starting on Gemini CLI (as a Gemini Pro user) and migrating to Antigravity (`agy`) inside the Google/GCP ecosystem. Solving repeated cold-start context loss, verbal correction fatigue, and shell-approval bottlenecks grew organically into:
 `Personal productivity problem -> automation -> telemetry -> learning -> human governance -> model evaluation`.
@@ -158,8 +147,8 @@ agy-productivity-toolkit/
 ├── docs/
 │   ├── BENCHMARKS.md     # Full 25-row benchmark matrix, methodology & dual holdout details
 │   ├── DEMO_SCRIPT.md    # 90-second terminal recording storyboard
-│   └── assets/           # feedback-loop.svg, evidence-card.svg & terminal-demo.svg
-├── examples/             # hooks.json template, synthetic JSONL/MD/JSON samples, run_demo.sh
+│   └── assets/           # hero-loop-card.svg, demo.gif, feedback-loop.svg, evidence-card.svg & terminal-demo.svg
+├── examples/             # hooks.json template, synthetic samples, run_demo.sh & render_demo_gif.py
 └── tests/                # 8 unittest suites (74 passing tests incl. clean-wheel venv packaging)
 ```
 
