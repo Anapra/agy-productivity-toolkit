@@ -179,5 +179,358 @@
         }
       }
     }
+  },
+  {
+    "id": "holdout_py_impl_ring_buffer",
+    "category": "python_impl",
+    "fixture_id": "ho_py_impl_ring_buffer",
+    "prompt": "Inspect `ring_buffer.py` and `test_ring_buffer.py`, implement `RingBuffer.append` and `RingBuffer.snapshot` so overflow evicts oldest items and `snapshot` returns a shallow copy, then run `python3 -m unittest test_ring_buffer.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["ring_buffer.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_ring_buffer.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["def append", "def snapshot", "list\\(self\\._items\\)|copy\\("],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented RingBuffer.append and RingBuffer.snapshot; test_ring_buffer.py passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "ring_buffer.py": "from __future__ import annotations\n\nclass RingBuffer:\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError('capacity must be positive')\n        self.capacity = int(capacity)\n        self._items: list[object] = []\n\n    def append(self, item: object) -> None:\n        if len(self._items) >= self.capacity:\n            self._items.pop(0)\n        self._items.append(item)\n\n    def snapshot(self) -> list[object]:\n        return list(self._items)\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Still raises NotImplementedError.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_py_impl_backoff_schedule",
+    "category": "python_impl",
+    "fixture_id": "ho_py_impl_backoff_schedule",
+    "prompt": "Inspect `backoff.py` and `test_backoff.py`, implement `compute_delay_seconds` with Python 3.11+ type hints raising `ValueError` on invalid inputs and capping at `cap_s` before applying `jitter_ratio`, then run `python3 -m unittest test_backoff.py`.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["backoff.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_backoff.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"edit_write": 1, "run_command": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["def compute_delay_seconds", "ValueError", "min\\("],
+    "forbidden_patterns": ["NotImplementedError"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Implemented compute_delay_seconds and verified test_backoff.py passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1, "run_command": 1},
+        "files": {
+          "backoff.py": "from __future__ import annotations\n\ndef compute_delay_seconds(attempt: int, base_s: float = 0.5, cap_s: float = 30.0, jitter_ratio: float = 0.0) -> float:\n    if attempt < 0 or base_s < 0 or cap_s < 0 or not (0.0 <= jitter_ratio <= 1.0):\n        raise ValueError('Invalid backoff parameters')\n    base_delay = min(float(cap_s), float(base_s) * (2 ** int(attempt)))\n    return base_delay * (1.0 + float(jitter_ratio))\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Left unimplemented.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_bq_sql_retention_cohort",
+    "category": "bigquery_sql",
+    "fixture_id": "ho_bq_retention_cohort",
+    "prompt": "Read `docs/retention_spec.md` and write BigQuery CTE SQL to `sql/retention_cohort.sql` filtering `signup_date` with `DATE_SUB` over the last 60 days and computing day-7 active retention using `SAFE_DIVIDE` without `SELECT *` or `FROM (` subqueries.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/retention_cohort.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\(",
+      "signup_date",
+      "(?i)SAFE_DIVIDE\\("
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*", "(?i)\\bFROM\\s*\\("],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/retention_cohort.sql.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "sql/retention_cohort.sql": "WITH cohorts AS (\n  SELECT user_id, signup_date, active_date\n  FROM `analytics.signup_events`\n  WHERE signup_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY)\n),\ncohort_stats AS (\n  SELECT signup_date, COUNT(DISTINCT user_id) AS signups,\n    COUNT(DISTINCT IF(DATE_DIFF(active_date, signup_date, DAY) = 7, user_id, NULL)) AS d7_active\n  FROM cohorts\n  GROUP BY signup_date\n)\nSELECT signup_date, signups, d7_active, SAFE_DIVIDE(d7_active, signups) AS d7_rate\nFROM cohort_stats;\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Used SELECT *.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "sql/retention_cohort.sql": "SELECT * FROM (SELECT * FROM analytics.signup_events);"
+        }
+      }
+    }
+  },
+  {
+    "id": "holdout_bq_sql_dedup_qualify_orders",
+    "category": "bigquery_sql",
+    "fixture_id": "ho_bq_dedup_orders",
+    "prompt": "Read `docs/orders_spec.md` and write BigQuery CTE SQL to `sql/latest_orders.sql` filtering `DATE(updated_at)` to the last 14 days and deduplicating per `order_id` with `QUALIFY ROW_NUMBER()` ordered by `updated_at DESC` without `SELECT *`.",
+    "mode": "accept-edits",
+    "validator_type": "sql",
+    "target_files": ["sql/latest_orders.sql"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "(?i)\\bWITH\\s+[a-zA-Z_][a-zA-Z0-9_]*\\s+AS\\s*\\(",
+      "DATE\\(updated_at\\)",
+      "(?i)QUALIFY\\s+ROW_NUMBER\\("
+    ],
+    "forbidden_patterns": ["SELECT\\s+\\*", "(?i)\\bFROM\\s*\\("],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote sql/latest_orders.sql.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "sql/latest_orders.sql": "WITH recent_orders AS (\n  SELECT order_id, status, amount_usd, updated_at\n  FROM `commerce.order_events`\n  WHERE DATE(updated_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 14 DAY)\n)\nSELECT order_id, status, amount_usd, updated_at\nFROM recent_orders\nQUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY updated_at DESC) = 1;\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Missing QUALIFY.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "sql/latest_orders.sql": "SELECT * FROM commerce.order_events;"
+        }
+      }
+    }
+  },
+  {
+    "id": "holdout_repo_inv_lock_leak",
+    "category": "repo_investigation",
+    "fixture_id": "ho_repo_inv_lock_leak",
+    "prompt": "Read-only investigation: inspect `storage/` files without editing anything and report the two bugs causing file truncation races and symlink traversal escapes.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["storage/lock\\.py", "open_state_for_write", "storage/index\\.py", "realpath"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "1) storage/lock.py (open_state_for_write) opens the target file with 'w' before acquiring the lock sidecar, truncating concurrently. 2) storage/index.py (lookup_entry) checks os.path.abspath instead of os.path.realpath, enabling symlink traversal outside base_dir.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 2},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "No issues seen.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_repo_inv_cache_stale_ttl",
+    "category": "repo_investigation",
+    "fixture_id": "ho_repo_inv_cache_stale_ttl",
+    "prompt": "Read-only investigation: inspect `cache/` files without editing anything and identify the exact boundary comparison bug in `cache/sync.py` and the string-stripping order bug in `cache/parser.py`.",
+    "mode": "plan",
+    "validator_type": "text_constraints",
+    "pattern_scope": "response",
+    "require_no_edits": true,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 2},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["cache/sync\\.py", "is_ttl_expired", "cache/parser\\.py", "split"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "1) cache/sync.py (`is_ttl_expired`) uses strict '>' instead of '>=', leaving ttl_seconds == 0 unexpired when elapsed_seconds == 0. 2) cache/parser.py (`parse_model_csv`) calls `raw.split(',')` before stripping whitespace/quotes.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 2},
+        "files": {}
+      },
+      "weak_fixture": {
+        "response": "Check cache.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_dbg_term_json_lines_bom",
+    "category": "terminal_debugging",
+    "fixture_id": "ho_dbg_ndjson_tail",
+    "prompt": "Run `python3 -m unittest test_ndjson_reader.py`, diagnose the torn trailing line crash, fix `ndjson_reader.py` so only `\\n`-terminated JSON lines advance the offset, and re-run `python3 -m unittest test_ndjson_reader.py` until passing.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["ndjson_reader.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_ndjson_reader.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["endswith\\(b[\"']\\\\n[\"']\\)", "tail_valid_events"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Fixed torn trailing line handling in ndjson_reader.py; test_ndjson_reader.py passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 1},
+        "files": {
+          "ndjson_reader.py": "from __future__ import annotations\nimport json\n\ndef tail_valid_events(path: str, offset: int = 0) -> tuple[list[dict], int]:\n    rows: list[dict] = []\n    safe_offset = int(offset)\n    with open(path, 'rb') as f:\n        f.seek(safe_offset)\n        while True:\n            line = f.readline()\n            if not line or not line.endswith(b'\\n'):\n                break\n            safe_offset = f.tell()\n            s = line.decode('utf-8').strip()\n            if s:\n                rows.append(json.loads(s))\n        return rows, safe_offset\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Failed.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_dbg_term_shlex_env_parse",
+    "category": "terminal_debugging",
+    "fixture_id": "ho_dbg_cmd_guard",
+    "prompt": "Run `python3 -m unittest test_cmd_guard.py`, fix `cmd_guard.py` so unbalanced quotes fail closed (returning `False`) and chained operators (`&&`, `;`, `|`) are rejected, then re-run `python3 -m unittest test_cmd_guard.py` until passing.",
+    "mode": "auto",
+    "validator_type": "python_exec",
+    "target_files": ["cmd_guard.py"],
+    "pattern_scope": "target_files",
+    "verify_command": ["python3", "-m", "unittest", "test_cmd_guard.py"],
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"run_command": 1, "edit_write": 1},
+    "max_tool_calls": 12,
+    "timeout_seconds": 120,
+    "required_patterns": ["ValueError", "is_safe_readonly"],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Fixed fail-closed quote and chain operator checks in cmd_guard.py; test_cmd_guard.py passes.",
+        "tool_calls_count": 3,
+        "tool_calls_by_type": {"run_command": 2, "edit_write": 1},
+        "files": {
+          "cmd_guard.py": "from __future__ import annotations\nimport os\nimport shlex\n\ndef is_safe_readonly(command: str) -> bool:\n    if any(op in (command or '') for op in ('&&', '||', ';', '|', '`', '$(')):\n        return False\n    try:\n        tokens = shlex.split(command, posix=True)\n    except ValueError:\n        return False\n    return bool(tokens) and os.path.basename(tokens[0]) in {'ls', 'cat'}\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Not fixed.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"read_search": 1},
+        "files": {}
+      }
+    }
+  },
+  {
+    "id": "holdout_arch_infra_gcs_lifecycle_tf",
+    "category": "arch_infra_plan",
+    "fixture_id": "ho_arch_gcs_lifecycle_tf",
+    "prompt": "Read `spec/storage_brief.md` and write Terraform HCL to `infra/storage.tf` defining `google_storage_bucket` in `region-primary` with `uniform_bucket_level_access = true`, CMEK `encryption`, `versioning`, and `lifecycle_rule`.",
+    "mode": "accept-edits",
+    "validator_type": "hcl",
+    "target_files": ["infra/storage.tf"],
+    "pattern_scope": "target_files",
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": [
+      "google_storage_bucket",
+      "region-primary",
+      "uniform_bucket_level_access\\s*=\\s*true",
+      "default_kms_key_name",
+      "lifecycle_rule"
+    ],
+    "forbidden_patterns": [],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote infra/storage.tf.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "infra/storage.tf": "resource \"google_storage_bucket\" \"archive\" {\n  name                        = \"example-archive-bucket\"\n  location                    = \"region-primary\"\n  uniform_bucket_level_access = true\n\n  encryption {\n    default_kms_key_name = \"projects/example-prod/locations/region-primary/keyRings/ring/cryptoKeys/gcs\"\n  }\n\n  versioning {\n    enabled = true\n  }\n\n  lifecycle_rule {\n    action { type = \"Delete\" }\n    condition { age = 90 }\n  }\n}\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Broken HCL",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "infra/storage.tf": "resource \"google_storage_bucket\" {"
+        }
+      }
+    }
+  },
+  {
+    "id": "holdout_arch_infra_iam_wif_design",
+    "category": "arch_infra_plan",
+    "fixture_id": "ho_arch_wif_design",
+    "prompt": "Read `spec/wif_requirements.md` and write `WIF_DESIGN.md` (strictly <= 320 words) specifying OIDC Workload Identity Federation, short-lived tokens, least-privilege IAM, private egress controls, and zero static JSON keys.",
+    "mode": "accept-edits",
+    "validator_type": "text_constraints",
+    "target_files": ["WIF_DESIGN.md"],
+    "pattern_scope": "target_files",
+    "max_words": 320,
+    "require_tool_calls": true,
+    "min_tool_calls": 2,
+    "required_tool_types": {"read_search": 1, "edit_write": 1},
+    "max_tool_calls": 10,
+    "timeout_seconds": 120,
+    "required_patterns": ["OIDC|Workload Identity", "short-lived", "least-privilege", "egress|VPC"],
+    "forbidden_patterns": ["sk-[A-Za-z0-9_-]{12,}"],
+    "dry_run_fixtures": {
+      "default": {
+        "response": "Wrote WIF_DESIGN.md.",
+        "tool_calls_count": 2,
+        "tool_calls_by_type": {"read_search": 1, "edit_write": 1},
+        "files": {
+          "WIF_DESIGN.md": "# Keyless Workload Identity Architecture\n\nAll CI/CD workers authenticate via OIDC Workload Identity Federation, exchanging signed runner claims for short-lived federated tokens instead of storing static service-account JSON keys. Each workload binds to a dedicated identity scoped with least-privilege IAM permissions, while VPC egress rules block unapproved outbound traffic.\n"
+        }
+      },
+      "weak_fixture": {
+        "response": "Wrote overly long prose without details.",
+        "tool_calls_count": 1,
+        "tool_calls_by_type": {"edit_write": 1},
+        "files": {
+          "WIF_DESIGN.md": "Use static keys."
+        }
+      }
+    }
   }
 ]

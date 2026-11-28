@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -41,6 +42,7 @@ from benchmarks.fixtures import (  # noqa: E402
 from agy_toolkit.efficiency_advisor import CAPABILITY_CACHE_PATH, load_capability_cache  # noqa: E402
 from agy_toolkit.model_router import (  # noqa: E402
     DEFAULT_POLICY_PATH,
+    OPERATIONAL_ATTEMPT_EXCEPTIONS,
     archive_and_write_policy,
     calibrate_routing_policy,
     load_routing_policy,
@@ -48,9 +50,39 @@ from agy_toolkit.model_router import (  # noqa: E402
 )
 
 from agy_toolkit import config  # noqa: E402
-DEFAULT_TASKS_PATH = str(config.BENCHMARKS_DIR / "tasks_v2.json")
-BASELINE_TASKS_PATH = str(config.BENCHMARKS_DIR / "tasks.json")
 
+DEFAULT_TASKS_PATH = str(config.get_benchmarks_dir() / "tasks_v2.json")
+BASELINE_TASKS_PATH = str(config.get_benchmarks_dir() / "tasks.json")
+HOLDOUT_TASKS_PATH = str(config.get_benchmarks_dir() / "tasks_v2_holdout.json")
+SUITE_FILES: dict[str, str] = {
+    "v2": "tasks_v2.json",
+    "holdout": "tasks_v2_holdout.json",
+    "baseline": "tasks.json",
+}
+
+VALID_VALIDATOR_TYPES: frozenset[str] = frozenset({
+    "python_exec",
+    "python_ast",
+    "hcl",
+    "sql",
+    "text_constraints",
+})
+VALID_ISOLATION_MODES: frozenset[str] = frozenset({"none", "agy-sandbox", "unshare-net", "auto"})
+SAFE_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "SHELL",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+)
 VALID_MODES: frozenset[str] = frozenset({"plan", "accept-edits", "auto"})
 CATEGORY_ALLOWED_MODES: dict[str, frozenset[str]] = {
     "repo_investigation": frozenset({"plan"}),
@@ -123,6 +155,16 @@ def load_tasks(
         tasks = json.load(f)
     if not isinstance(tasks, list):
         raise ValueError(f"Expected JSON list in {tasks_path}")
+    for t in tasks:
+        if not isinstance(t, dict):
+            raise ValueError(f"Expected object task entries in {tasks_path}")
+        if "validator_type" in t and t["validator_type"] is not None:
+            vtype = str(t["validator_type"])
+            if vtype not in VALID_VALIDATOR_TYPES:
+                raise ValueError(
+                    f"Unsupported validator_type {t['validator_type']!r} in task {t.get('id')!r}; "
+                    f"allowed: {sorted(VALID_VALIDATOR_TYPES)}"
+                )
     if categories:
         wanted_cats = set(categories)
         tasks = [t for t in tasks if t.get("category") in wanted_cats]
@@ -221,7 +263,11 @@ def validate_code_or_sql(
     workspace_dir: str | None = None,
     verify_passed: bool | None = None,
 ) -> bool:
-    vtype = str(task.get("validator_type") or "text_constraints")
+    raw_vtype = task.get("validator_type")
+    vtype = "text_constraints" if raw_vtype is None else str(raw_vtype)
+    if vtype not in VALID_VALIDATOR_TYPES:
+        return False
+
     has_targets = bool(task.get("target_files")) and workspace_dir is not None
     all_exist, target_bodies = _read_target_files(task, workspace_dir)
     if has_targets and not all_exist:
@@ -272,7 +318,7 @@ def validate_code_or_sql(
                 return False
         return True
 
-    return True
+    return False
 
 
 def score_response(
@@ -435,6 +481,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
     estimated_cost_usd: float | None = None
     text_chunks: list[str] = []
     final_result_text: str | None = None
+    saw_structured_event = False
 
     def _record_and_classify(tname: str, cid: str | None, *cmd_sources: Any) -> None:
         nonlocal tool_calls_count, readonly_run_command_count
@@ -503,6 +550,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
         # Antigravity CLI v1.5.18 `{"event":"step_update","step_update":{...}}`
         su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else (ev if "step_type" in ev else None)
         if isinstance(su, dict):
+            saw_structured_event = True
             stype = str(su.get("step_type") or "")
             sidx = su.get("step_index")
             sstate = str(su.get("state") or "")
@@ -536,9 +584,10 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
         # Antigravity CLI v1.5.18 terminal `{"event":"result","result":{"response":...,"usage":...}}`
         res_val = ev.get("result")
         if isinstance(res_val, dict):
-            if isinstance(res_val.get("response"), str) and res_val["response"]:
+            saw_structured_event = True
+            if isinstance(res_val.get("response"), str):
                 final_result_text = res_val["response"]
-            elif isinstance(res_val.get("text"), str) and res_val["text"]:
+            elif isinstance(res_val.get("text"), str):
                 final_result_text = res_val["text"]
             r_in, r_out, r_cost = _read_usage(res_val.get("usage") or res_val.get("stats") or ev.get("usage") or ev.get("stats"))
             if r_in is not None:
@@ -552,13 +601,17 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
             continue
 
         # Legacy / generic JSON & NDJSON formats
-        if isinstance(res_val, str) and res_val:
+        if isinstance(res_val, str):
+            saw_structured_event = True
             final_result_text = res_val
-        elif isinstance(ev.get("response"), str) and ev["response"]:
+        elif isinstance(ev.get("response"), str):
+            saw_structured_event = True
             final_result_text = ev["response"]
         elif isinstance(ev.get("text"), str) and ev["text"]:
+            saw_structured_event = True
             text_chunks.append(ev["text"])
         elif isinstance(ev.get("delta"), str) and ev["delta"]:
+            saw_structured_event = True
             text_chunks.append(ev["delta"])
 
         # Nested content blocks (e.g. assistant message content list)
@@ -567,6 +620,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
         for blk in content_blocks:
             if not isinstance(blk, dict):
                 continue
+            saw_structured_event = True
             btype = str(blk.get("type") or "")
             if btype == "text" and isinstance(blk.get("text"), str):
                 text_chunks.append(blk["text"])
@@ -581,6 +635,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
         for key in ("toolCalls", "tool_calls"):
             arr = ev.get(key)
             if isinstance(arr, list):
+                saw_structured_event = True
                 for tc in arr:
                     if isinstance(tc, dict):
                         _record_and_classify(
@@ -592,6 +647,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
         # Generic stream tool event object
         ev_type = str(ev.get("type") or "")
         if ev_type in {"tool_use", "tool_call", "tool_start"}:
+            saw_structured_event = True
             tname = str(ev.get("name") or ev.get("tool_name") or ev.get("tool") or "")
             cid = str(ev.get("id") or ev.get("call_id") or "") or None
             _record_and_classify(tname, cid, ev)
@@ -612,7 +668,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
     elif text_chunks:
         response_text = "".join(text_chunks).strip()
     else:
-        response_text = text
+        response_text = "" if saw_structured_event else text
 
     input_tokens = terminal_input_tokens if terminal_input_tokens is not None else (step_input_tokens if has_step_tokens else None)
     output_tokens = terminal_output_tokens if terminal_output_tokens is not None else (step_output_tokens if has_step_tokens else None)
@@ -674,7 +730,28 @@ def build_agy_command(
 
 def _is_sandbox_error(text: str) -> bool:
     low = (text or "").lower()
-    return "exebox" in low or "sandbox" in low
+    return "exebox" in low or "sandbox" in low or "unshare" in low
+
+
+def _build_sanitized_env(passthrough_vars: list[str] | tuple[str, ...] = ()) -> dict[str, str]:
+    """Construct a stripped subprocess environment without arbitrary parent tokens/credentials."""
+    allowed = set(SAFE_ENV_KEYS) | {str(v).strip() for v in passthrough_vars if str(v).strip()}
+    env = {k: os.environ[k] for k in allowed if k in os.environ}
+    env["AGY_DISABLE_HOOKS"] = "1"
+    return env
+
+
+def resolve_isolation_mode(isolation: str | None = None, use_sandbox: bool | None = None) -> str:
+    """Resolve effective isolation mode (`none`, `agy-sandbox`, or `unshare-net`)."""
+    if isolation is not None:
+        mode = str(isolation).strip()
+        if mode not in VALID_ISOLATION_MODES:
+            raise ValueError(
+                f"Unsupported isolation mode {isolation!r}; expected one of {sorted(VALID_ISOLATION_MODES)}"
+            )
+        return "agy-sandbox" if mode == "auto" else mode
+    sandbox_req = (os.environ.get("AGY_EVAL_USE_SANDBOX", "") == "1") if use_sandbox is None else bool(use_sandbox)
+    return "agy-sandbox" if sandbox_req else "none"
 
 
 def _default_agy_runner(
@@ -685,11 +762,19 @@ def _default_agy_runner(
     *,
     use_sandbox: bool | None = None,
     allow_unsandboxed_fallback: bool = False,
+    isolation: str | None = None,
+    env_passthrough: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[int, str, str, float, bool]:
     cwd = workspace_dir or os.getcwd()
-    env = {**os.environ, "AGY_DISABLE_HOOKS": "1"}
-    sandbox_req = (os.environ.get("AGY_EVAL_USE_SANDBOX", "") == "1") if use_sandbox is None else bool(use_sandbox)
+    env = _build_sanitized_env(tuple(env_passthrough or ()))
+    iso = resolve_isolation_mode(isolation, use_sandbox)
+    sandbox_req = iso == "agy-sandbox"
     cmd = build_agy_command(model, task, cwd, use_sandbox=sandbox_req)
+    if iso == "unshare-net":
+        if not shutil.which("unshare"):
+            return 1, "", "unshare sandbox error: unshare binary not found", 0.0, False
+        cmd = ["unshare", "--user", "--map-root-user", "--net", *cmd]
+
     t0 = time.perf_counter()
     try:
         res = subprocess.run(cmd, shell=False, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -711,10 +796,10 @@ def _default_agy_runner(
 def _run_verify_command(cmd: list[str], workspace_dir: str, timeout: float = 30.0) -> tuple[bool, str]:
     try:
         res = subprocess.run(
-            cmd, shell=False, cwd=workspace_dir, capture_output=True, text=True, timeout=timeout,
+            cmd, shell=False, cwd=workspace_dir, env=_build_sanitized_env(), capture_output=True, text=True, timeout=timeout,
         )
         return res.returncode == 0, (res.stdout or "") + (res.stderr or "")
-    except Exception as exc:
+    except OPERATIONAL_ATTEMPT_EXCEPTIONS as exc:
         return False, str(exc)
 
 
@@ -727,6 +812,8 @@ def _invoke_runner(
     *,
     use_sandbox: bool | None = None,
     allow_unsandboxed_fallback: bool = False,
+    isolation: str | None = None,
+    env_passthrough: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[int, str, str, float, bool]:
     params = inspect.signature(runner).parameters
     kwargs: dict[str, Any] = {}
@@ -735,6 +822,10 @@ def _invoke_runner(
         kwargs["use_sandbox"] = use_sandbox
     if has_varkw or "allow_unsandboxed_fallback" in params:
         kwargs["allow_unsandboxed_fallback"] = allow_unsandboxed_fallback
+    if (has_varkw or "isolation" in params) and isolation is not None:
+        kwargs["isolation"] = isolation
+    if (has_varkw or "env_passthrough" in params) and env_passthrough:
+        kwargs["env_passthrough"] = env_passthrough
 
     n_pos = sum(
         1 for p in params.values()
@@ -762,6 +853,8 @@ def evaluate_single_attempt(
     timeout_override: float | None = None,
     use_sandbox: bool | None = None,
     allow_unsandboxed_fallback: bool = False,
+    isolation: str | None = None,
+    env_passthrough: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Run one `(model, task)` attempt inside a fresh isolated temp workspace."""
     runner = agy_runner or _default_agy_runner
@@ -770,7 +863,9 @@ def evaluate_single_attempt(
     timed_out = False
     sandbox_failed = False
     verify_passed: bool | None = None
-    sandbox_req = (os.environ.get("AGY_EVAL_USE_SANDBOX", "") == "1") if use_sandbox is None else bool(use_sandbox)
+    iso_mode = "dry-run" if dry_run else resolve_isolation_mode(isolation, use_sandbox)
+    error_type = ""
+    error_message = ""
 
     try:
         before_snap = snapshot_workspace(ws_dir)
@@ -821,12 +916,17 @@ def evaluate_single_attempt(
                     timeout,
                     use_sandbox=use_sandbox,
                     allow_unsandboxed_fallback=allow_unsandboxed_fallback,
+                    isolation=isolation,
+                    env_passthrough=env_passthrough,
                 )
-                if sandbox_req and exit_code != 0 and _is_sandbox_error(f"{out}\n{err}"):
+                if iso_mode in {"agy-sandbox", "unshare-net"} and exit_code != 0 and _is_sandbox_error(f"{out}\n{err}"):
                     sandbox_failed = True
                 metrics = _extract_agy_metrics(out or err, caller_cwd=ws_dir)
-            except Exception as exc:
-                exit_code = 1
+            except OPERATIONAL_ATTEMPT_EXCEPTIONS as exc:
+                exit_code = 124 if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)) else 1
+                timed_out = isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+                error_type = type(exc).__name__
+                error_message = str(exc)
                 wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 metrics = {
                     "response_text": str(exc),
@@ -858,7 +958,7 @@ def evaluate_single_attempt(
         if (not dry_run and exit_code != 0) or timed_out or sandbox_failed:
             scored["completed"] = False
 
-        return {
+        result: dict[str, Any] = {
             "model": model,
             "task_id": task["id"],
             "category": task.get("category", ""),
@@ -871,11 +971,16 @@ def evaluate_single_attempt(
             "wall_ms": round(float(wall_ms), 3),
             "timed_out": timed_out,
             "sandbox_failed": sandbox_failed,
+            "isolation_mode": iso_mode,
             "input_tokens": metrics["input_tokens"],
             "output_tokens": metrics["output_tokens"],
             "estimated_cost_usd": metrics["estimated_cost_usd"],
             "exit_code": exit_code,
         }
+        if error_type:
+            result["error_type"] = error_type
+            result["error_message"] = error_message
+        return result
     finally:
         cleanup_workspace(ws_dir)
 
@@ -896,11 +1001,18 @@ def _summarize_rows(rows_by_label: dict[str, list[dict[str, Any]]]) -> list[dict
         in_toks = [r["input_tokens"] for r in rows if r["input_tokens"] is not None]
         out_toks = [r["output_tokens"] for r in rows if r["output_tokens"] is not None]
         costs = [r["estimated_cost_usd"] for r in rows if r["estimated_cost_usd"] is not None]
+        total_done = sum(1 for r in rows if r["completed"])
+        primary_done = sum(1 for r in rows if r.get("completed") and not r.get("fallback_triggered"))
+        fallback_rescued = sum(1 for r in rows if r.get("completed") and r.get("fallback_triggered"))
         summary.append({
             "model": label,
             "tasks_total": n,
-            "tasks_completed": sum(1 for r in rows if r["completed"]),
-            "completion_rate": round(sum(1 for r in rows if r["completed"]) / n, 4) if n else 0.0,
+            "tasks_completed": total_done,
+            "primary_completed_count": primary_done,
+            "fallback_rescued_count": fallback_rescued,
+            "primary_completion_rate": round(primary_done / n, 4) if n else 0.0,
+            "fallback_rescue_rate": round(fallback_rescued / n, 4) if n else 0.0,
+            "completion_rate": round(total_done / n, 4) if n else 0.0,
             "avg_assertion_score": round(sum(r["assertion_score"] for r in rows) / n, 4) if n else 0.0,
             "code_sql_valid_count": sum(1 for r in rows if r["code_sql_valid"]),
             "avg_tool_calls": round(sum(r["tool_calls_count"] for r in rows) / n, 2) if n else 0.0,
@@ -923,6 +1035,8 @@ def run_benchmark(
     timeout_override: float | None = None,
     use_sandbox: bool | None = None,
     allow_unsandboxed_fallback: bool = False,
+    isolation: str | None = None,
+    env_passthrough: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
 
@@ -939,6 +1053,8 @@ def run_benchmark(
                     timeout_override=timeout_override,
                     use_sandbox=use_sandbox,
                     allow_unsandboxed_fallback=allow_unsandboxed_fallback,
+                    isolation=isolation,
+                    env_passthrough=env_passthrough,
                 ),
             )
             results.append(routed_res)
@@ -956,6 +1072,8 @@ def run_benchmark(
                     timeout_override=timeout_override,
                     use_sandbox=use_sandbox,
                     allow_unsandboxed_fallback=allow_unsandboxed_fallback,
+                    isolation=isolation,
+                    env_passthrough=env_passthrough,
                 ))
         by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in results:
@@ -977,6 +1095,25 @@ def format_comparison_table(report: dict[str, Any]) -> str:
     mode = "DRY-RUN" if report.get("dry_run") else "LIVE"
     if report.get("routed"):
         mode = f"{mode}+ROUTED"
+        lines = [
+            f"Model Benchmark Comparison ({mode} | tasks={report['tasks_count']} | models={report['models_count']})",
+            "-" * 116,
+            f"{'Model':26s} | {'Primary':7s} | {'Rescued':7s} | {'Done':7s} | {'Score':6s} | {'Valid':7s} | {'AvgTools':8s} | {'P50ms':8s} | {'Meanms':8s} | {'Tokens (in/out)':15s}",
+            "-" * 116,
+        ]
+        for s in report["summary"]:
+            prim_str = f"{s.get('primary_completed_count', s['tasks_completed'])}/{s['tasks_total']}"
+            resc_str = f"{s.get('fallback_rescued_count', 0)}/{s['tasks_total']}"
+            done_str = f"{s['tasks_completed']}/{s['tasks_total']}"
+            valid_str = f"{s['code_sql_valid_count']}/{s['tasks_total']}"
+            in_tok = str(s["total_input_tokens"]) if s["total_input_tokens"] is not None else "null"
+            out_tok = str(s["total_output_tokens"]) if s["total_output_tokens"] is not None else "null"
+            lines.append(
+                f"{s['model'][:26]:26s} | {prim_str:7s} | {resc_str:7s} | {done_str:7s} | {s['avg_assertion_score']:6.3f} | {valid_str:7s} | "
+                f"{s['avg_tool_calls']:8.2f} | {s['p50_wall_ms']:8.2f} | {s['mean_wall_ms']:8.2f} | {in_tok}/{out_tok}"
+            )
+        return "\n".join(lines)
+
     lines = [
         f"Model Benchmark Comparison ({mode} | tasks={report['tasks_count']} | models={report['models_count']})",
         "-" * 96,
@@ -995,18 +1132,27 @@ def format_comparison_table(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _row_dedup_key(row: dict[str, Any]) -> tuple[str, str]:
+    tid = str(row.get("task_id") or "")
+    if "final_model" in row or row.get("routed"):
+        return ("routed-policy", tid)
+    return (str(row.get("model") or "unknown"), tid)
+
+
 def write_report(
     output_path: str,
     report: dict[str, Any],
     *,
     append: bool = False,
+    deduplicate: bool = True,
 ) -> dict[str, Any]:
-    """Write benchmark report to `output_path`, non-destructively appending when `append=True`."""
+    """Write benchmark report to `output_path`, non-destructively merging when `append=True`."""
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out_abs = os.path.abspath(output_path)
     os.makedirs(os.path.dirname(out_abs), exist_ok=True)
 
     final_report = dict(report)
+    final_report["recorded_at"] = now_utc
     new_rows = [dict(r, batch_recorded_at=now_utc) for r in (report.get("results") or [])]
     cur_batch = {
         "recorded_at": now_utc,
@@ -1031,7 +1177,13 @@ def write_report(
                 "routed": bool(existing.get("routed", False)),
                 "dry_run": bool(existing.get("dry_run", False)),
             })
-        merged_rows = prior_rows + new_rows
+        if deduplicate:
+            new_keys = {_row_dedup_key(r) for r in new_rows}
+            kept_prior = [r for r in prior_rows if _row_dedup_key(r) not in new_keys]
+            merged_rows = kept_prior + new_rows
+        else:
+            merged_rows = prior_rows + new_rows
+
         if report.get("routed") or existing.get("routed"):
             by_label: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for r in merged_rows:
@@ -1043,6 +1195,7 @@ def write_report(
                 by_label[str(r.get("model") or "unknown")].append(r)
         final_report = {
             **existing,
+            "recorded_at": now_utc,
             "dry_run": bool(existing.get("dry_run", False)) or bool(report.get("dry_run", False)),
             "routed": bool(existing.get("routed", False)) or bool(report.get("routed", False)),
             "tasks_count": len({r.get("task_id") for r in merged_rows if r.get("task_id")}),
@@ -1061,20 +1214,32 @@ def write_report(
     return final_report
 
 
+def resolve_tasks_path(tasks_file: str | None, suite: str | None) -> str:
+    if tasks_file:
+        return tasks_file
+    if suite:
+        return str(config.get_benchmarks_dir() / SUITE_FILES[suite])
+    return str(config.get_benchmarks_dir() / "tasks_v2.json")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measured Model Benchmark Harness", allow_abbrev=False)
     parser.add_argument("--models", nargs="+", default=None, help="Model IDs to evaluate (defaults to capability_cache.json)")
     parser.add_argument("--tasks", nargs="+", default=None, help="Optional subset of task IDs")
     parser.add_argument("--category", nargs="+", default=None, help="Optional subset of categories to run")
-    parser.add_argument("--tasks-file", default=DEFAULT_TASKS_PATH, help="Path to benchmark tasks JSON")
+    parser.add_argument("--suite", choices=sorted(SUITE_FILES), default=None, help="Built-in benchmark suite name (`v2`, `holdout`, `baseline`)")
+    parser.add_argument("--tasks-file", default=None, help="Path to benchmark tasks JSON")
     parser.add_argument("--dry-run", action="store_true", help="Score deterministic fixture responses with 0 LLM calls")
     parser.add_argument("--policy", default=None, help=f"Optional routing policy JSON (e.g. {DEFAULT_POLICY_PATH})")
     parser.add_argument("--calibrate-policy", default=None, help="Write empirically calibrated routing_policy JSON to this path")
     parser.add_argument("--from-report", default=None, help="Existing report JSON to calibrate from without re-running tasks")
     parser.add_argument("--timeout", type=float, default=None, help="Per-attempt subprocess timeout override in seconds")
+    parser.add_argument("--isolation", choices=sorted(VALID_ISOLATION_MODES), default=None, help="Subprocess isolation mode (`none`, `agy-sandbox`, `unshare-net`, `auto`)")
+    parser.add_argument("--env-passthrough", nargs="*", default=None, help="Additional parent env var names to allowlist for subprocesses")
     parser.add_argument("--allow-unsandboxed-fallback", action="store_true", help="Retry without --sandbox if --sandbox fails on WSL2 exebox")
     parser.add_argument("--output", default=None, help="Optional path to write full JSON report")
-    parser.add_argument("--append-report", action="store_true", help="Append new runs into existing --output report instead of overwriting")
+    parser.add_argument("--append-report", action="store_true", help="Append/merge new runs into existing --output report instead of overwriting")
+    parser.add_argument("--no-deduplicate", action="store_true", help="Keep duplicate `(model, task_id)` rows when using `--append-report`")
     parser.add_argument("--json", action="store_true", help="Print JSON instead of table")
     args = parser.parse_args()
 
@@ -1082,7 +1247,8 @@ def main() -> None:
         with open(args.from_report, "r", encoding="utf-8") as f:
             report = json.load(f)
     else:
-        tasks = load_tasks(args.tasks_file, task_ids=args.tasks, categories=args.category)
+        tasks_path = resolve_tasks_path(args.tasks_file, args.suite)
+        tasks = load_tasks(tasks_path, task_ids=args.tasks, categories=args.category)
         policy_obj = load_routing_policy(args.policy) if args.policy else None
         if policy_obj is not None:
             models = [policy_obj["default_route"]["primary_model"]]
@@ -1097,6 +1263,8 @@ def main() -> None:
             policy=policy_obj,
             timeout_override=args.timeout,
             allow_unsandboxed_fallback=args.allow_unsandboxed_fallback,
+            isolation=args.isolation,
+            env_passthrough=args.env_passthrough,
         )
 
     if args.calibrate_policy:
@@ -1105,7 +1273,7 @@ def main() -> None:
         archive_and_write_policy(args.calibrate_policy, cal)
 
     if args.output:
-        report = write_report(args.output, report, append=args.append_report)
+        report = write_report(args.output, report, append=args.append_report, deduplicate=not args.no_deduplicate)
 
     if args.json:
         print(json.dumps(report, indent=2))

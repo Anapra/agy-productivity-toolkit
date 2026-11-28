@@ -331,6 +331,123 @@ class TestModelRouter(unittest.TestCase):
                 json.dump({"calibrated": False, "default_route": {"primary_model": "x"}}, f)
             self.assertIsNone(universal_session_start.format_model_routing_line(uncal_path))
 
+    def test_8_operational_exception_fallback_vs_bug_propagation(self):
+        policy = {
+            "default_route": {"primary_model": "m-primary", "fallback_models": ["m-fallback"], "max_wall_ms": 5000, "max_tool_calls": 5},
+            "category_routes": {},
+        }
+        task = {"id": "t-op", "category": "python_impl", "prompt": "p"}
+
+        # Operational exceptions (SubprocessError/OSError/JSONDecodeError/TimeoutError/RuntimeError) trigger fallback
+        for exc_obj in (
+            subprocess.SubprocessError("proc failed"),
+            TimeoutError("wall timeout"),
+            OSError("enoent"),
+            json.JSONDecodeError("bad json", "{", 1),
+            RuntimeError("transient error"),
+        ):
+            def op_attempt(model: str, t: dict):
+                if model == "m-primary":
+                    raise exc_obj
+                return {"model": model, "completed": True, "assertion_score": 1.0, "exit_code": 0, "wall_ms": 10.0, "tool_calls_count": 1}
+
+            res = model_router.run_with_fallback(task=task, policy=policy, attempt_fn=op_attempt)
+            self.assertTrue(res["completed"])
+            self.assertTrue(res["fallback_triggered"])
+            self.assertEqual(res["final_model"], "m-fallback")
+            self.assertEqual(res["attempt_history"][0]["error_type"], type(exc_obj).__name__)
+
+        # Programming bugs (TypeError, KeyError, AttributeError) must propagate untouched
+        for bug_exc in (TypeError("bad arg"), KeyError("missing_key"), AttributeError("missing_attr")):
+            def buggy_attempt(model: str, t: dict):
+                raise bug_exc
+
+            with self.assertRaises(type(bug_exc)):
+                model_router.run_with_fallback(task=task, policy=policy, attempt_fn=buggy_attempt)
+
+    def test_9_agy_routed_four_field_outcome_and_verify_cmd(self):
+        from agy_toolkit import agy_routed  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pol_path = os.path.join(tmp, "pol.json")
+            with open(pol_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "schema_version": 1,
+                    "calibrated": True,
+                    "default_route": {"primary_model": "m1", "fallback_models": ["m2"], "max_wall_ms": 5000, "max_tool_calls": 10, "max_tokens": 5000},
+                    "category_routes": {},
+                }, f)
+
+            # m1 exits 0 with non-empty text but fails `--verify-cmd`; m2 fixes file so `--verify-cmd` passes
+            flag_file = os.path.join(tmp, "fixed.txt")
+
+            def runner_with_verify(model, task, ws, timeout):
+                if model == "m2":
+                    with open(flag_file, "w", encoding="utf-8") as fh:
+                        fh.write("ok\n")
+                return 0, json.dumps({"event": "result", "result": {"response": f"Attempt by {model}"}}), "", 15.0, False
+
+            verify_cmd = [sys.executable, "-c", "import os, sys; sys.exit(0 if os.path.exists('fixed.txt') else 1)"]
+            res = agy_routed.run_routed_prompt(
+                prompt="Fix feature",
+                category="python_impl",
+                policy_path=pol_path,
+                workspace_dir=tmp,
+                verify_cmd=verify_cmd,
+                runner=runner_with_verify,
+            )
+            self.assertTrue(res["process_success"])
+            self.assertTrue(res["response_present"])
+            self.assertTrue(res["task_validation_passed"])
+            self.assertTrue(res["final_completion"])
+            self.assertTrue(res["fallback_triggered"])
+            self.assertEqual(res["fallback_reason"], "validation_failed")
+            self.assertEqual(res["final_model"], "m2")
+            self.assertFalse(res["attempt_history"][0]["task_validation_passed"])
+            self.assertFalse(res["attempt_history"][0]["final_completion"])
+
+            # Empty response fails response_present -> empty_response fallback
+            def runner_empty(model, task, ws, timeout):
+                resp = "" if model == "m1" else "non-empty reply"
+                return 0, json.dumps({"event": "result", "result": {"response": resp}}), "", 10.0, False
+
+            res_empty = agy_routed.run_routed_prompt(
+                prompt="Say hello",
+                category="default",
+                policy_path=pol_path,
+                workspace_dir=tmp,
+                runner=runner_empty,
+            )
+            self.assertTrue(res_empty["final_completion"])
+            self.assertIsNone(res_empty["task_validation_passed"])
+            self.assertEqual(res_empty["fallback_reason"], "empty_response")
+
+    def test_10_deterministic_provenance_sha256_and_timestamps(self):
+        rep_a = {
+            "recorded_at": "2026-11-27T21:56:22Z",
+            "results": [
+                {"model": "m1", "task_id": "t1", "category": "python_impl", "completed": True, "assertion_score": 1.0, "wall_ms": 100.0, "tool_calls_count": 2},
+                {"model": "m2", "task_id": "t2", "category": "bigquery_sql", "completed": True, "assertion_score": 1.0, "wall_ms": 150.0, "tool_calls_count": 3},
+            ],
+        }
+        rep_b = json.loads(json.dumps(rep_a))  # Identical content, round-tripped
+        cal_a = model_router.calibrate_routing_policy(rep_a)
+        cal_b = model_router.calibrate_routing_policy(rep_b)
+
+        prov_a = cal_a["provenance"]
+        self.assertEqual(prov_a["report_sha256"], cal_b["provenance"]["report_sha256"])
+        self.assertEqual(len(prov_a["report_sha256"]), 64)
+        self.assertEqual(prov_a["report_recorded_at"], "2026-11-27T21:56:22Z")
+        self.assertEqual(prov_a["report_tasks_count"], 2)
+        self.assertEqual(prov_a["report_models"], ["m1", "m2"])
+        self.assertEqual(cal_a["baseline_reference"], "2026-11-27T21:56:22Z")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "pol.json")
+            model_router.archive_and_write_policy(p, cal_a)
+            loaded = model_router.load_routing_policy(p)
+            self.assertEqual(loaded["provenance"]["report_sha256"], prov_a["report_sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

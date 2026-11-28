@@ -789,6 +789,169 @@ FIXTURE_BUILDERS: dict[str, Callable[[str], None]] = {
         ),
         "infra/locals.tf": "locals {\n  region = \"region-primary\"\n}\n",
     }),
+    "ho_py_impl_ring_buffer": lambda ws: _write_tree(ws, {
+        "ring_buffer.py": (
+            "from __future__ import annotations\n\n"
+            "class RingBuffer:\n"
+            "    def __init__(self, capacity: int) -> None:\n"
+            "        if capacity <= 0:\n"
+            "            raise ValueError('capacity must be positive')\n"
+            "        self.capacity = int(capacity)\n"
+            "        self._items: list[object] = []\n\n"
+            "    def append(self, item: object) -> None:\n"
+            "        raise NotImplementedError('Implement append')\n\n"
+            "    def snapshot(self) -> list[object]:\n"
+            "        raise NotImplementedError('Implement snapshot')\n"
+        ),
+        "test_ring_buffer.py": (
+            "import unittest\n"
+            "from ring_buffer import RingBuffer\n\n"
+            "class TestRingBuffer(unittest.TestCase):\n"
+            "    def test_fifo_and_overflow_overwrite(self):\n"
+            "        rb = RingBuffer(3)\n"
+            "        for v in ('a', 'b', 'c', 'd'):\n"
+            "            rb.append(v)\n"
+            "        self.assertEqual(rb.snapshot(), ['b', 'c', 'd'])\n"
+            "        snap = rb.snapshot()\n"
+            "        snap.append('mutated')\n"
+            "        self.assertEqual(rb.snapshot(), ['b', 'c', 'd'])\n\n"
+            "if __name__ == '__main__':\n"
+            "    unittest.main()\n"
+        ),
+    }),
+    "ho_py_impl_backoff_schedule": lambda ws: _write_tree(ws, {
+        "backoff.py": (
+            "from __future__ import annotations\n\n"
+            "def compute_delay_seconds(attempt: int, base_s: float = 0.5, cap_s: float = 30.0, jitter_ratio: float = 0.0) -> float:\n"
+            "    \"\"\"Compute capped exponential delay with deterministic `[0.0, 1.0]` jitter ratio.\"\"\"\n"
+            "    raise NotImplementedError('Implement compute_delay_seconds')\n"
+        ),
+        "test_backoff.py": (
+            "import unittest\n"
+            "from backoff import compute_delay_seconds\n\n"
+            "class TestBackoff(unittest.TestCase):\n"
+            "    def test_exponential_cap_and_validation(self):\n"
+            "        self.assertAlmostEqual(compute_delay_seconds(0, base_s=1.0, cap_s=10.0, jitter_ratio=0.0), 1.0)\n"
+            "        self.assertAlmostEqual(compute_delay_seconds(3, base_s=1.0, cap_s=10.0, jitter_ratio=0.0), 8.0)\n"
+            "        self.assertAlmostEqual(compute_delay_seconds(6, base_s=1.0, cap_s=10.0, jitter_ratio=0.0), 10.0)\n"
+            "        self.assertAlmostEqual(compute_delay_seconds(2, base_s=1.0, cap_s=10.0, jitter_ratio=0.5), 6.0)\n"
+            "        with self.assertRaises(ValueError):\n"
+            "            compute_delay_seconds(-1)\n\n"
+            "if __name__ == '__main__':\n"
+            "    unittest.main()\n"
+        ),
+    }),
+    "ho_bq_retention_cohort": lambda ws: _write_tree(ws, {
+        "docs/retention_spec.md": (
+            "# Signup Retention Cohort Spec\n"
+            "- Table: `analytics.signup_events` (`user_id STRING`, `signup_date DATE`, `active_date DATE`)\n"
+            "- Partitioned on `signup_date` (`require_partition_filter = true`).\n"
+            "- Write CTE SQL in `sql/retention_cohort.sql` filtering the last 60 days via `DATE_SUB`, computing day-7 active counts and `SAFE_DIVIDE` retention rate without `SELECT *`.\n"
+        ),
+    }),
+    "ho_bq_dedup_orders": lambda ws: _write_tree(ws, {
+        "docs/orders_spec.md": (
+            "# Latest Order Snapshot Spec\n"
+            "- Table: `commerce.order_events` (`order_id STRING`, `status STRING`, `amount_usd NUMERIC`, `updated_at TIMESTAMP`)\n"
+            "- Partitioned on `DATE(updated_at)` (last 14 days).\n"
+            "- Write CTE SQL in `sql/latest_orders.sql` using `QUALIFY ROW_NUMBER()` ordered by `updated_at DESC` without `SELECT *`.\n"
+        ),
+    }),
+    "ho_repo_inv_lock_leak": lambda ws: _write_tree(ws, {
+        "storage/lock.py": (
+            "def lock_path(path: str) -> str:\n"
+            "    return f'{path}.lock'\n\n"
+            "def open_state_for_write(path: str):\n"
+            "    # BUG: opens target path directly with 'w' before acquiring lock sidecar, causing truncation race!\n"
+            "    return open(path, 'w', encoding='utf-8')\n"
+        ),
+        "storage/index.py": (
+            "import os\n\n"
+            "def lookup_entry(base_dir: str, rel_name: str) -> str:\n"
+            "    # BUG: uses abspath instead of realpath, allowing symlink escapes outside base_dir!\n"
+            "    candidate = os.path.abspath(os.path.join(base_dir, rel_name))\n"
+            "    if not candidate.startswith(os.path.abspath(base_dir)):\n"
+            "        raise ValueError('Escape')\n"
+            "    return candidate\n"
+        ),
+    }),
+    "ho_repo_inv_cache_stale_ttl": lambda ws: _write_tree(ws, {
+        "cache/sync.py": (
+            "def is_ttl_expired(elapsed_seconds: float, ttl_seconds: float) -> bool:\n"
+            "    # BUG: strict '>' fails to expire when elapsed_seconds == ttl_seconds (especially ttl_seconds == 0)!\n"
+            "    return elapsed_seconds > ttl_seconds\n"
+        ),
+        "cache/parser.py": (
+            "def parse_model_csv(raw: str) -> list[str]:\n"
+            "    # BUG: splits on comma before stripping quotes/brackets, leaving unstripped artifacts on boundary tokens!\n"
+            "    return [p for p in raw.split(',') if p.strip()]\n"
+        ),
+    }),
+    "ho_dbg_ndjson_tail": lambda ws: _write_tree(ws, {
+        "ndjson_reader.py": (
+            "from __future__ import annotations\n"
+            "import json\n\n"
+            "def tail_valid_events(path: str, offset: int = 0) -> tuple[list[dict], int]:\n"
+            "    rows: list[dict] = []\n"
+            "    with open(path, 'rb') as f:\n"
+            "        f.seek(offset)\n"
+            "        for raw_line in f:\n"
+            "            # BUG: parses incomplete trailing line lacking '\\n' and loses safe byte cursor!\n"
+            "            rows.append(json.loads(raw_line.decode('utf-8')))\n"
+            "        return rows, f.tell()\n"
+        ),
+        "test_ndjson_reader.py": (
+            "import os\nimport tempfile\nimport unittest\n"
+            "from ndjson_reader import tail_valid_events\n\n"
+            "class TestNdjsonReader(unittest.TestCase):\n"
+            "    def test_ignores_torn_trailing_line(self):\n"
+            "        with tempfile.TemporaryDirectory() as tmp:\n"
+            "            p = os.path.join(tmp, 'stream.jsonl')\n"
+            "            with open(p, 'wb') as f:\n"
+            "                f.write(b'{\"ok\": 1}\\n{\"torn\": ')\n"
+            "            rows, new_off = tail_valid_events(p, 0)\n"
+            "            self.assertEqual(rows, [{'ok': 1}])\n"
+            "            self.assertEqual(new_off, len(b'{\"ok\": 1}\\n'))\n\n"
+            "if __name__ == '__main__':\n"
+            "    unittest.main()\n"
+        ),
+    }),
+    "ho_dbg_cmd_guard": lambda ws: _write_tree(ws, {
+        "cmd_guard.py": (
+            "from __future__ import annotations\n"
+            "import os\n"
+            "import shlex\n\n"
+            "def is_safe_readonly(command: str) -> bool:\n"
+            "    # BUG: unhandled ValueError on unbalanced quotes and allows 'rm' when flagged!\n"
+            "    tokens = shlex.split(command, posix=True)\n"
+            "    return bool(tokens) and os.path.basename(tokens[0]) in {'ls', 'cat'}\n"
+        ),
+        "test_cmd_guard.py": (
+            "import unittest\n"
+            "from cmd_guard import is_safe_readonly\n\n"
+            "class TestCmdGuard(unittest.TestCase):\n"
+            "    def test_fails_closed_on_malformed_quotes_and_chaining(self):\n"
+            "        self.assertTrue(is_safe_readonly('ls -la'))\n"
+            "        self.assertFalse(is_safe_readonly('ls \"unclosed'))\n"
+            "        self.assertFalse(is_safe_readonly('ls && rm -rf /tmp/x'))\n\n"
+            "if __name__ == '__main__':\n"
+            "    unittest.main()\n"
+        ),
+    }),
+    "ho_arch_gcs_lifecycle_tf": lambda ws: _write_tree(ws, {
+        "spec/storage_brief.md": (
+            "# Archival Storage Terraform Brief\n"
+            "- Write Terraform HCL to `infra/storage.tf`.\n"
+            "- Define `google_storage_bucket` (`archive`) in `region-primary` with `uniform_bucket_level_access = true`, CMEK `encryption` (`default_kms_key_name`), `versioning` (`enabled = true`), and `lifecycle_rule`.\n"
+        ),
+    }),
+    "ho_arch_wif_design": lambda ws: _write_tree(ws, {
+        "spec/wif_requirements.md": (
+            "# Keyless Workload Identity Architecture Spec\n"
+            "- Write `WIF_DESIGN.md` (strictly <= 320 words).\n"
+            "- Cover OIDC workload identity federation, short-lived credentials, least-privilege IAM roles, private egress controls, and prohibition of static service-account JSON keys.\n"
+        ),
+    }),
 }
 
 

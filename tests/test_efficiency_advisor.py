@@ -470,6 +470,48 @@ class TestEfficiencyAdvisor(unittest.TestCase):
                 mf.write(f"# Root\n- **[R-003]** *(promoted: 2026-11-27T18:00:00Z | source: legacy:0 | detector: efficiency_prompt_friction_v1)* {tip['proposed_rule']}\n")
             self.assertEqual(efficiency_advisor.resolve_tip_status(tip, ws, root_dir=root, now_utc=now), "promoted")
 
+    def test_6_detect_unbenchmarked_models_against_routing_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pol_path = os.path.join(tmp, "routing_policy.json")
+            with open(pol_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "default_route": {"primary_model": "gemini-3.8-flash-low", "fallback_models": ["gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "claude-sonnet-4-6"]},
+                    "category_routes": {},
+                }, f)
+
+            cache_1519 = {
+                "agy_version": "1.5.19",
+                "available_models": [
+                    "claude-opus-4-6-thinking",
+                    "claude-sonnet-4-6",
+                    "gemini-3.8-flash-high",
+                    "gemini-3.8-flash-low",
+                    "gemini-3.8-flash-medium",
+                    "gemini-4-hydrogen-high",
+                    "gemini-4-hydrogen-low",
+                    "gemini-4-hydrogen-medium",
+                    "gemini-4-hydrogen-xhigh",
+                    "gpt-oss-120b-medium",
+                ],
+                "newly_unlocked_models": [],
+            }
+            tips = efficiency_advisor.detect_capability_unlock(
+                tmp, cache=cache_1519, conv_ids=[], routing_policy_path=pol_path,
+            )
+            self.assertEqual(len(tips), 1)
+            expected_new = [
+                "claude-opus-4-6-thinking",
+                "gemini-3.8-flash-high",
+                "gemini-3.8-flash-medium",
+                "gemini-4-hydrogen-low",
+                "gemini-4-hydrogen-xhigh",
+                "gpt-oss-120b-medium",
+            ]
+            self.assertEqual(sorted(tips[0]["unbenchmarked_models"]), expected_new)
+            self.assertIn("--append-report", tips[0]["benchmark_command"])
+            for m in expected_new:
+                self.assertIn(m, tips[0]["matchedRule"])
+
 
 if __name__ == "__main__":
     unittest.main()

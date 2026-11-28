@@ -39,8 +39,8 @@ asciinema rec --title "AGY Engineering Productivity Toolkit (90s)" -c "bash exam
 
 ### `[50–70s]` 4. Intelligent Execution: Category-Calibrated Routing
 - **On screen:** `agy_routed.py --category bigquery_sql --print-route` and `-p "Debug failing unittest traceback" --print-model`.
-- **Narration cue:** *"Instead of guessing which model to call, our calibrated router picks the strongest model per task type—hydrogen-medium for SQL and repo exploration, flash-low for Python and debugging—with automatic clean-sandbox fallback."*
+- **Narration cue:** *"Instead of guessing which model to call, our calibrated router picks the strongest model per task type—hydrogen-medium for SQL and repo exploration, flash-low for Python and debugging—with automatic clean-workspace fallback."*
 
 ### `[70–90s]` 5. Measured Evidence: Isolated Holdout Verification
-- **On screen:** `eval_models.py --tasks-file benchmarks/tasks_v2_holdout.json --dry-run` verifies 5/5 holdout tasks offline (matching our live 100-run V2 matrix and 5/5 `1.000` holdout score).
-- **Narration cue:** *"Sixty-six unit tests, 100 live sandbox benchmark runs, and 5 out of 5 on unseen holdout tasks—zero third-party dependencies, standard library Python 3.11+."*
+- **On screen:** `eval_models.py --tasks-file benchmarks/tasks_v2_holdout.json --dry-run` verifies all 15 disjoint holdout tasks offline (expanding on our Nov 27 live 100-run V2 matrix and 5/5 `1.000` baseline holdout run).
+- **Narration cue:** *"Automated unit tests, 100 live disposable-workspace benchmark runs, and verified holdout suites—zero third-party dependencies, standard library Python 3.11+."*

@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
   "calibrated": true,
-  "calibrated_at": "2026-11-27T00:00:00Z",
-  "baseline_reference": "sample-baseline",
+  "calibrated_at": "2026-11-27T21:56:22Z",
+  "baseline_reference": "2026-11-27T21:56:22Z",
+  "provenance": {
+    "report_sha256": "0779a3b6bc5ba6bf6d406c2aeda8d414fa8f9bf91dae83c913e73d2385f4abcb",
+    "report_recorded_at": "2026-11-27T21:56:22Z",
+    "report_tasks_count": 25,
+    "report_models_count": 4,
+    "report_models": [
+      "claude-sonnet-4-6",
+      "gemini-3.8-flash-low",
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-medium"
+    ],
+    "baseline_reference": "2026-11-27T21:56:22Z"
+  },
   "calibration_thresholds": {
     "min_completion_rate": 0.8,
     "min_avg_score": 0.85

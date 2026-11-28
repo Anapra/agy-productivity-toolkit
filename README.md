@@ -17,7 +17,7 @@
 
 - **Zero Context Drift & Strict Isolation:** Persists workspace context safely across sessions while quarantining sensitive directories (`AGY_PRIVATE_DIR`) from sibling projects and shell commands.
 - **Human-Governed Learning (No Silent Self-Modification):** Mined corrections and telemetry-detected friction wait in staging until an engineer explicitly runs `--promote`, `--reject`, or `--retire`.
-- **Empirically Calibrated Multi-Model Execution:** Routes tasks by engineering category (`python_impl`, `bigquery_sql`, `repo_investigation`, `terminal_debugging`, `arch_infra_plan`) with clean-sandbox fallback (`5/5` holdout validation, `1.000` score).
+- **Empirically Calibrated Multi-Model Execution:** Routes tasks by engineering category (`python_impl`, `bigquery_sql`, `repo_investigation`, `terminal_debugging`, `arch_infra_plan`) with clean-workspace fallback escalation (`5/5` live holdout validation on the Nov 27 baseline, `1.000` score).
 - **See It Live:** Run the self-contained **[90-Second Terminal Demo](#08--quickstart--90-second-demo)** (`bash examples/run_demo.sh`).
 
 ---
@@ -71,7 +71,7 @@ Rather than guessing how the workflow slowed down day-to-day work, the toolkit i
 
 - **Human-Supervised Continuous Improvement:** Unlike autonomous self-modifying agents, this framework separates *detection* (`Stop` / `efficiency_advisor`) from *commitment* (`promote_candidate.py`). Every rule retains conversation provenance, timestamp, and non-reusable `R-nnn` IDs (`retired_rules.md`).
 - **True Multi-Workspace Quarantine:** Sensitive directories configured via `AGY_PRIVATE_DIR` cannot leak candidates into root briefings, cannot be read by sibling workspace shell calls, and are excluded from benchmark corpus mining.
-- **Tool-Enabled Empirical Calibration (Zero Hype Routing):** Model preferences come from `100` isolated sandbox runs verified on actual disk mutations, AST/SQL/HCL validators, read-only shell audits, and terminal exit codes—not subjective prompt vibes.
+- **Tool-Enabled Empirical Calibration (Zero Hype Routing):** Model preferences come from `100` isolated disposable-workspace runs verified on actual disk mutations, AST/SQL/HCL validators, read-only shell audits, and terminal exit codes—not subjective prompt vibes.
 - **Zero External Runtime Dependencies:** Built in **100% Python 3.11+ standard library** (`fcntl`, `sqlite3`, `shlex`, `ast`, `subprocess`, `unittest`) so there is no dependency bloat or supply-chain surface.
 
 ---
@@ -85,7 +85,7 @@ Rather than guessing how the workflow slowed down day-to-day work, the toolkit i
 ### Framework Metrics Snapshot
 - **13** active workspaces audited (`learning_quality_report.py`)
 - **10** local CLI models discovered and synced (`capability_cache.json`)
-- **46/46 -> 66/66** passing unit tests (expanded from efficiency-advisor milestone coverage to model routing, fail-closed diff verification, holdout suite, and sandbox hardening)
+- **46/46 -> 74/74** passing unit tests (expanded from efficiency-advisor milestone coverage to model routing, fail-closed diff/validator verification, 15-task holdout suite, sanitized env/isolation, and clean-wheel venv packaging)
 - **4** active promoted behavioral rules in the root workspace (`R-002` through `R-005`)
 
 ### Benchmark Progression (Text Pilot -> 100-Run Tool Matrix -> Out-of-Sample Holdout)
@@ -93,8 +93,8 @@ Rather than guessing how the workflow slowed down day-to-day work, the toolkit i
 #### Initial 5-Task Text-Only Pilot (`AvgTools = 0.00`)
 An initial 5-task prompt-only baseline (`benchmarks/tasks.json`) showed why workspace fixtures are essential: `AvgTools` was **`0.00`** across all 4 models (`gemini-4-hydrogen-medium`: `4/5`, `gemini-3.8-flash-low`: `3/5`, `gemini-4-hydrogen-high`: `3/5`, `claude-sonnet-4-6`: `2/5` / `35.4s` mean), measuring standalone text generation instead of file exploration, editing, and test verification.
 
-#### V2 Tool-Enabled 25-Task Benchmark (100 Live Sandbox Runs + Out-of-Sample Holdout)
-Evaluated across 25 tool-requiring tasks in 5 engineering categories (`python_impl`, `bigquery_sql`, `repo_investigation`, `terminal_debugging`, `arch_infra_plan`) inside isolated `tempfile.mkdtemp()` sandboxes with Antigravity `stream-json` verification, followed by live `routed-policy` evaluation on 5 unseen holdout tasks (`benchmarks/tasks_v2_holdout.json`):
+#### V2 Tool-Enabled 25-Task Benchmark (100 Live Disposable-Workspace Runs + Out-of-Sample Holdout)
+Evaluated across 25 tool-requiring tasks in 5 engineering categories (`python_impl`, `bigquery_sql`, `repo_investigation`, `terminal_debugging`, `arch_infra_plan`) inside isolated disposable `tempfile.mkdtemp()` workspaces (`AGY_DISABLE_HOOKS=1` + sanitized subprocess env + optional `--isolation agy-sandbox|unshare-net`) with Antigravity `stream-json` verification, followed by live `routed-policy` validation on the Nov 27 5-task holdout baseline (`benchmarks/tasks_v2_holdout.json`, now expanded to 15 disjoint tasks for regression testing):
 
 | Model | Overall (25 Tasks) | Avg Score | Avg Tools | Mean Latency | Routed Primary Categories |
 |-------|--------------------|-----------|-----------|--------------|---------------------------|
@@ -141,7 +141,7 @@ Evaluated across 25 tool-requiring tasks in 5 engineering categories (`python_im
 3. **Quality-first calibration prevents speed from masking lower reliability:** Ranking qualifying models (`>= 80%` completion, `>= 0.85` score) by completion rate and assertion score before latency chooses `gemini-3.8-flash-low` (`5/5`, `33.2s`) over faster `gemini-4-hydrogen-medium` (`4/5`, `28.6s`) on `terminal_debugging`, paired with `claude-sonnet-4-6` (`5/5`) as `Fallback 1`.
 4. **Larger reasoning tiers do not guarantee higher tool-use accuracy:** `gemini-4-hydrogen-high` (`21/25`, `0.933`) trails both `gemini-3.8-flash-low` and `gemini-4-hydrogen-medium` due to HCL/assertion misses in `arch_infra_plan` (`3/5`, `0.716`), while `claude-sonnet-4-6` (`20/25`) struggles primarily on `bigquery_sql` (`2/5`, `0.877`).
 5. **Distinct latency vs. token/tool profiles justify task-level routing:** `claude-sonnet-4-6` sends the fewest input tokens (`34k–48k` per 5-task category vs. `77k–125k` for Gemini models) at higher wall-clock latency (`40.7s` overall; `56.3s` on `repo_investigation`), whereas `gemini-3.8-flash-low` produces compact outputs (`3.4k–5.7k` tokens) alongside higher step counts during debugging (`11.20` avg tools).
-6. **Clean-workspace fallback escalation rescues failing out-of-sample tasks:** Across the unseen 5-task holdout suite, `routed-policy` achieved **5/5 (`100%`, `1.000` avg score, `6.60` avg tools, `29.7s` P50, `94,582 / 6,127` tokens)**; when `gemini-3.8-flash-low` failed assertions on `holdout_arch_infra_vpcsc_tf` (`0.3077`), `model_router.run_with_fallback()` cleanly wiped the temp sandbox and escalated through `claude-sonnet-4-6` (`0.9231`) and `gemini-4-hydrogen-medium` (`0.9231`) to `gemini-4-hydrogen-high` (`1.000` in `29.7s`).
+6. **Clean-workspace fallback escalation rescues failing out-of-sample tasks:** Across the unseen Nov 27 5-task holdout baseline, `routed-policy` achieved **5/5 (`100%`, `1.000` avg score, `6.60` avg tools, `29.7s` P50, `94,582 / 6,127` tokens)**; when `gemini-3.8-flash-low` failed assertions on `holdout_arch_infra_vpcsc_tf` (`0.3077`), `model_router.run_with_fallback()` cleanly discarded the temp workspace and escalated through `claude-sonnet-4-6` (`0.9231`) and `gemini-4-hydrogen-medium` (`0.9231`) to `gemini-4-hydrogen-high` (`1.000` in `29.7s`).
 
 ---
 
@@ -156,7 +156,7 @@ This framework began as a personal productivity project after starting on Gemini
 2. **Continuous Learning Pipeline (`miner_core.py`, `universal_stop_miner.py`, `eval_miner.py`):** Byte-offset JSONL tailing with torn-line recovery, `1.5s` latency budgets, secret redaction, and corpus-calibrated regex detectors.
 3. **Human-Supervised Memory (`promote_candidate.py`):** POSIX `fcntl` locked atomic updates across `candidates.jsonl`, `mined_rules.md`, and `retired_rules.md` with Jaccard overlap checks and token caps.
 4. **Efficiency & Observability (`hook_telemetry.py`, `hook_latency_report.py`, `efficiency_advisor.py`, `learning_quality_report.py`):** Zero-PII scalar event logs (`0600` atomic rotation), P50/P95 budget audits, capability-gated friction tips, and post-promotion repeat-correction tracking.
-5. **Model Intelligence (`eval_models.py`, `model_router.py`, `agy_routed.py`):** Disposable `mkdtemp()` sandboxes, `AGY_DISABLE_HOOKS=1` isolation, `auto_approve_command` verified read-only shell exploration, quality-first calibration with policy archiving, and headless/interactive routing.
+5. **Model Intelligence (`eval_models.py`, `model_router.py`, `agy_routed.py`):** Disposable `mkdtemp()` workspaces, `AGY_DISABLE_HOOKS=1` hook suppression, sanitized subprocess env, optional `--isolation agy-sandbox|unshare-net`, `auto_approve_command` verified read-only shell exploration, quality-first calibration with policy archiving, and headless/interactive routing.
 
 ### Module Reference & Security
 
@@ -170,7 +170,7 @@ This framework began as a personal productivity project after starting on Gemini
 | 6 | Human rule governance | `promote_candidate.py`, `rule_registry.py` | Atomic promote/reject/retire, Jaccard overlap & token budget caps |
 | 7 | Zero-PII hook telemetry | `hook_telemetry.py`, `hook_latency_report.py` | Whitelisted scalar fields, `0600` rotation, P50/P95 budget checks |
 | 8 | Learning & efficiency audit | `learning_quality_report.py`, `efficiency_advisor.py` | Delivery gaps, repeat-correction rate, capability-gated friction tips |
-| 9 | Model evaluation & routing | `eval_models.py`, `model_router.py`, `agy_routed.py` | Isolated `mkdtemp()` sandboxes, `stream-json` metrics, fallback routing |
+| 9 | Model evaluation & routing | `eval_models.py`, `model_router.py`, `agy_routed.py` | Isolated `mkdtemp()` workspaces, `stream-json` metrics, fallback routing |
 
 For full threat model details, deny-list patterns, and known guard boundaries, see [SECURITY.md](SECURITY.md).
 
@@ -183,12 +183,12 @@ agy-productivity-toolkit/
 ├── LICENSE
 ├── pyproject.toml
 ├── agy_toolkit/          # 17 stdlib-only modules (config, hooks, mining, governance, routing, evals)
-├── benchmarks/           # Sanitized 25-task V2 suite, 5-task holdout, fixture builders, calibrated policy
+├── benchmarks/           # Sanitized 25-task V2 suite, 15-task holdout, fixture builders, calibrated policy
 ├── docs/
 │   ├── DEMO_SCRIPT.md    # 90-second terminal recording storyboard
 │   └── assets/           # feedback-loop.svg & evidence-card.svg
 ├── examples/             # hooks.json template, synthetic JSONL/MD/JSON samples, run_demo.sh
-└── tests/                # 7 unittest suites (66 passing tests)
+└── tests/                # 8 unittest suites (including clean-wheel venv verification)
 ```
 
 ---
@@ -201,12 +201,12 @@ agy-productivity-toolkit/
 git clone https://github.com/Anapra/agy-productivity-toolkit.git
 cd agy-productivity-toolkit
 
-# Run all 66 unit tests (Python 3.11+ stdlib only, zero pip dependencies)
+# Run all unit tests (Python 3.11+ stdlib only, zero pip dependencies)
 python3 -m unittest discover -s tests -v
 
-# Verify 25-task V2 and 5-task holdout suites offline
-python3 -m agy_toolkit.eval_models --dry-run
-python3 -m agy_toolkit.eval_models --tasks-file benchmarks/tasks_v2_holdout.json --dry-run
+# Verify 25-task V2 and 15-task holdout suites offline
+python3 -m agy_toolkit.eval_models --suite v2 --dry-run
+python3 -m agy_toolkit.eval_models --suite holdout --dry-run
 ```
 
 ### 2. Run the Self-Contained 90-Second Demo
@@ -223,7 +223,7 @@ bash examples/run_demo.sh
 | `15–30s` | **System observes** | `hook_latency_report.py` summarizes telemetry; `universal_stop_miner.py` stages a correction |
 | `30–50s` | **Learns & human approves** | `promote_candidate.py --promote 1` writes `R-001`; `universal_session_start.py` reloads it |
 | `50–70s` | **Intelligent routing** | `agy_routed.py --print-route` & `--print-model` pick category winners |
-| `70–90s` | **Measured evidence** | `eval_models.py --tasks-file benchmarks/tasks_v2_holdout.json --dry-run` verifies 5/5 holdout checks |
+| `70–90s` | **Measured evidence** | `eval_models.py --tasks-file benchmarks/tasks_v2_holdout.json --dry-run` verifies all 15 holdout tasks |
 
 See [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) for the narration script synced to each beat.
 

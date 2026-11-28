@@ -2,11 +2,12 @@
 """
 Daily Calibrated CLI Router Wrapper (`agy_routed.py`, Stdlib-Only).
 
-Routes prompts or interactive sessions using `scripts/benchmarks/routing_policy.json`:
+Routes prompts or interactive sessions using `benchmarks/routing_policy.json`:
 - `--print-model`: Print selected primary model for `--category` / prompt
 - `--print-route`: Print JSON route details (category, primary_model, fallbacks, budgets)
 - `--interactive`: Replace process with `agy --model <primary_model>`
 - `-p <prompt>`: Execute headless with automatic fallback via `model_router.run_with_fallback()`
+- `--verify-cmd`: Optional shell=False verification command run before accepting completion
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -27,6 +29,7 @@ if _REPO_ROOT not in sys.path:
 from agy_toolkit.eval_models import _extract_agy_metrics  # noqa: E402
 from agy_toolkit.model_router import (  # noqa: E402
     DEFAULT_POLICY_PATH,
+    OPERATIONAL_ATTEMPT_EXCEPTIONS,
     load_routing_policy,
     run_with_fallback,
     select_route,
@@ -97,6 +100,23 @@ def _default_daily_runner(
         return 124, out, f"TimeoutExpired after {timeout}s", wall_ms, True
 
 
+def _run_task_verification(
+    verify_cmd: list[str] | str,
+    workspace_dir: str,
+    timeout: float = 60.0,
+) -> tuple[bool, str]:
+    """Execute optional shell=False post-attempt verification in `workspace_dir`."""
+    argv = shlex.split(verify_cmd, posix=True) if isinstance(verify_cmd, str) else [str(c) for c in verify_cmd]
+    if not argv:
+        return False, "Empty verify_cmd"
+    try:
+        res = subprocess.run(argv, shell=False, cwd=workspace_dir, capture_output=True, text=True, timeout=timeout)
+        combined = ((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip()
+        return res.returncode == 0, combined[:500]
+    except OPERATIONAL_ATTEMPT_EXCEPTIONS as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:500]
+
+
 def run_routed_prompt(
     *,
     prompt: str,
@@ -104,6 +124,7 @@ def run_routed_prompt(
     policy_path: str = DEFAULT_POLICY_PATH,
     workspace_dir: str | None = None,
     timeout: float = 120.0,
+    verify_cmd: list[str] | str | None = None,
     runner: Callable[[str, dict[str, Any], str, float], tuple[int, str, str, float, bool]] | None = None,
 ) -> dict[str, Any]:
     policy = load_routing_policy(policy_path)
@@ -116,14 +137,29 @@ def run_routed_prompt(
         rc, out, err, wall_ms, timed_out = exec_fn(model, task_copy, ws, timeout)
         metrics = _extract_agy_metrics(out or err, caller_cwd=ws)
         resp_text = str(metrics.get("response_text") or "").strip()
-        completed = bool(rc == 0 and not timed_out and resp_text)
+        process_success = bool(rc == 0 and not timed_out)
+        response_present = bool(resp_text)
+        task_validation_passed: bool | None = None
+        verify_output = ""
+        if verify_cmd and process_success and response_present:
+            task_validation_passed, verify_output = _run_task_verification(
+                verify_cmd, ws, timeout=min(float(timeout), 60.0),
+            )
+        final_completion = bool(
+            process_success and response_present and (task_validation_passed is not False)
+        )
         return {
             "model": model,
             "task_id": task_copy["id"],
             "category": resolved_cat,
-            "completed": completed,
-            "assertion_score": 1.0 if completed else 0.0,
+            "completed": final_completion,
+            "process_success": process_success,
+            "response_present": response_present,
+            "task_validation_passed": task_validation_passed,
+            "final_completion": final_completion,
+            "assertion_score": 1.0 if final_completion else 0.0,
             "response_text": resp_text,
+            "verify_output": verify_output,
             "stderr": err,
             "tool_calls_count": int(metrics.get("tool_calls_count", 0)),
             "wall_ms": wall_ms,
@@ -144,6 +180,7 @@ def main() -> None:
     parser.add_argument("--category", default=None, help="Explicit task category override")
     parser.add_argument("--policy", default=DEFAULT_POLICY_PATH, help="Path to routing_policy.json")
     parser.add_argument("--workspace", default=None, help="Working directory (defaults to current directory)")
+    parser.add_argument("--verify-cmd", default=None, help="Optional shell=False verification command to run before accepting primary response")
     parser.add_argument("--print-model", action="store_true", help="Print selected primary model and exit")
     parser.add_argument("--print-route", action="store_true", help="Print resolved route JSON and exit")
     parser.add_argument("--interactive", action="store_true", help="Launch interactive agy session on selected primary model")
@@ -177,18 +214,20 @@ def main() -> None:
         policy_path=args.policy,
         workspace_dir=ws,
         timeout=args.timeout,
+        verify_cmd=args.verify_cmd,
     )
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         print(result.get("response_text") or "")
         fb = f" fallback={result['fallback_reason']}" if result.get("fallback_triggered") else ""
+        ver = f" validated={result['task_validation_passed']}" if result.get("task_validation_passed") is not None else ""
         print(
             f"[agy_routed] category={result['category']} primary={result['primary_model']} "
-            f"final={result['final_model']} attempts={len(result['attempt_history'])}{fb}",
+            f"final={result['final_model']} attempts={len(result['attempt_history'])}{ver}{fb}",
             file=sys.stderr,
         )
-    if not result.get("completed"):
+    if not result.get("final_completion", result.get("completed")):
         sys.exit(int(result.get("exit_code") or 1))
 
 

@@ -665,6 +665,35 @@ def detect_repeated_prompts(
     return []
 
 
+def _load_calibrated_models(policy_path: str | None) -> set[str]:
+    """Return lowercase model IDs already represented in `routing_policy.json`."""
+    if not policy_path or not os.path.exists(policy_path):
+        return set()
+    try:
+        with open(policy_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    models: set[str] = set()
+    routes: list[Any] = [data.get("default_route")]
+    cat_routes = data.get("category_routes")
+    if isinstance(cat_routes, dict):
+        routes.extend(cat_routes.values())
+    for rt in routes:
+        if not isinstance(rt, dict):
+            continue
+        pm = str(rt.get("primary_model") or "").strip().lower()
+        if pm:
+            models.add(pm)
+        for fb in rt.get("fallback_models") or []:
+            fb_s = str(fb).strip().lower()
+            if fb_s:
+                models.add(fb_s)
+    return models
+
+
 def detect_capability_unlock(
     workspace_dir: str,
     *,
@@ -672,14 +701,21 @@ def detect_capability_unlock(
     conv_ids: list[str] | None = None,
     brain_dir: str = BRAIN_DIR,
     db_path: str = DB_PATH,
+    routing_policy_path: str | None = None,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Detector 4: Surface newly unlocked verified models/flags relevant to workspace usage."""
+    """Detector 4: Surface newly unlocked or unbenchmarked verified `agy` models."""
     if not cache:
         return []
-    avail_set = {str(m).lower(): str(m) for m in cache.get("available_models", []) if m}
-    unlocked = [avail_set[m.lower()] for m in cache.get("newly_unlocked_models", []) if m.lower() in avail_set]
-    if not unlocked:
+    avail_map = {str(m).lower(): str(m) for m in cache.get("available_models", []) if m}
+    unlocked = [avail_map[m.lower()] for m in cache.get("newly_unlocked_models", []) if m.lower() in avail_map]
+    calibrated_models = _load_calibrated_models(routing_policy_path)
+    unbenchmarked = [
+        m for m in avail_map.values()
+        if calibrated_models and m.lower() not in calibrated_models
+    ]
+    discovered = list(dict.fromkeys([*unlocked, *unbenchmarked]))
+    if not discovered:
         return []
 
     cids = conv_ids if conv_ids is not None else get_workspace_conversations(workspace_dir, limit=5, db_path=db_path)
@@ -703,23 +739,45 @@ def detect_capability_unlock(
         except Exception:
             continue
 
-    top_model = unlocked[0]
     dominant = tool_counts.most_common(1)[0] if tool_counts else ("general", 0)
-    evidence = (
-        f"Local `agy models` newly reports `{top_model}` available "
-        f"(workspace dominant tool: {dominant[0]} x{dominant[1]})"
-    )
-    return [
-        _make_tip(
-            tip_key=f"efficiency_capability_unlock_v1:{top_model}",
-            detector_id="efficiency_capability_unlock_v1",
-            summary=f"New model `{top_model}` available in `agy`",
-            proposed_rule=f"Consider pairing `{top_model}` via `--model {top_model}` for complex {os.path.basename(os.path.realpath(workspace_dir))} workflows.",
-            evidence=evidence,
-            workspace_dir=workspace_dir,
-            now_utc=now_utc,
+    cand_report = os.path.join(config.get_telemetry_dir(), "model_eval_v2_1519_candidate.json")
+    models_arg = " ".join(discovered)
+    eval_cmd = f"python3 {os.path.join(SCRIPTS_DIR, 'eval_models.py')} --models {models_arg} --output {cand_report} --append-report"
+
+    if len(discovered) == 1:
+        top_model = discovered[0]
+        tip_key = f"efficiency_capability_unlock_v1:{top_model}"
+        summary = f"New model `{top_model}` available in `agy`"
+        proposed_rule = (
+            f"Consider evaluating `{top_model}` via `{eval_cmd}` before updating routing_policy.json."
+            if unbenchmarked
+            else f"Consider pairing `{top_model}` via `--model {top_model}` for complex {os.path.basename(os.path.realpath(workspace_dir))} workflows."
         )
-    ]
+        evidence = (
+            f"Local `agy models` newly reports `{top_model}` available "
+            f"(workspace dominant tool: {dominant[0]} x{dominant[1]})"
+        )
+    else:
+        tip_key = f"efficiency_capability_unlock_v1:batch:{len(discovered)}:{hashlib.sha256(models_arg.encode('utf-8')).hexdigest()[:8]}"
+        summary = f"{len(discovered)} unbenchmarked `agy` models available: {', '.join(discovered)}"
+        proposed_rule = f"Benchmark new models cleanly without altering live routing: `{eval_cmd}`"
+        evidence = (
+            f"`agy models` reports {len(discovered)} model(s) absent from routing_policy.json "
+            f"(workspace dominant tool: {dominant[0]} x{dominant[1]})"
+        )
+
+    tip = _make_tip(
+        tip_key=tip_key,
+        detector_id="efficiency_capability_unlock_v1",
+        summary=summary,
+        proposed_rule=proposed_rule,
+        evidence=evidence,
+        workspace_dir=workspace_dir,
+        now_utc=now_utc,
+    )
+    tip["unbenchmarked_models"] = discovered
+    tip["benchmark_command"] = eval_cmd
+    return [tip]
 
 
 def scaffold_skill(workspace_dir: str, skill_name: str, summary: str, proposed_rule: str) -> str:
@@ -851,6 +909,7 @@ def run_efficiency_advisory(
     brain_dir: str = BRAIN_DIR,
     builtin_skills_dir: str = BUILTIN_SKILLS_DIR,
     root_dir: str = ROOT_DIR,
+    routing_policy_path: str | None = None,
     now_utc: datetime | None = None,
     cmd_runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
 ) -> dict[str, Any]:
@@ -894,12 +953,21 @@ def run_efficiency_advisory(
             },
         }
 
+    eff_policy_path = routing_policy_path if routing_policy_path is not None else config.get_routing_policy_path()
     conv_ids = get_workspace_conversations(ws_real, limit=15, db_path=db_path)
     raw_tips: list[dict[str, Any]] = []
     raw_tips.extend(detect_prompt_friction(ws_real, telemetry_path=telemetry_path, now_utc=now))
     raw_tips.extend(detect_sequential_batch(ws_real, conv_ids=conv_ids[:5], brain_dir=brain_dir, db_path=db_path, cache=cache, now_utc=now))
     raw_tips.extend(detect_repeated_prompts(ws_real, conv_ids=conv_ids, brain_dir=brain_dir, db_path=db_path, now_utc=now))
-    raw_tips.extend(detect_capability_unlock(ws_real, cache=cache, conv_ids=conv_ids[:5], brain_dir=brain_dir, db_path=db_path, now_utc=now))
+    raw_tips.extend(detect_capability_unlock(
+        ws_real,
+        cache=cache,
+        conv_ids=conv_ids[:5],
+        brain_dir=brain_dir,
+        db_path=db_path,
+        routing_policy_path=eff_policy_path,
+        now_utc=now,
+    ))
 
     resolved_tips: list[dict[str, Any]] = []
     to_stage: list[dict[str, Any]] = []

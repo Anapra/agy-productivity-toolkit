@@ -12,11 +12,40 @@ be overridden via environment variables:
 from __future__ import annotations
 
 import os
+import sys
+from importlib import resources
 from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent
-BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+
+
+def get_benchmarks_dir() -> Path:
+    """Resolve `benchmarks` directory from source checkout or installed wheel package data."""
+    checkout_dir = REPO_ROOT / "benchmarks"
+    if (checkout_dir / "tasks_v2.json").is_file() or checkout_dir.is_dir():
+        return checkout_dir
+    try:
+        pkg_dir = Path(str(resources.files("benchmarks")))
+        if pkg_dir.is_dir():
+            return pkg_dir
+    except Exception:
+        pass
+    return checkout_dir
+
+
+def get_examples_dir() -> Path:
+    """Resolve `examples` directory from source checkout or installed wheel share data."""
+    checkout_dir = REPO_ROOT / "examples"
+    if checkout_dir.is_dir():
+        return checkout_dir
+    installed_dir = Path(sys.prefix) / "share" / "agy-productivity-toolkit" / "examples"
+    if installed_dir.is_dir():
+        return installed_dir
+    return checkout_dir
+
+
+BENCHMARKS_DIR = get_benchmarks_dir()
 
 
 def get_workspace_root() -> str:
@@ -46,7 +75,7 @@ def get_routing_policy_path() -> str:
     env_val = os.environ.get("AGY_ROUTING_POLICY_PATH", "").strip()
     if env_val:
         return os.path.realpath(os.path.expanduser(env_val))
-    return str(BENCHMARKS_DIR / "routing_policy.json")
+    return str(get_benchmarks_dir() / "routing_policy.json")
 
 
 def is_hooks_disabled() -> bool:

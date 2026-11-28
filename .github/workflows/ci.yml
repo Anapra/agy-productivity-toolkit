@@ -30,10 +30,22 @@ jobs:
       - name: Run unit test suite
         run: python3 -m unittest discover -s tests -v
 
+      - name: Verify clean-install wheel in isolated venv
+        run: |
+          python3 -m pip install --upgrade pip setuptools wheel
+          TMP_VENV="$(mktemp -d)"
+          trap 'rm -rf "$TMP_VENV"' EXIT
+          python3 -m pip wheel --no-deps --no-build-isolation -w "$TMP_VENV/dist" .
+          python3 -m venv "$TMP_VENV/venv"
+          "$TMP_VENV/venv/bin/pip" install --no-index "$TMP_VENV/dist/"*.whl
+          (cd "$TMP_VENV" && "$TMP_VENV/venv/bin/agy-eval-models" --suite v2 --dry-run)
+          (cd "$TMP_VENV" && "$TMP_VENV/venv/bin/agy-eval-models" --suite holdout --dry-run)
+          (cd "$TMP_VENV" && "$TMP_VENV/venv/bin/agy-routed" --category bigquery_sql --print-route)
+
       - name: Run V2 25-task benchmark dry-run
         run: python3 agy_toolkit/eval_models.py --dry-run
 
-      - name: Run 5-task holdout benchmark dry-run
+      - name: Run 15-task holdout benchmark dry-run
         run: python3 agy_toolkit/eval_models.py --tasks-file benchmarks/tasks_v2_holdout.json --dry-run
 
       - name: Execute 90-second demo workflow

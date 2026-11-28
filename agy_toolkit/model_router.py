@@ -12,10 +12,12 @@ Implements:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -26,9 +28,51 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 from agy_toolkit import config  # noqa: E402
+
 DEFAULT_POLICY_PATH = config.get_routing_policy_path()
-DEFAULT_HISTORY_DIR = str(config.BENCHMARKS_DIR / "history")
+DEFAULT_HISTORY_DIR = str(config.get_benchmarks_dir() / "history")
 BASELINE_REFERENCE_TS = "sample-baseline"
+
+# Only operational/transient runtime failures should convert into fallback escalations;
+# programming errors (TypeError, KeyError, AttributeError, ValueError, etc.) must propagate.
+OPERATIONAL_ATTEMPT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    subprocess.SubprocessError,
+    TimeoutError,
+    OSError,
+    json.JSONDecodeError,
+    RuntimeError,
+)
+
+
+def compute_report_sha256(report_data: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest over canonicalized benchmark results and batches."""
+    rows = report_data.get("results")
+    if rows is None:
+        rows = report_data.get("runs") or []
+    canonical_obj: dict[str, Any] = {"results": rows}
+    if report_data.get("batches"):
+        canonical_obj["batches"] = report_data["batches"]
+    encoded = json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _extract_report_recorded_at(report_data: dict[str, Any], results: list[dict[str, Any]]) -> str:
+    top_ts = str(report_data.get("recorded_at") or "").strip()
+    if top_ts:
+        return top_ts
+    batches = report_data.get("batches")
+    if isinstance(batches, list) and batches:
+        for batch in reversed(batches):
+            if isinstance(batch, dict):
+                bts = str(batch.get("recorded_at") or "").strip()
+                if bts and bts != "prior":
+                    return bts
+    row_ts = [
+        str(r.get("batch_recorded_at") or r.get("recorded_at") or "").strip()
+        for r in results
+        if isinstance(r, dict) and (r.get("batch_recorded_at") or r.get("recorded_at"))
+    ]
+    return max(row_ts) if row_ts else ""
 
 
 def _normalize_route(raw: dict[str, Any], defaults: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -66,7 +110,7 @@ def load_routing_policy(path: str = DEFAULT_POLICY_PATH) -> dict[str, Any]:
         for cat, cfg in raw_cats.items()
         if isinstance(cfg, dict)
     }
-    return {
+    policy: dict[str, Any] = {
         "schema_version": int(data.get("schema_version", 1)),
         "calibrated": bool(data.get("calibrated", False)),
         "calibrated_at": str(data.get("calibrated_at") or ""),
@@ -75,6 +119,9 @@ def load_routing_policy(path: str = DEFAULT_POLICY_PATH) -> dict[str, Any]:
         "default_route": default_route,
         "category_routes": cat_routes,
     }
+    if isinstance(data.get("provenance"), dict):
+        policy["provenance"] = dict(data["provenance"])
+    return policy
 
 
 def select_route(task: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
@@ -94,7 +141,13 @@ def evaluate_attempt_escalation(attempt_result: dict[str, Any], route: dict[str,
     exit_code = int(attempt_result.get("exit_code", 0))
     if exit_code != 0:
         return True, f"exit_code_{exit_code}"
-    if not bool(attempt_result.get("completed")):
+    if attempt_result.get("response_present") is False:
+        return True, "empty_response"
+    if attempt_result.get("task_validation_passed") is False:
+        return True, "validation_failed"
+
+    final_ok = attempt_result["final_completion"] if "final_completion" in attempt_result else attempt_result.get("completed")
+    if not bool(final_ok):
         return True, "assertions_failed"
 
     max_wall_ms = route.get("max_wall_ms")
@@ -116,6 +169,29 @@ def evaluate_attempt_escalation(attempt_result: dict[str, Any], route: dict[str,
     return False, ""
 
 
+def _build_operational_failure_result(model: str, task: dict[str, Any], exc: BaseException) -> dict[str, Any]:
+    is_timeout = isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+    return {
+        "model": model,
+        "task_id": str(task.get("id") or ""),
+        "category": str(task.get("category") or ""),
+        "completed": False,
+        "process_success": False,
+        "response_present": False,
+        "task_validation_passed": None,
+        "final_completion": False,
+        "assertion_score": 0.0,
+        "exit_code": 124 if is_timeout else 1,
+        "timed_out": is_timeout,
+        "tool_calls_count": 0,
+        "wall_ms": 0.0,
+        "input_tokens": None,
+        "output_tokens": None,
+        "error_type": type(exc).__name__,
+        "error_message": str(exc),
+    }
+
+
 def run_with_fallback(
     *,
     task: dict[str, Any],
@@ -129,6 +205,9 @@ def run_with_fallback(
     cleaning up its own fresh isolated workspace so failed partial edits never
     leak across fallback attempts. `task` is deep-copied before each call to
     guarantee zero prompt/constraint/assertion drift.
+
+    Operational exceptions (`OPERATIONAL_ATTEMPT_EXCEPTIONS`) convert into failed
+    attempt records that trigger fallback escalation; programming bugs propagate.
     """
     route = select_route(task, policy)
     candidates = [route["primary_model"]] + [
@@ -141,15 +220,31 @@ def run_with_fallback(
     chosen: dict[str, Any] | None = None
 
     for idx, model in enumerate(candidates):
-        res = attempt_fn(model, copy.deepcopy(task))
+        try:
+            res = attempt_fn(model, copy.deepcopy(task))
+        except OPERATIONAL_ATTEMPT_EXCEPTIONS as exc:
+            res = _build_operational_failure_result(model, task, exc)
+
         should_escalate, reason = evaluate_attempt_escalation(res, route)
         if idx == 0 and should_escalate:
             first_trigger_reason = reason
 
-        attempt_history.append({
+        proc_ok = res.get("process_success")
+        if proc_ok is None:
+            proc_ok = bool(not res.get("timed_out") and int(res.get("exit_code", 0)) == 0)
+        resp_present = res.get("response_present")
+        if resp_present is None and "response_text" in res:
+            resp_present = bool(str(res.get("response_text") or "").strip())
+        final_comp = bool(res["final_completion"] if "final_completion" in res else res.get("completed"))
+
+        hist_entry: dict[str, Any] = {
             "attempt": idx + 1,
             "model": model,
-            "completed": bool(res.get("completed")),
+            "completed": bool(res.get("completed", final_comp)),
+            "process_success": bool(proc_ok),
+            "response_present": resp_present,
+            "task_validation_passed": res.get("task_validation_passed"),
+            "final_completion": final_comp,
             "assertion_score": float(res.get("assertion_score", 0.0)),
             "exit_code": int(res.get("exit_code", 0)),
             "timed_out": bool(res.get("timed_out", False)),
@@ -159,7 +254,12 @@ def run_with_fallback(
             "output_tokens": res.get("output_tokens"),
             "escalated": bool(should_escalate and idx + 1 < len(candidates)),
             "trigger_reason": reason,
-        })
+        }
+        if res.get("error_type"):
+            hist_entry["error_type"] = str(res["error_type"])
+            hist_entry["error_message"] = str(res.get("error_message") or "")
+
+        attempt_history.append(hist_entry)
         attempt_results.append(res)
 
         if not should_escalate:
@@ -171,7 +271,7 @@ def run_with_fallback(
         chosen = max(
             attempt_results,
             key=lambda r: (
-                int(bool(r.get("completed"))),
+                int(bool(r.get("final_completion", r.get("completed")))),
                 float(r.get("assertion_score", 0.0)),
                 -float(r.get("wall_ms", 0.0)),
             ),
@@ -273,6 +373,7 @@ def calibrate_routing_policy(
     min_completion_rate: float = 0.8,
     min_avg_score: float = 0.85,
     base_policy: dict[str, Any] | None = None,
+    baseline_reference: str | None = None,
 ) -> dict[str, Any]:
     """
     Calibrate `routing_policy.json` empirically from benchmark `results` (or legacy `runs`) rows.
@@ -280,7 +381,7 @@ def calibrate_routing_policy(
     Ranks models qualifying above `min_completion_rate` and `min_avg_score`
     quality-first (completion_rate desc, avg_assertion_score desc, then fastest
     mean_wall_ms / fewest avg_tokens) per category as `primary_model`, orders
-    fallbacks from remaining models, and sets budget thresholds with headroom.
+    fallbacks from remaining models, and persists cryptographic report provenance.
     """
     results = report_data.get("results")
     if results is None:
@@ -319,11 +420,31 @@ def calibrate_routing_policy(
         if not met:
             below_threshold_categories.append(cat)
 
+    report_sha256 = compute_report_sha256(report_data)
+    report_recorded_at = _extract_report_recorded_at(report_data, results)
+    resolved_baseline = (
+        str(baseline_reference or "").strip()
+        or str(report_data.get("baseline_reference") or "").strip()
+        or report_recorded_at
+        or str((base_policy or {}).get("baseline_reference") or "").strip()
+        or BASELINE_REFERENCE_TS
+    )
+    report_models = sorted({str(r.get("model")) for r in results if isinstance(r, dict) and r.get("model")})
+    report_task_ids = {str(r.get("task_id")) for r in results if isinstance(r, dict) and r.get("task_id")}
+
     return {
         "schema_version": 1,
         "calibrated": True,
         "calibrated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "baseline_reference": BASELINE_REFERENCE_TS,
+        "baseline_reference": resolved_baseline,
+        "provenance": {
+            "report_sha256": report_sha256,
+            "report_recorded_at": report_recorded_at,
+            "report_tasks_count": len(report_task_ids),
+            "report_models_count": len(report_models),
+            "report_models": report_models,
+            "baseline_reference": resolved_baseline,
+        },
         "calibration_thresholds": {
             "min_completion_rate": min_completion_rate,
             "min_avg_score": min_avg_score,

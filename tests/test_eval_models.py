@@ -474,11 +474,13 @@ class TestEvalModelsAndHookIsolation(unittest.TestCase):
         v2_ids = {t["id"] for t in eval_models.load_tasks()}
         holdout_path = os.path.join(REPO_ROOT, "benchmarks", "tasks_v2_holdout.json")
         holdout_tasks = eval_models.load_tasks(holdout_path)
-        self.assertEqual(len(holdout_tasks), 5)
+        self.assertEqual(len(holdout_tasks), 15)
         self.assertEqual(
             {t["category"] for t in holdout_tasks},
             {"python_impl", "bigquery_sql", "repo_investigation", "terminal_debugging", "arch_infra_plan"},
         )
+        per_cat = {cat: sum(1 for t in holdout_tasks if t["category"] == cat) for cat in {t["category"] for t in holdout_tasks}}
+        self.assertEqual(per_cat, {cat: 3 for cat in per_cat})
         self.assertTrue(v2_ids.isdisjoint({t["id"] for t in holdout_tasks}))
 
         report = eval_models.run_benchmark(
@@ -487,8 +489,8 @@ class TestEvalModelsAndHookIsolation(unittest.TestCase):
             dry_run=True,
         )
         by_model = {s["model"]: s for s in report["summary"]}
-        self.assertEqual(by_model["dry-run-default"]["tasks_completed"], 5)
-        self.assertEqual(by_model["dry-run-default"]["completion_rate"], 1.0)
+        self.assertEqual(by_model["dry-run-default"]["tasks_completed"], 15)
+        self.assertEqual(by_model["dry_run-default" if False else "dry-run-default"]["completion_rate"], 1.0)
         self.assertEqual(by_model["dry-run-weak"]["tasks_completed"], 0)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -520,7 +522,133 @@ class TestEvalModelsAndHookIsolation(unittest.TestCase):
             self.assertEqual(len(merged["results"]), 2)
             self.assertEqual(len(merged["batches"]), 2)
             self.assertEqual(merged["tasks_count"], 2)
+            self.assertTrue(bool(merged.get("recorded_at")))
             self.assertEqual(merged["summary"][0]["tasks_completed"], 2)
+
+            # Re-running the same task with --append-report deduplicates (model, task_id) cleanly
+            r3 = subprocess.run(
+                [
+                    sys.executable, os.path.join(PKG_DIR, "eval_models.py"),
+                    "--tasks-file", holdout_path,
+                    "--tasks", "holdout_bq_sql_funnel_cohort",
+                    "--dry-run", "--models", "dry-run-default",
+                    "--output", out_path, "--append-report",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            with open(out_path, "r", encoding="utf-8") as f:
+                deduped = json.load(f)
+            self.assertEqual(len(deduped["results"]), 2)
+            self.assertEqual(deduped["summary"][0]["tasks_completed"], 2)
+
+    def test_13_fail_closed_unknown_validator_type(self):
+        bad_task = {"id": "bad_val", "category": "python_impl", "validator_type": "yaml_schema", "prompt": "p"}
+        self.assertFalse(eval_models.validate_code_or_sql(bad_task, "key: value"))
+        scored = eval_models.score_response(bad_task, "key: value")
+        self.assertFalse(scored["code_sql_valid"])
+        self.assertFalse(scored["completed"])
+
+        # Explicit empty string also fails closed
+        empty_task = {"id": "empty_val", "category": "python_impl", "validator_type": "", "prompt": "p"}
+        self.assertFalse(eval_models.validate_code_or_sql(empty_task, "anything"))
+
+        # load_tasks raises ValueError on unknown validator_type
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "bad_tasks.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump([bad_task], f)
+            with self.assertRaises(ValueError):
+                eval_models.load_tasks(p)
+
+    def test_14_sanitized_env_and_isolation_modes(self):
+        with patch.dict(os.environ, {"SECRET_API_TOKEN": "sk-test-secret", "PATH": "/usr/bin", "HOME": "/tmp/h"}, clear=True):
+            clean_env = eval_models._build_sanitized_env()
+            self.assertEqual(clean_env["AGY_DISABLE_HOOKS"], "1")
+            self.assertEqual(clean_env["PATH"], "/usr/bin")
+            self.assertNotIn("SECRET_API_TOKEN", clean_env)
+
+            pass_env = eval_models._build_sanitized_env(["SECRET_API_TOKEN"])
+            self.assertEqual(pass_env["SECRET_API_TOKEN"], "sk-test-secret")
+
+        self.assertEqual(eval_models.resolve_isolation_mode("none", None), "none")
+        self.assertEqual(eval_models.resolve_isolation_mode("auto", None), "agy-sandbox")
+        self.assertEqual(eval_models.resolve_isolation_mode("unshare-net", None), "unshare-net")
+        with self.assertRaises(ValueError):
+            eval_models.resolve_isolation_mode("bogus", None)
+
+        # Verify _default_agy_runner passes stripped env & unshare wrapper when requested
+        seen_calls: list[dict] = []
+
+        class _OkProc:
+            returncode = 0
+            stdout = json.dumps({"event": "result", "result": {"response": "ok"}})
+            stderr = ""
+
+        def fake_subproc(cmd, **kwargs):
+            seen_calls.append({"cmd": cmd, "env": kwargs.get("env")})
+            return _OkProc()
+
+        task = eval_models.load_tasks(task_ids=["repo_inv_cursor_reset_chain"])[0]
+        with patch.dict(os.environ, {"LEAKY_TOKEN": "topsecret", "PATH": "/usr/bin"}, clear=True), \
+             patch("agy_toolkit.eval_models.shutil.which", return_value="/usr/bin/unshare"), \
+             patch("agy_toolkit.eval_models.subprocess.run", side_effect=fake_subproc):
+            res = eval_models.evaluate_single_attempt("m1", task, isolation="unshare-net")
+        self.assertEqual(res["isolation_mode"], "unshare-net")
+        self.assertEqual(seen_calls[0]["cmd"][:4], ["unshare", "--user", "--map-root-user", "--net"])
+        self.assertNotIn("LEAKY_TOKEN", seen_calls[0]["env"])
+        self.assertEqual(seen_calls[0]["env"]["AGY_DISABLE_HOOKS"], "1")
+
+    def test_15_primary_vs_fallback_rescue_attribution_and_suite_flag(self):
+        tasks = eval_models.load_tasks(
+            eval_models.HOLDOUT_TASKS_PATH,
+            task_ids=["holdout_repo_inv_env_shadow", "holdout_bq_sql_funnel_cohort"],
+        )
+        policy = {
+            "default_route": {"primary_model": "prim-m", "fallback_models": ["fb-m"], "max_wall_ms": 30000, "max_tool_calls": 10},
+            "category_routes": {},
+        }
+
+        def mixed_runner(model: str, t: dict, ws_dir: str, timeout: float):
+            if t["id"] == "holdout_repo_inv_env_shadow":
+                # Primary succeeds cleanly without escalation
+                nd = "\n".join([
+                    json.dumps({"type": "tool_use", "id": "1", "name": "read_file"}),
+                    json.dumps({"type": "tool_use", "id": "2", "name": "read_file"}),
+                    json.dumps({"type": "result", "result": "config/loader.py GCP_PROJECT; config/validate.py prod "}),
+                ])
+                return 0, nd, "", 10.0, False
+            # Second task: primary fails, fallback rescues
+            if model == "prim-m":
+                return 0, json.dumps({"type": "result", "result": "bad sql"}), "", 10.0, False
+            os.makedirs(os.path.join(ws_dir, "sql"), exist_ok=True)
+            with open(os.path.join(ws_dir, "sql", "funnel_cohort.sql"), "w", encoding="utf-8") as f:
+                f.write("WITH s AS (SELECT user_id FROM analytics.funnel_events WHERE DATE(event_ts) >= CURRENT_DATE()) SELECT SAFE_DIVIDE(1, 1) FROM s;")
+            nd = "\n".join([
+                json.dumps({"type": "tool_use", "id": "1", "name": "read_file"}),
+                json.dumps({"type": "tool_use", "id": "2", "name": "edit_file"}),
+                json.dumps({"type": "result", "result": "done"}),
+            ])
+            return 0, nd, "", 20.0, False
+
+        rep = eval_models.run_benchmark(models=[], tasks=tasks, dry_run=False, agy_runner=mixed_runner, policy=policy)
+        s = rep["summary"][0]
+        self.assertEqual(s["tasks_total"], 2)
+        self.assertEqual(s["primary_completed_count"], 1)
+        self.assertEqual(s["fallback_rescued_count"], 1)
+        self.assertEqual(s["tasks_completed"], 2)
+        table = eval_models.format_comparison_table(rep)
+        self.assertIn("Primary", table)
+        self.assertIn("Rescued", table)
+        self.assertIn("1/2", table)
+
+        # Verify --suite holdout works via CLI
+        r_suite = subprocess.run(
+            [sys.executable, os.path.join(PKG_DIR, "eval_models.py"), "--suite", "holdout", "--dry-run", "--json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_suite.returncode, 0, r_suite.stderr)
+        self.assertEqual(json.loads(r_suite.stdout)["tasks_count"], 15)
 
 
 if __name__ == "__main__":

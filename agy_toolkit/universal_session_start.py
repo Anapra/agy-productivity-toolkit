@@ -40,9 +40,15 @@ from agy_toolkit.config import get_routing_policy_path  # noqa: E402
 DEFAULT_ROUTING_POLICY_PATH = get_routing_policy_path()
 _MODEL_SHORT_LABELS = {
     "gemini-3.8-flash-low": "flash-low",
+    "gemini-3.8-flash-medium": "flash-med",
+    "gemini-3.8-flash-high": "flash-high",
+    "gemini-4-hydrogen-low": "hydrogen-low",
     "gemini-4-hydrogen-medium": "hydrogen-med",
     "gemini-4-hydrogen-high": "hydrogen-high",
+    "gemini-4-hydrogen-xhigh": "hydrogen-xhigh",
     "claude-sonnet-4-6": "sonnet-4-6",
+    "claude-opus-4-6-thinking": "opus-4-6",
+    "gpt-oss-120b-medium": "gpt-oss-120b",
 }
 _CAT_SHORT_LABELS = (
     ("python_impl", "python"),

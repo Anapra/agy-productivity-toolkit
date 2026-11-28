@@ -59,3 +59,17 @@ agy-latency = "agy_toolkit.hook_latency_report:main"
 
 [tool.setuptools.packages.find]
 include = ["agy_toolkit*", "benchmarks*"]
+
+[tool.setuptools.package-data]
+benchmarks = ["*.json"]
+
+[tool.setuptools.data-files]
+"share/agy-productivity-toolkit/examples" = [
+  "examples/candidates.sample.jsonl",
+  "examples/capability_cache.sample.json",
+  "examples/hooks.json",
+  "examples/hooks_telemetry.sample.jsonl",
+  "examples/mined_rules.sample.md",
+  "examples/routing_policy.sample.json",
+  "examples/run_demo.sh",
+]

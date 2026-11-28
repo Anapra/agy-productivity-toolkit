@@ -41,9 +41,10 @@ Set `AGY_PRIVATE_DIR` (defaults to `<AGY_WORKSPACE_ROOT>/private-workspace`) to 
 
 ---
 
-## 4. Benchmark Isolation & Known Limitations
+## 4. Benchmark Isolation & Known Boundaries
 
-- **Benchmark Hook Isolation (`AGY_DISABLE_HOOKS=1`):** `eval_models.py` runs each `(model, task)` attempt inside a fresh `tempfile.mkdtemp()` sandbox cleaned up in `finally`, with `AGY_DISABLE_HOOKS=1` so `SessionStart`, `PreToolUse`, and `Stop` immediately exit cleanly without polluting live state or telemetry.
+- **Benchmark Workspace & Hook Isolation (`AGY_DISABLE_HOOKS=1` + Sanitized Env):** `eval_models.py` runs each `(model, task)` attempt inside a fresh disposable `tempfile.mkdtemp()` directory cleaned up in `finally` (isolating workspace mutations cleanly across fallback retries), strips non-essential host environment variables by default (`_build_sanitized_env()`), and sets `AGY_DISABLE_HOOKS=1` so `SessionStart`, `PreToolUse`, and `Stop` immediately exit cleanly without polluting live state or telemetry.
+- **Optional OS-Level Containment (`--isolation agy-sandbox|unshare-net`):** A `mkdtemp()` directory alone isolates files in the working tree rather than host paths outside it. When stronger OS containment is desired, pass `--isolation agy-sandbox` (verified on `agy 1.5.19` under WSL2) or `--isolation unshare-net` (POSIX user/network namespace isolation via `/usr/bin/unshare`, where kernel unprivileged user namespaces are permitted).
 - **Unattended Execution Modes:** `--dangerously-skip-permissions` in `eval_models.py` is restricted via `CATEGORY_ALLOWED_MODES` strictly to disposable execution categories (`python_impl`, `terminal_debugging`) inside temporary `mkdtemp()` directories—never for read-only or general workspaces.
 - **Known Limitations:**
   - `auto_approve_command.py` governs `run_command` tool calls initiated by the agent; it does not intercept interactive commands typed directly by the user in a shell.
