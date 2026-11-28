@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-label="AGY Engineering Productivity Toolkit Observe Learn Approve Improve Loop">
+  <defs>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf" />
+    </marker>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#06b6d4" />
+    </marker>
+    <linearGradient id="accent-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2dd4bf" />
+      <stop offset="100%" stop-color="#06b6d4" />
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="960" height="360" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5" />
+  <rect x="0" y="0" width="960" height="4" rx="2" fill="url(#accent-bar)" />
+
+  <!-- Header -->
+  <text x="40" y="42" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700">Human-Supervised Closed Feedback Loop</text>
+  <text x="40" y="64" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">Workspace-aware telemetry, incremental learning, explicit human approval, and calibrated routing</text>
+
+  <!-- Step 1: OBSERVE -->
+  <rect x="40" y="92" width="196" height="152" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />
+  <rect x="40" y="92" width="196" height="4" rx="2" fill="#2dd4bf" />
+  <text x="58" y="120" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">01 / OBSERVE</text>
+  <text x="58" y="146" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Runtime Hooks</text>
+  <text x="58" y="172" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">SessionStart context load</text>
+  <text x="58" y="191" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">PreToolUse command gate</text>
+  <text x="58" y="210" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Zero-PII friction telemetry</text>
+  <text x="58" y="231" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">hooks.jsonl (0600)</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="238" y1="168" x2="264" y2="168" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arrow-teal)" />
+
+  <!-- Step 2: LEARN -->
+  <rect x="268" y="92" width="196" height="152" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />
+  <rect x="268" y="92" width="196" height="4" rx="2" fill="#06b6d4" />
+  <text x="286" y="120" fill="#06b6d4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">02 / LEARN</text>
+  <text x="286" y="146" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Mine &amp; Detect</text>
+  <text x="286" y="172" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Stop incremental miner</text>
+  <text x="286" y="191" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Secret redaction &amp; dedup</text>
+  <text x="286" y="210" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Efficiency friction advisor</text>
+  <text x="286" y="231" fill="#06b6d4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">candidates.jsonl</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="466" y1="168" x2="492" y2="168" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arrow-teal)" />
+
+  <!-- Step 3: APPROVE (Highlighted Human Gate) -->
+  <rect x="496" y="92" width="196" height="152" rx="10" fill="#161b22" stroke="#2dd4bf" stroke-width="2" />
+  <rect x="496" y="92" width="196" height="4" rx="2" fill="#2dd4bf" />
+  <text x="514" y="120" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">03 / APPROVE (HUMAN)</text>
+  <text x="514" y="146" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Governed Memory</text>
+  <text x="514" y="172" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Explicit --promote / --reject</text>
+  <text x="514" y="191" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Jaccard overlap &amp; token cap</text>
+  <text x="514" y="210" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Non-reusable R-nnn IDs</text>
+  <text x="514" y="231" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">mined_rules.md</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="694" y1="168" x2="720" y2="168" stroke="#06b6d4" stroke-width="2" marker-end="url(#arrow-cyan)" />
+
+  <!-- Step 4: IMPROVE -->
+  <rect x="724" y="92" width="196" height="152" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />
+  <rect x="724" y="92" width="196" height="4" rx="2" fill="#06b6d4" />
+  <text x="742" y="120" fill="#06b6d4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">04 / IMPROVE</text>
+  <text x="742" y="146" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Execute &amp; Route</text>
+  <text x="742" y="172" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Next session loads R-nnn</text>
+  <text x="742" y="191" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Quality-first agy_routed</text>
+  <text x="742" y="210" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Isolated benchmark fallback</text>
+  <text x="742" y="231" fill="#06b6d4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">routing_policy.json</text>
+
+  <!-- Closed-Loop Orthogonal Return Path -->
+  <path d="M 822 246 L 822 292 Q 822 302 812 302 L 148 302 Q 138 302 138 292 L 138 250" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow-teal)" />
+  <rect x="278" y="286" width="404" height="32" rx="16" fill="#0d1117" stroke="#2dd4bf" stroke-width="1.2" />
+  <text x="480" y="306" text-anchor="middle" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Updated rules + routing feed back into future sessions; zero silent self-edits</text>
+
+  <!-- Footer Quarantine Tag -->
+  <text x="40" y="340" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Guardrails: AGY_PRIVATE_DIR quarantine  |  Python 3.11+ stdlib-only (0 deps)  |  AGY_DISABLE_HOOKS=1 benchmark isolation</text>
+</svg>

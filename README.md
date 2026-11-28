@@ -1,181 +1,100 @@
-# AGY Engineering Productivity & Continuous Improvement Toolkit
+# AGY Engineering Productivity Toolkit
 
-*A workspace-aware automation and learning framework for AI coding agents, combining lifecycle hooks, telemetry, incremental mining, human-approved engineering rules, and model evaluation.*
+*An AI workflow that observes, learns, improves, and executes—with a human in control.*
 
-> **Core Philosophy — Human-Supervised Continuous Improvement:**
-> Every workflow insight—whether mined from developer corrections in transcripts or detected from shell-permission friction telemetry—is staged with provenance, scrubbed for secrets, and applied **only** after explicit human approval. The agent never silently mutates its own permanent rules.
+> **From AI-assisted coding to an AI engineering workflow:**
+> *"I built an AI engineering workflow that learns from my work, removes repetitive friction, and improves how AI executes tasks—while keeping me in control."*
 
----
+<p align="center">
+  <img src="docs/assets/feedback-loop.svg" alt="Observe -> Learn -> Approve -> Improve Closed Feedback Loop" width="960" />
+</p>
 
-## Engineering Narrative & Motivation
-
-**AGY Engineering Productivity & Human-Supervised Continuous Improvement Framework** began as a personal effort to eliminate repetitive friction in daily AI-assisted software and data engineering work, and evolved through a deliberate engineering arc:
-
-`Personal productivity problem -> automation -> telemetry -> learning -> human governance -> model evaluation`
-
-After starting on Gemini CLI as a Gemini Pro user and migrating to Antigravity (`agy`) within the Google/GCP ecosystem, recurring challenges emerged across multi-repository workspaces: cold-start context loss, repeated verbal corrections across sessions, slow manual command-approval prompts, and uncertainty over which model performed best for different coding, SQL, or debugging tasks.
-
-Rather than writing ad-hoc wrapper scripts or letting an agent rewrite its own system prompts unchecked, this repository implements the full closed loop in **pure Python 3.11+ standard library** (`0` third-party runtime dependencies):
-- Lifecycle hooks inject deterministic context and enforce security boundaries
-- Zero-PII telemetry measures permission friction and hook latency
-- Incremental transcript & usage mining stages candidate improvements
-- Human-supervised promotion manages versioned, non-reusable rules (`R-nnn`)
-- Isolated workspace benchmarks calibrate a category-aware fallback router (`agy_routed`)
-
-**Technologies:** Python 3.11+ (stdlib-only), CLI automation, JSON / JSONL atomic persistence (`fcntl` locking), subprocess orchestration, zero-PII telemetry, model evaluation harnesses, Git, and Antigravity (`agy`) agent lifecycle hooks.
+- **Zero Context Drift & Strict Isolation:** Persists workspace context safely across sessions while quarantining sensitive directories (`AGY_PRIVATE_DIR`) from sibling projects and shell commands.
+- **Human-Governed Learning (No Silent Self-Modification):** Mined corrections and telemetry-detected friction wait in staging until an engineer explicitly runs `--promote`, `--reject`, or `--retire`.
+- **Empirically Calibrated Multi-Model Execution:** Routes tasks by engineering category (`python_impl`, `bigquery_sql`, `repo_investigation`, `terminal_debugging`, `arch_infra_plan`) with clean-sandbox fallback (`5/5` holdout validation, `1.000` score).
+- **See It Live:** Run the self-contained **[90-Second Terminal Demo](#08--quickstart--90-second-demo)** (`bash examples/run_demo.sh`).
 
 ---
 
-## End-to-End Architecture Loop
+## 02 — The Problem
 
-```text
-  +-------------------------------------------------------------------------+
-  |                        1. WORKSPACE INITIALIZATION                       |
-  |  SessionStart (`universal_session_start.py`)                            |
-  |   - Incremental catch-up scan + native vs fallback rule delivery check  |
-  |   - Quarantined multi-workspace candidate briefing + active route line  |
-  +-----------------------------------+-------------------------------------+
-                                      |
-                                      v
-  +-------------------------------------------------------------------------+
-  |                     2. GUARDED EXECUTION & TELEMETRY                     |
-  |  PreToolUse (`auto_approve_command.py`)                                 |
-  |   - Strict deny/glob/secret/private-dir checks -> `shlex` allowlist     |
-  |   - Emits zero-PII latency & friction decision events (`hooks.jsonl`)   |
-  +-----------------------------------+-------------------------------------+
-                                      |
-                                      v
-  +-------------------------------------------------------------------------+
-  |                 3. INCREMENTAL MINING & EFFICIENCY ADVISOR               |
-  |  Stop (`universal_stop_miner.py` -> `miner_core.py`, `efficiency_advisor`)|
-  |   - Byte-offset JSONL transcript scan within 1.5s latency budget        |
-  |   - Friction & sequential-batch detectors gated against `agy` cache     |
-  |   - Scrubs secrets -> deduplicates -> `.agents/staging/candidates.jsonl` |
-  +-----------------------------------+-------------------------------------+
-                                      |
-                                      v
-  +-------------------------------------------------------------------------+
-  |                     4. HUMAN GOVERNANCE & QUALITY AUDIT                  |
-  |  `promote_candidate.py` & `learning_quality_report.py`                  |
-  |   - Explicit human `--promote` / `--reject --reason` / `--retire`       |
-  |   - Writes non-reusable `R-nnn` IDs to `.agents/rules/mined_rules.md`   |
-  |   - Audits delivery gaps, repeat-correction rate & token budgets        |
-  +-----------------------------------+-------------------------------------+
-                                      |
-                                      v
-  +-------------------------------------------------------------------------+
-  |                   5. EMPIRICAL MODEL EVALUATION & ROUTING                |
-  |  `eval_models.py` + `model_router.py` + `agy_routed.py`                 |
-  |   - Per-attempt `mkdtemp()` sandboxes + NDJSON `stream-json` telemetry  |
-  |   - Quality-first calibration -> `routing_policy.json` + history        |
-  |   - Daily CLI wrapper escalates cleanly across fallback models          |
-  +-------------------------------------------------------------------------+
-```
+Out-of-the-box AI coding assistants perform well in single-file snippets, then break down across real multi-repository workflows:
+
+1. **Cold-start amnesia:** Every new terminal session starts from scratch, forcing engineers to repeat workspace conventions, SQL/IaC guardrails, and formatting expectations.
+2. **Repeated mistakes:** Verbal corrections during one conversation disappear when the session closes instead of hardening into durable project memory.
+3. **Constant permission fatigue:** Without granular shell validation, safe read-only checks get interrupted alongside dangerous commands—or developers over-grant permissions blindly.
+4. **One-size-fits-all model execution:** Sending every task to the heaviest reasoning model slows routine coding and debugging, while fast models underperform on specialized SQL or schema work unless routed intentionally.
 
 ---
 
-## Quickstart
+## 03 — How My System Works (`Observe -> Learn -> Approve -> Improve`)
 
-### 1. Clone & Verify Offline Tests (Zero Dependencies)
+The toolkit closes the loop across four tightly governed stages:
 
-```bash
-git clone <your-repo-url> agy-productivity-toolkit
-cd agy-productivity-toolkit
+1. **Observe (`SessionStart` + `PreToolUse`):** Loads workspace-scoped context and enforces fail-closed command safety while recording zero-PII latency and permission-friction telemetry.
+2. **Learn (`Stop` + `efficiency_advisor`):** Incrementally scans new transcript bytes (under a `1.5s` latency budget), scrubs secrets, and surfaces recurring shell/tool inefficiencies.
+3. **Approve (`promote_candidate`):** Stages findings in `.agents/staging/candidates.jsonl` so a human engineer reviews provenance and promotes, rejects, or retires rules explicitly.
+4. **Improve (`mined_rules.md` + `agy_routed`):** Approved rules load automatically in future sessions while calibrated model routing assigns each task to the strongest category-fit model with fallback recovery.
 
-# Run the full 66-test unit suite
-python3 -m unittest discover -s tests -v
+### 5 Human-Centered Capabilities
 
-# Run offline benchmark dry-runs (25-task V2 suite + 5-task holdout suite)
-python3 -m agy_toolkit.eval_models --dry-run
-python3 -m agy_toolkit.eval_models --tasks-file benchmarks/tasks_v2_holdout.json --dry-run
-```
-
-### 2. Configure Workspace Paths (Optional Env Vars)
-
-All locations default cleanly to standard home/repo directories and require no edits to source files:
-
-```bash
-export AGY_WORKSPACE_ROOT="$HOME"
-export AGY_PRIVATE_DIR="$HOME/private-workspace"
-export AGY_CLI_HOME="$HOME/.gemini/antigravity-cli"
-export AGY_ROUTING_POLICY_PATH="$(pwd)/benchmarks/routing_policy.json"
-```
-
-### 3. Install Lifecycle Hooks & Daily Router
-
-Copy `examples/hooks.json` to `~/.gemini/config/hooks.json` (updating `/path/to/agy-productivity-toolkit`), then inspect or invoke routed prompts directly:
-
-```bash
-python3 agy_toolkit/agy_routed.py --category bigquery_sql --print-route
-python3 agy_toolkit/agy_routed.py -p "Investigate why tests fail without editing files" --print-model
-python3 agy_toolkit/hook_latency_report.py
-python3 agy_toolkit/learning_quality_report.py --all-workspaces
-```
+| Capability | What It Solves | Outcome |
+|------------|----------------|---------|
+| **1. Context that survives** | Cold-start re-prompting across 13+ project repositories | Workspace-scoped rules load automatically without polluting private sessions |
+| **2. Less workflow friction** | Repetitive approval prompts on harmless utilities & chained checks | Read-only inspections auto-approve safely; recurring friction patterns get flagged |
+| **3. Learns from corrections** | Verbal fixes lost when chat windows close | Incremental byte-offset mining extracts durable rules directly from transcripts |
+| **4. Human stays in control** | Uncontrolled agent self-editing or hidden rule drift | Nothing reaches `.agents/rules/mined_rules.md` without explicit human promotion |
+| **5. Uses the right AI for the job** | Slower, costlier, or error-prone default model selection | Calibrated task routing picks category winners with isolated fallback escalation |
 
 ---
 
-## 9-Capability Overview
+## 04 — Real-World Case Study: From Observed Friction to Changed Behavior
 
-| # | Capability | Module | Key Mechanism |
-|---|------------|--------|---------------|
-| 1 | Hook lifecycle & context | `universal_session_start.py` | Bounded startup scan, native `always_on` vs fallback injection, route summary |
-| 2 | Command security & gating | `auto_approve_command.py` | Deny-first guard, `shlex` pipeline parsing, `AGY_PRIVATE_DIR` quarantine |
-| 3 | Incremental transcript mining | `miner_core.py`, `universal_stop_miner.py` | Byte-offset JSONL cursor, torn-line recovery, `1.5s` soft latency budget |
-| 4 | Tuned ruleset evaluation | `eval_miner.py`, `build_miner_corpus.py` | Stratified blind-review corpus, secret hard-fail, IPW recall weighting |
-| 5 | Human rule governance | `promote_candidate.py`, `rule_registry.py` | Atomic promotion/rejection/retirement, Jaccard redundancy & token caps |
-| 6 | Zero-PII hook telemetry | `hook_telemetry.py`, `hook_latency_report.py` | Whitelisted scalar fields, `0600` atomic rotation, P50/P95 latency budgets |
-| 7 | Learning quality audit | `learning_quality_report.py` | Delivery gaps, post-promotion repeat corrections, staleness graduation queue |
-| 8 | Proactive efficiency advisor | `efficiency_advisor.py` | Capability-gated friction & batching detectors with cooldown suppression |
-| 9 | Model evaluation & routing | `eval_models.py`, `model_router.py`, `agy_routed.py` | Isolated `mkdtemp()` sandboxes, `stream-json` metrics, fallback routing |
+Rather than guessing how the workflow slowed down day-to-day work, the toolkit instrumented live `PreToolUse` shell evaluations to measure, diagnose, and fix real friction:
+
+| Phase | Observed System Behavior & Evidence |
+|-------|-------------------------------------|
+| **1. Problem (Measured Baseline)** | Across **110 live `PreToolUse` command evaluations**, **47.3%** (**52/110** checks) triggered user confirmation prompts (`default_ask` / `deny_shell_meta` friction)—largely from chained utilities (`&&`, `;`) and ad-hoc `python3 -c` one-liners. |
+| **2. Detection (Automated Advisory)** | `efficiency_advisor.py` correlated `hooks.jsonl` friction counts with workspace transcripts and staged actionable efficiency tips (`efficiency_prompt_friction_v1`, `efficiency_sequential_batch_v1`) capped at 1 tip per startup. |
+| **3. Human Intervention (Governed Promotion)** | Reviewing the staged proposals with `promote_candidate.py` produced explicit, human-approved rules (`R-002` parallel fan-out across directories, `R-003` unchained single read-only commands, `R-005` native file tools over inline Python). |
+| **4. Execution & Ongoing Measurement** | Future `SessionStart` hooks inject those promoted rules into active sessions so the agent avoids friction triggers up front. **Baseline vs. ongoing tracking:** the `47.3%` (`52/110`) figure is the measured pre-intervention baseline; `hooks.jsonl` continues accumulating post-promotion `PreToolUse` telemetry to measure long-term friction reduction across subsequent sessions. |
 
 ---
 
-## 5-Pillar Deep Dive
+## 05 — What Makes It Different
 
-### 1. Workspace Intelligence
-Multi-project environments frequently mix shared engineering repositories with sensitive workspaces. `miner_core.py` canonicalizes `file://` URIs via `os.path.realpath` across SQLite conversation indexes, while `universal_session_start.py` and `auto_approve_command.py` enforce a hard boundary around `AGY_PRIVATE_DIR`: sibling or root sessions can never view staged private candidates or read private paths via shell commands. `rule_registry.py` inspects both `GEMINI.md` `@[...]` includes and YAML `trigger: always_on` frontmatter across parent workspaces so rules are never injected twice.
-
-### 2. Continuous Learning Pipeline
-`universal_stop_miner.py` triggers `run_stop_mine_with_stats()` on turn completion, seeking deterministically from the persisted byte offset in `miner_state.json` (automatically resetting to `0` if a transcript truncated). Single corrupted JSONL lines increment error telemetry instead of aborting the scan. Matched corrections pass through secret redaction (`SECRET_INPUT_PATTERNS`) and deduplicate cleanly by `(conversation_id, stepIndex)` before staging.
-
-### 3. Human-Supervised Memory
-Nothing enters permanent memory without human consent. `promote_candidate.py` locks both `.agents/staging/candidates.jsonl` and `.agents/rules/mined_rules.md` (`fcntl.flock` + `os.replace`), supporting atomic multi-index approvals (`--promote 1 2`), structured rejection taxonomy (`--reject 1 --reason episodic_only`), redundancy warnings against `GEMINI.md`, and retirement (`--retire R-001 --reason consolidated_to_gemini`) into `retired_rules.md` so retired rule IDs are never reused.
-
-### 4. Efficiency and Observability
-Every hook invocation emits whitelisted timing/decision records to `hooks.jsonl` (`hook_telemetry.py`). `efficiency_advisor.py` syncs local CLI capabilities (`agy --version`, `agy models`, built-in skills) into `capability_cache.json` and detects recurring friction—such as shell-chaining prompts, sequential multi-directory tool runs, native-tool misses, or skill candidates—surfacing at most **1 actionable recommendation per startup** with configurable rejection cooldowns. `learning_quality_report.py` tracks delivery gaps and post-promotion repeat-correction rates as a North Star quality signal.
-
-### 5. Model Intelligence
-Prompt-only evals miss tool usage, multi-step exploration, and real command execution. `eval_models.py` runs each attempt inside an isolated `tempfile.mkdtemp()` fixture sandbox (`benchmarks/fixtures.py`), captures Antigravity v1.5.18 NDJSON `stream-json` events (`step_type: "tool"`, `tool_calls_by_type`, `usage`), verifies pre/post filesystem diffs cleanly, validates `run_command` read-only exploration credit strictly through `auto_approve_command`, and enforces strict `CATEGORY_ALLOWED_MODES`. `model_router.py` calibrates `routing_policy.json` quality-first (archiving prior policies to `history/`), and `agy_routed.py` brings calibrated routing + automatic fallback escalation to daily terminal workflows.
+- **Human-Supervised Continuous Improvement:** Unlike autonomous self-modifying agents, this framework separates *detection* (`Stop` / `efficiency_advisor`) from *commitment* (`promote_candidate.py`). Every rule retains conversation provenance, timestamp, and non-reusable `R-nnn` IDs (`retired_rules.md`).
+- **True Multi-Workspace Quarantine:** Sensitive directories configured via `AGY_PRIVATE_DIR` cannot leak candidates into root briefings, cannot be read by sibling workspace shell calls, and are excluded from benchmark corpus mining.
+- **Tool-Enabled Empirical Calibration (Zero Hype Routing):** Model preferences come from `100` isolated sandbox runs verified on actual disk mutations, AST/SQL/HCL validators, read-only shell audits, and terminal exit codes—not subjective prompt vibes.
+- **Zero External Runtime Dependencies:** Built in **100% Python 3.11+ standard library** (`fcntl`, `sqlite3`, `shlex`, `ast`, `subprocess`, `unittest`) so there is no dependency bloat or supply-chain surface.
 
 ---
 
-## Empirical Evidence & Case Study
+## 06 — Results & Evidence
+
+<p align="center">
+  <img src="docs/assets/evidence-card.svg" alt="Empirical Evidence Scorecard: 47.3% Friction Baseline, 100 V2 Benchmark Runs, 5/5 Holdout Validation, 66/66 Tests" width="960" />
+</p>
 
 ### Framework Metrics Snapshot
-- **13** active project workspaces audited by `learning_quality_report.py`
-- **10** local CLI models discovered via `capability_cache.json` (`agy models` capability sync)
-- **46/46 -> 66/66** passing offline unit tests (expanded from the efficiency-advisor milestone to full router, holdout, read-only diff, and sandbox hardening coverage)
+- **13** active workspaces audited (`learning_quality_report.py`)
+- **10** local CLI models discovered and synced (`capability_cache.json`)
+- **46/46 -> 66/66** passing unit tests (expanded from efficiency-advisor milestone coverage to model routing, fail-closed diff verification, holdout suite, and sandbox hardening)
 - **4** active promoted behavioral rules in the root workspace (`R-002` through `R-005`)
 
-### End-to-End Friction Case Study
-1. **Problem:** Live telemetry across **110** `PreToolUse` evaluations showed a **47.3% prompt friction rate** (frequent user interruptions on chained commands and ad-hoc script one-liners).
-2. **Detection:** `efficiency_advisor.py` analyzed `hooks.jsonl` and recent conversation transcripts, staging concrete `efficiency_prompt_friction_v1` and `efficiency_sequential_batch_v1` tips capped at 1 recommendation per session.
-3. **Human Intervention:** Reviewing staged findings via `promote_candidate.py` led to promoting explicit guardrails: parallel subagent fan-out for multi-directory batches, single unchained read-only commands, and native file tools over ad-hoc inline Python.
-4. **Measurement:** Subsequent `hooks.jsonl` events provide continuous visibility into `allow` vs `ask`/`force_ask` ratios across future sessions to quantify friction reduction.
-
-### Benchmark Progression (Pilot -> 100-Run Tool Matrix -> Out-of-Sample Holdout)
+### Benchmark Progression (Text Pilot -> 100-Run Tool Matrix -> Out-of-Sample Holdout)
 
 #### Initial 5-Task Text-Only Pilot (`AvgTools = 0.00`)
-An initial 5-task prompt-only baseline (`tasks.json`) showed why workspace fixtures are mandatory: `AvgTools` was **`0.00`** across all 4 models (`gemini-4-hydrogen-medium`: `4/5`, `gemini-3.8-flash-low`: `3/5`, `gemini-4-hydrogen-high`: `3/5`, `claude-sonnet-4-6`: `2/5` / `35.4s` mean), measuring text generation rather than tool execution or debugging.
+An initial 5-task prompt-only baseline (`benchmarks/tasks.json`) showed why workspace fixtures are essential: `AvgTools` was **`0.00`** across all 4 models (`gemini-4-hydrogen-medium`: `4/5`, `gemini-3.8-flash-low`: `3/5`, `gemini-4-hydrogen-high`: `3/5`, `claude-sonnet-4-6`: `2/5` / `35.4s` mean), measuring standalone text generation instead of file exploration, editing, and test verification.
 
 #### V2 Tool-Enabled 25-Task Benchmark (100 Live Sandbox Runs + Out-of-Sample Holdout)
-Across 25 tasks in 5 engineering categories (`python_impl`, `bigquery_sql`, `repo_investigation`, `terminal_debugging`, `arch_infra_plan`) inside isolated `mkdtemp()` sandboxes with live `stream-json` verification, followed by a calibrated `routed-policy` validation on the 5 unseen holdout tasks (`tasks_v2_holdout.json`):
+Evaluated across 25 tool-requiring tasks in 5 engineering categories (`python_impl`, `bigquery_sql`, `repo_investigation`, `terminal_debugging`, `arch_infra_plan`) inside isolated `tempfile.mkdtemp()` sandboxes with Antigravity `stream-json` verification, followed by live `routed-policy` evaluation on 5 unseen holdout tasks (`benchmarks/tasks_v2_holdout.json`):
 
 | Model | Overall (25 Tasks) | Avg Score | Avg Tools | Mean Latency | Routed Primary Categories |
 |-------|--------------------|-----------|-----------|--------------|---------------------------|
 | `gemini-3.8-flash-low` | **22/25** (88.0%) | **0.988** | 7.40 | 29.0s | `python_impl`, `terminal_debugging`, `arch_infra_plan` |
 | `gemini-4-hydrogen-medium` | **22/25** (88.0%) | **0.988** | **4.76** | **28.2s** | `bigquery_sql`, `repo_investigation` |
-| `gemini-4-hydrogen-high` | 21/25 (84.0%) | 0.933 | 5.32 | 34.9s | Fallback (saved `arch_infra_plan` holdout) |
+| `gemini-4-hydrogen-high` | 21/25 (84.0%) | 0.933 | 5.32 | 34.9s | Escalation fallback (saved `arch_infra_plan` holdout) |
 | `claude-sonnet-4-6` | 20/25 (80.0%) | 0.967 | 7.56 | 40.7s | Fallback 1 (`terminal_debugging`, `arch_infra_plan`) |
 
 ##### Category-by-Category Comparison (25 Rows Across 5 Categories × 4 Models + Routed Holdout)
@@ -218,24 +137,115 @@ Across 25 tasks in 5 engineering categories (`python_impl`, `bigquery_sql`, `rep
 5. **Distinct latency vs. token/tool profiles justify task-level routing:** `claude-sonnet-4-6` sends the fewest input tokens (`34k–48k` per 5-task category vs. `77k–125k` for Gemini models) at higher wall-clock latency (`40.7s` overall; `56.3s` on `repo_investigation`), whereas `gemini-3.8-flash-low` produces compact outputs (`3.4k–5.7k` tokens) alongside higher step counts during debugging (`11.20` avg tools).
 6. **Clean-workspace fallback escalation rescues failing out-of-sample tasks:** Across the unseen 5-task holdout suite, `routed-policy` achieved **5/5 (`100%`, `1.000` avg score, `6.60` avg tools, `29.7s` P50, `94,582 / 6,127` tokens)**; when `gemini-3.8-flash-low` failed assertions on `holdout_arch_infra_vpcsc_tf` (`0.3077`), `model_router.run_with_fallback()` cleanly wiped the temp sandbox and escalated through `claude-sonnet-4-6` (`0.9231`) and `gemini-4-hydrogen-medium` (`0.9231`) to `gemini-4-hydrogen-high` (`1.000` in `29.7s`).
 
-#### Live Out-of-Sample 5-Task Holdout Summary (`tasks_v2_holdout.json`)
-| Policy | Done | Score | Code/SQL/Test Valid | Avg Tools | P50 Latency | Mean Latency | Tokens (in / out) |
-|--------|------|-------|---------------------|-----------|-------------|--------------|-------------------|
-| `routed-policy` | **5/5** | **1.000** | **5/5** | **6.60** | 29.7s | 27.2s | 94,582 / 6,127 |
+---
+
+## 07 — Architecture & Engineering Deep Dive
+
+### Origin Story
+This framework began as a personal productivity project after starting on Gemini CLI (as a Gemini Pro user) and migrating to Antigravity (`agy`) inside the Google/GCP ecosystem. Solving repeated cold-start context loss, verbal correction fatigue, and shell-approval bottlenecks grew organically into:
+`Personal productivity problem -> automation -> telemetry -> learning -> human governance -> model evaluation`.
+
+### Five Technical Pillars
+1. **Workspace Intelligence (`universal_session_start.py`, `rule_registry.py`):** Canonicalizes `file://` URIs, detects native `GEMINI.md` includes vs. `trigger: always_on` frontmatter to prevent double injection, and quarantines `AGY_PRIVATE_DIR`.
+2. **Continuous Learning Pipeline (`miner_core.py`, `universal_stop_miner.py`, `eval_miner.py`):** Byte-offset JSONL tailing with torn-line recovery, `1.5s` latency budgets, secret redaction, and corpus-calibrated regex detectors.
+3. **Human-Supervised Memory (`promote_candidate.py`):** POSIX `fcntl` locked atomic updates across `candidates.jsonl`, `mined_rules.md`, and `retired_rules.md` with Jaccard overlap checks and token caps.
+4. **Efficiency & Observability (`hook_telemetry.py`, `hook_latency_report.py`, `efficiency_advisor.py`, `learning_quality_report.py`):** Zero-PII scalar event logs (`0600` atomic rotation), P50/P95 budget audits, capability-gated friction tips, and post-promotion repeat-correction tracking.
+5. **Model Intelligence (`eval_models.py`, `model_router.py`, `agy_routed.py`):** Disposable `mkdtemp()` sandboxes, `AGY_DISABLE_HOOKS=1` isolation, `auto_approve_command` verified read-only shell exploration, quality-first calibration with policy archiving, and headless/interactive routing.
+
+### Module Reference & Security
+
+| # | Capability | Module(s) | Key Mechanism |
+|---|------------|-----------|---------------|
+| 1 | Config & path isolation | `config.py` | Env-overridable workspace, private dir & CLI home resolution |
+| 2 | Hook lifecycle & context | `universal_session_start.py` | Bounded startup scan, native vs fallback delivery, route line |
+| 3 | Command security & gating | `auto_approve_command.py` | Deny-first guard, `shlex` pipeline parsing, `AGY_PRIVATE_DIR` quarantine |
+| 4 | Incremental transcript mining | `miner_core.py`, `universal_stop_miner.py` | Byte-offset JSONL cursor, torn-line guard, `1.5s` soft latency budget |
+| 5 | Tuned ruleset evaluation | `eval_miner.py`, `build_miner_corpus.py` | Stratified corpus, secret hard-fail, IPW recall weighting |
+| 6 | Human rule governance | `promote_candidate.py`, `rule_registry.py` | Atomic promote/reject/retire, Jaccard overlap & token budget caps |
+| 7 | Zero-PII hook telemetry | `hook_telemetry.py`, `hook_latency_report.py` | Whitelisted scalar fields, `0600` rotation, P50/P95 budget checks |
+| 8 | Learning & efficiency audit | `learning_quality_report.py`, `efficiency_advisor.py` | Delivery gaps, repeat-correction rate, capability-gated friction tips |
+| 9 | Model evaluation & routing | `eval_models.py`, `model_router.py`, `agy_routed.py` | Isolated `mkdtemp()` sandboxes, `stream-json` metrics, fallback routing |
+
+For full threat model details, deny-list patterns, and known guard boundaries, see [SECURITY.md](SECURITY.md).
+
+### Repository Structure
+
+```text
+agy-productivity-toolkit/
+├── README.md
+├── SECURITY.md
+├── LICENSE
+├── pyproject.toml
+├── agy_toolkit/          # 17 stdlib-only modules (config, hooks, mining, governance, routing, evals)
+├── benchmarks/           # Sanitized 25-task V2 suite, 5-task holdout, fixture builders, calibrated policy
+├── docs/
+│   ├── DEMO_SCRIPT.md    # 90-second terminal recording storyboard
+│   └── assets/           # feedback-loop.svg & evidence-card.svg
+├── examples/             # hooks.json template, synthetic JSONL/MD/JSON samples, run_demo.sh
+└── tests/                # 7 unittest suites (66 passing tests)
+```
 
 ---
 
-## Next-Phase Roadmap: Controlled Experiments
+## 08 — Quickstart & 90-Second Demo
 
-The toolkit is designed to support three independent empirical experiments on top of the current harness:
+### 1. Run Unit Tests & Offline Benchmarks
 
-1. **Experiment 1 — Model Intelligence:** Expand task suites per domain to measure per-category accuracy, tool efficiency, and failure modes across new model releases (`--from-report ... --calibrate-policy` with automated policy history archiving).
-2. **Experiment 2 — Prompt Intelligence:** Quantify how prompt framing, project instructions (`GEMINI.md`), and promoted learned rules (`mined_rules.md`) alter task completion rate, wall-clock latency, and token consumption on the exact same base model.
-3. **Experiment 3 — Cost and Quota Intelligence:** Evaluate cost-normalized routing thresholds (`max_wall_ms`, `max_tool_calls`, `max_tokens`) to find the optimal quality-per-token and quota-preserving fallback policy across multi-step workloads.
+```bash
+git clone https://github.com/Anapra/agy-productivity-toolkit.git
+cd agy-productivity-toolkit
+
+# Run all 66 unit tests (Python 3.11+ stdlib only, zero pip dependencies)
+python3 -m unittest discover -s tests -v
+
+# Verify 25-task V2 and 5-task holdout suites offline
+python3 -m agy_toolkit.eval_models --dry-run
+python3 -m agy_toolkit.eval_models --tasks-file benchmarks/tasks_v2_holdout.json --dry-run
+```
+
+### 2. Run the Self-Contained 90-Second Demo
+
+`examples/run_demo.sh` executes the real toolkit scripts end-to-end inside a disposable `/tmp/agy-demo.XXXXXX` directory (cleaned up automatically on exit):
+
+```bash
+bash examples/run_demo.sh
+```
+
+| Timestamp | Demo Beat | Real Command Executed |
+|-----------|-----------|----------------------|
+| `00–15s` | **Starting problem & guard** | `auto_approve_command.py` blocks chained/private commands while allowing safe reads |
+| `15–30s` | **System observes** | `hook_latency_report.py` summarizes telemetry; `universal_stop_miner.py` stages a correction |
+| `30–50s` | **Learns & human approves** | `promote_candidate.py --promote 1` writes `R-001`; `universal_session_start.py` reloads it |
+| `50–70s` | **Intelligent routing** | `agy_routed.py --print-route` & `--print-model` pick category winners |
+| `70–90s` | **Measured evidence** | `eval_models.py --tasks-file benchmarks/tasks_v2_holdout.json --dry-run` verifies 5/5 holdout checks |
+
+See [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) for the narration script synced to each beat.
+
+### 3. Configure Live Lifecycle Hooks
+
+Copy [examples/hooks.json](examples/hooks.json) to `~/.gemini/config/hooks.json` (updating `/path/to/agy-productivity-toolkit`) and set optional overrides:
+
+```bash
+export AGY_WORKSPACE_ROOT="$HOME"
+export AGY_PRIVATE_DIR="$HOME/private-workspace"
+export AGY_CLI_HOME="$HOME/.gemini/antigravity-cli"
+export AGY_ROUTING_POLICY_PATH="$(pwd)/benchmarks/routing_policy.json"
+```
 
 ---
 
-## Security & License
+## 09 — Limitations & Roadmap
 
-- Read [SECURITY.md](SECURITY.md) before enabling `PreToolUse` hooks or automated benchmarks.
-- Licensed under the [MIT License](LICENSE).
+### Honest Operational Boundaries
+- **Hook scope:** `auto_approve_command.py` evaluates `PreToolUse` `run_command` tool calls initiated by the agent; it does not intercept manual interactive terminal commands typed directly by the user.
+- **POSIX locking:** Atomic state updates use `fcntl.flock` (Linux, WSL2, macOS); native non-WSL Windows hosts would require an alternative lock wrapper.
+- **Post-promotion friction delta:** The `47.3%` (`52/110`) baseline is empirically measured; post-promotion `hooks.jsonl` telemetry is continuously accumulating across live sessions rather than claimed as a final static reduction percentage here.
+
+### Next-Phase Roadmap (Three Independent Experiments)
+1. **Experiment 1 — Model intelligence:** Which model performs best for each specialized engineering task category as new CLI models release (`--from-report ... --calibrate-policy` with automated policy archiving)?
+2. **Experiment 2 — Prompt intelligence:** How much does structured workspace context (`GEMINI.md`, promoted `R-nnn` rules, concise framing) shift quality, latency, and token consumption on the exact same base model?
+3. **Experiment 3 — Cost and quota intelligence:** Which model and fallback threshold policy delivers the best quality outcome inside a fixed token, latency, or quota budget?
+
+---
+
+Licensed under the [MIT License](LICENSE).

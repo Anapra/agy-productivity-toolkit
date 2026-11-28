@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="330" viewBox="0 0 960 330" role="img" aria-label="AGY Toolkit Empirical Evidence Scorecard">
+  <defs>
+    <linearGradient id="top-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2dd4bf" />
+      <stop offset="100%" stop-color="#06b6d4" />
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="960" height="330" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5" />
+  <rect x="0" y="0" width="960" height="4" rx="2" fill="url(#top-bar)" />
+
+  <!-- Title -->
+  <text x="40" y="42" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700">Measured Engineering Evidence &amp; Verification</text>
+  <text x="40" y="64" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">13 workspaces audited  |  10 CLI models discovered  |  4 active root rules promoted (R-002 to R-005)</text>
+
+  <!-- Card 1: Friction Baseline -->
+  <rect x="40" y="88" width="205" height="176" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />
+  <text x="58" y="116" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">FRICTION BASELINE</text>
+  <text x="58" y="156" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">47.3%</text>
+  <text x="58" y="182" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">52 / 110 PreToolUse checks</text>
+  <text x="58" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Flagged shell chaining &amp;</text>
+  <text x="58" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">ad-hoc scripts; hooks.jsonl</text>
+  <text x="58" y="240" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">tracks post-promotion trend</text>
+
+  <!-- Card 2: V2 Matrix -->
+  <rect x="265" y="88" width="205" height="176" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />
+  <text x="283" y="116" fill="#06b6d4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">V2 BENCHMARK MATRIX</text>
+  <text x="283" y="156" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">100</text>
+  <text x="283" y="182" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">25 tasks x 4 live models</text>
+  <text x="283" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">5 categories in mkdtemp()</text>
+  <text x="283" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Top single models: 22/25</text>
+  <text x="283" y="240" fill="#06b6d4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">(88.0% done, 0.988 score)</text>
+
+  <!-- Card 3: Out-of-Sample Holdout -->
+  <rect x="490" y="88" width="205" height="176" rx="10" fill="#161b22" stroke="#2dd4bf" stroke-width="2" />
+  <text x="508" y="116" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">HOLDOUT VALIDATION</text>
+  <text x="508" y="156" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">5/5</text>
+  <text x="508" y="182" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">1.000 avg score (routed)</text>
+  <text x="508" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">6.60 avg tools  |  29.7s P50</text>
+  <text x="508" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Live fallback rescued 1/5</text>
+  <text x="508" y="240" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">clean-sandbox arch_infra</text>
+
+  <!-- Card 4: Test Verification -->
+  <rect x="715" y="88" width="205" height="176" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />
+  <text x="733" y="116" fill="#06b6d4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">TEST VERIFICATION</text>
+  <text x="733" y="156" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">66/66</text>
+  <text x="733" y="182" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Offline unittest suite</text>
+  <text x="733" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Python 3.11+ stdlib only</text>
+  <text x="733" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Zero runtime dependencies</text>
+  <text x="733" y="240" fill="#06b6d4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Quarantine + router verified</text>
+
+  <!-- Footer -->
+  <text x="40" y="302" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Pilot contrast: initial text-only 5-task eval showed AvgTools = 0.00, motivating isolated tool-enabled sandboxes.</text>
+</svg>
