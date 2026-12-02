@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -756,7 +757,8 @@ def detect_capability_unlock(
     ver_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(cache.get("agy_version") or "").strip()).strip("_") or "latest"
     cand_report = os.path.join(config.get_telemetry_dir(), f"model_eval_v2_{ver_slug}_candidate.json")
     models_arg = " ".join(discovered)
-    eval_cmd = f"python3 -m agy_toolkit.eval_models --models {models_arg} --output {cand_report} --append-report"
+    py_exe = shlex.quote(sys.executable or "python3")
+    eval_cmd = f"{py_exe} -m agy_toolkit.eval_models --models {models_arg} --output {cand_report} --append-report"
 
     if len(discovered) == 1:
         top_model = discovered[0]

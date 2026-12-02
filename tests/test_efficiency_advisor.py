@@ -660,12 +660,13 @@ class TestEfficiencyAdvisor(unittest.TestCase):
                 "builtin_skills": [],
                 "models_sync_ok": True,
             }
-            tips = efficiency_advisor.detect_capability_unlock(
-                tmp, cache=cache, conv_ids=[], routing_policy_path=pol_path,
-            )
+            with mock.patch.object(sys, "executable", "/custom/venv/bin/python"):
+                tips = efficiency_advisor.detect_capability_unlock(
+                    tmp, cache=cache, conv_ids=[], routing_policy_path=pol_path,
+                )
             self.assertEqual(len(tips), 1)
             cmd = tips[0]["benchmark_command"]
-            self.assertIn("-m agy_toolkit.eval_models", cmd)
+            self.assertIn("/custom/venv/bin/python -m agy_toolkit.eval_models", cmd)
             self.assertNotIn("eval_models.py", cmd)
 
 

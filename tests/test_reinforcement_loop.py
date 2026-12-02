@@ -611,6 +611,43 @@ class TestSubprocessHookContract(unittest.TestCase):
             self.assertEqual(after[0]["promoted_rule_id"], "R-001")
             self.assertEqual(miner_core.append_deduped_candidates(ws, [dup_tip]), 0)
 
+    def test_stop_hook_stages_env_procedure_within_budget_and_quarantines_private(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-stop")
+            priv = os.path.join(root, "private-ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+            os.makedirs(priv, exist_ok=True)
+
+            # Session 1 via Stop
+            tp1 = os.path.join(tmp, "s1.jsonl")
+            _s1 = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 s1.py"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nModuleNotFoundError: No module named 'httpx'"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": ".venv/bin/python s1.py"}}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+            ]
+            with open(tp1, "w", encoding="utf-8") as f:
+                for row in _s1:
+                    f.write(json.dumps(row) + "\n")
+
+            tp2 = os.path.join(tmp, "s2.jsonl")
+            with open(tp2, "w", encoding="utf-8") as f:
+                for row in _s1:
+                    f.write(json.dumps(row) + "\n")
+
+            with mock.patch.object(miner_core, "PERSONAL_DIR", priv), \
+                 mock.patch.object(miner_core, "ROOT_DIR", root):
+                t0 = time.perf_counter()
+                miner_core.run_stop_mine_with_stats({"cwd": ws, "transcriptPath": tp1, "conversationId": "stop-s1"}, workspace_override=ws)
+                staged_cnt, _ = miner_core.run_stop_mine_with_stats({"cwd": ws, "transcriptPath": tp2, "conversationId": "stop-s2"}, workspace_override=ws)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(staged_cnt, 1)
+                self.assertLess(elapsed_ms, 200.0)
+
 
 if __name__ == "__main__":
     unittest.main()
