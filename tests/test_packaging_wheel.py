@@ -205,6 +205,75 @@ class TestCleanWheelPackaging(unittest.TestCase):
             )
             self.assertEqual(site_pkg_check.returncode, 0, site_pkg_check.stderr)
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("pip") is not None and importlib.util.find_spec("setuptools") is not None,
+        "Requires pip and setuptools in test environment",
+    )
+    def test_stripped_env_honors_agy_toolkit_json_private_dir_in_hooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist_dir = os.path.join(tmp, "dist")
+            venv_dir = os.path.join(tmp, "venv")
+            fake_home = os.path.join(tmp, "home")
+            ws_work = os.path.join(fake_home, "ws-work")
+            priv_vault = os.path.join(fake_home, "personal-vault")
+            cli_home = os.path.join(fake_home, ".gemini", "antigravity-cli")
+            os.makedirs(dist_dir, exist_ok=True)
+            os.makedirs(ws_work, exist_ok=True)
+            os.makedirs(priv_vault, exist_ok=True)
+            os.makedirs(cli_home, exist_ok=True)
+
+            # Seed persistent non-interactive runtime config without AGY_PRIVATE_DIR in env
+            with open(os.path.join(cli_home, "agy_toolkit.json"), "w", encoding="utf-8") as f:
+                json.dump({"private_dir": priv_vault}, f)
+
+            build_src = os.path.join(tmp, "src")
+            subprocess.run(["cp", "-a", REPO_ROOT, build_src], check=True, capture_output=True, text=True)
+            wheel_build = subprocess.run(
+                [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", dist_dir, build_src],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(wheel_build.returncode, 0, wheel_build.stderr)
+            wheels = glob.glob(os.path.join(dist_dir, "agy_productivity_toolkit-*.whl"))
+            self.assertEqual(len(wheels), 1)
+
+            subprocess.run([sys.executable, "-m", "venv", venv_dir], check=True, capture_output=True, text=True)
+            venv_pip = os.path.join(venv_dir, "bin", "pip")
+            venv_python = os.path.join(venv_dir, "bin", "python")
+            inst = subprocess.run([venv_pip, "install", "--no-index", "--no-deps", wheels[0]], capture_output=True, text=True)
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+
+            # Strictly stripped environment (`env -i` equivalent: only minimal PATH + HOME, NO AGY_PRIVATE_DIR)
+            stripped_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": fake_home,
+            }
+
+            # 1. auto_approve_command blocks cross-workspace `cat` to priv_vault via agy_toolkit.json
+            r_pre = subprocess.run(
+                [venv_python, "-m", "agy_toolkit.auto_approve_command"],
+                input=json.dumps({
+                    "cwd": ws_work,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {os.path.join(priv_vault, 'notes.txt')}"}},
+                }),
+                cwd=ws_work, env=stripped_env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+            self.assertEqual(json.loads(r_pre.stdout)["decision"], "force_ask")
+
+            # 2. universal_stop_miner quarantines priv_vault without AGY_PRIVATE_DIR env var
+            tp = os.path.join(tmp, "priv_transcript.jsonl")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": "ok"}) + "\n")
+                f.write(json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "correction: never do that again in private notes"}) + "\n")
+            r_stop = subprocess.run(
+                [venv_python, "-m", "agy_toolkit.universal_stop_miner"],
+                input=json.dumps({"cwd": priv_vault, "transcriptPath": tp, "conversationId": "priv-stripped-1"}),
+                cwd=priv_vault, env=stripped_env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+            self.assertEqual(json.loads(r_stop.stdout)["decision"], "stop")
+            self.assertFalse(os.path.exists(os.path.join(priv_vault, ".agents", "staging", "candidates.jsonl")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -342,6 +342,119 @@ class TestEnvMemory(unittest.TestCase):
             self.assertEqual(ext_priv["episodes"], [])
             self.assertGreaterEqual(ext_priv["filtered_counts"].get("private_rejected", 0), 1)
 
+    def test_7_stripped_env_persists_private_dir_via_agy_toolkit_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            priv_vault = os.path.join(fake_home, "personal-vault")
+            ws_work = os.path.join(fake_home, "ws-work")
+            cli_home = os.path.join(fake_home, ".gemini", "antigravity-cli")
+            brain = os.path.join(cli_home, "brain")
+            db = os.path.join(cli_home, "conversation_summaries.db")
+            os.makedirs(priv_vault, exist_ok=True)
+            os.makedirs(ws_work, exist_ok=True)
+            os.makedirs(brain, exist_ok=True)
+
+            with open(os.path.join(cli_home, "agy_toolkit.json"), "w", encoding="utf-8") as f:
+                json.dump({"private_dir": priv_vault}, f)
+
+            # Precedence: AGY_PRIVATE_DIR env var -> agy_toolkit.json -> default
+            from agy_toolkit import config
+            override_dir = os.path.join(fake_home, "override-vault")
+            with mock.patch.dict(os.environ, {"HOME": fake_home, "AGY_CLI_HOME": cli_home}, clear=True):
+                self.assertEqual(config.get_private_dir(), os.path.realpath(priv_vault))
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": fake_home, "AGY_CLI_HOME": cli_home, "AGY_PRIVATE_DIR": override_dir},
+                clear=True,
+            ):
+                self.assertEqual(config.get_private_dir(), os.path.realpath(override_dir))
+
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT)")
+            conn.execute("INSERT INTO conversation_summaries VALUES ('c_priv_cfg', ?, '2026-12-02T10:00:00Z')", (json.dumps([f"file://{priv_vault}"]),))
+            conn.execute("INSERT INTO conversation_summaries VALUES ('c_ws_clean', ?, '2026-12-02T11:00:00Z')", (json.dumps([f"file://{ws_work}"]),))
+            conn.commit()
+            conn.close()
+
+            priv_steps = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"python3 {priv_vault}/tool.py"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nModuleNotFoundError: No module named 'priv_cfg_mod'"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"{priv_vault}/.venv/bin/python {priv_vault}/tool.py"}}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+            ]
+            ws_steps = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 -c \"open('~/personal-vault/a.pdf')\""}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nModuleNotFoundError: No module named 'priv_leak_mod'"},
+            ]
+            _write_jsonl(os.path.join(brain, "c_priv_cfg", ".system_generated", "logs", "transcript.jsonl"), priv_steps)
+            _write_jsonl(os.path.join(brain, "c_ws_clean", ".system_generated", "logs", "transcript.jsonl"), ws_steps)
+
+            # Stripped environment (`env -i` equivalent: minimal PATH + HOME + PYTHONPATH only, NO AGY_PRIVATE_DIR)
+            stripped_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": fake_home,
+                "PYTHONPATH": REPO_ROOT,
+            }
+            proc = subprocess.run(
+                [sys.executable, "-m", "agy_toolkit.env_memory", "--replay", "--dry-run", "--json"],
+                cwd=ws_work, env=stripped_env, capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep["transcripts_scanned"], 1)
+            self.assertEqual(rep["excluded"]["private_dir"], 1)
+            self.assertGreaterEqual(rep["filtered_noise"].get("private_rejected", 0), 1)
+            self.assertNotIn("priv_cfg_mod", proc.stdout)
+            self.assertNotIn("priv_leak_mod", proc.stdout)
+
+    def test_8_tightened_module_and_binary_recovery_precision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-prec")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+
+            # 1. Generic local repo packages (src, app, lib, pkg, tests, scripts) excluded from missing_python_module
+            local_mod_steps = []
+            idx = 0
+            for mod_name in ("src", "app", "lib", "pkg", "tests", "scripts"):
+                local_mod_steps.extend([
+                    {"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"python3 {mod_name}/main.py"}}]},
+                    {"step_index": idx + 1, "type": "GENERIC", "status": "DONE", "content": f"Command exited with code 1.\nModuleNotFoundError: No module named '{mod_name}'"},
+                    {"step_index": idx + 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "replace_file_content", "args": {"TargetFile": f"{mod_name}/main.py"}}]},
+                    {"step_index": idx + 3, "type": "GENERIC", "status": "DONE", "content": "ok"},
+                ])
+                idx += 4
+
+            # 2. missing_python_module:pypdf -> read_file must NOT count as verified recovery
+            # 3. missing_binary_or_cmd:rg -> read_file must NOT count as verified recovery
+            precision_steps = local_mod_steps + [
+                {"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 -c 'import pypdf'"}}]},
+                {"step_index": idx + 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nModuleNotFoundError: No module named 'pypdf'"},
+                {"step_index": idx + 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "read_file", "args": {"Path": "doc.pdf"}}]},
+                {"step_index": idx + 3, "type": "GENERIC", "status": "DONE", "content": "ok"},
+                {"step_index": idx + 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "rg pattern file.py"}}]},
+                {"step_index": idx + 5, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: rg: command not found"},
+                {"step_index": idx + 6, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "read_file", "args": {"Path": "file.py"}}]},
+                {"step_index": idx + 7, "type": "GENERIC", "status": "DONE", "content": "ok"},
+            ]
+            ext = env_memory.extract_env_episodes_from_steps(precision_steps, conversation_id="conv-prec")
+            self.assertEqual(ext["episodes"], [])
+            sigs = [fe["trigger_signature"] for fe in ext["failure_events"]]
+            for mod_name in ("src", "app", "lib", "pkg", "tests", "scripts"):
+                self.assertNotIn(f"missing_python_module:{mod_name}", sigs)
+
+            # Matching search tool (grep_search for missing_binary_or_cmd:rg) DOES recover
+            search_steps = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "rg pattern file.py"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: rg: command not found"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "grep_search", "args": {"Query": "pattern"}}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "ok"},
+            ]
+            ext_search = env_memory.extract_env_episodes_from_steps(search_steps, conversation_id="conv-rg-search")
+            self.assertEqual(len(ext_search["episodes"]), 1)
+            self.assertEqual(ext_search["episodes"][0]["trigger_signature"], "missing_binary_or_cmd:rg")
+            self.assertEqual(ext_search["episodes"][0]["recovered_command"], "grep_search")
+
 
 if __name__ == "__main__":
     unittest.main()

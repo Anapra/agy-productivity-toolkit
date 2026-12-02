@@ -82,6 +82,8 @@ _UNSAFE_RECOVERY_RE = re.compile(r"(?i)(?:dangerouslySkipPermissions|--dangerous
 _SENSITIVE_CONFIG_RE = re.compile(r"(?i)(?:^|[/\\'\"\s])(?:settings|hooks)\.json\b")
 _FILE_INSPECT_TOOLS = frozenset({"read_file", "view_file", "list_dir"})
 _MUTATING_TOOLS = frozenset({"edit_file", "write_file", "replace_file_content", "multi_replace_file_content"})
+_LOCAL_REPO_MODULES = frozenset({"src", "app", "lib", "pkg", "tests", "scripts"})
+_WHICH_PROBE_RE = re.compile(r"^\s*which\b")
 
 
 def env_memory_state_path(workspace_dir: str) -> str:
@@ -272,6 +274,8 @@ def _classify_failure(
     if mod_m:
         mod_root = mod_m.group(1).split(".", 1)[0].strip()
         if mod_root:
+            if mod_root.lower() in _LOCAL_REPO_MODULES:
+                return None, "local_module_import"
             return {
                 "failure_class": "missing_python_module",
                 "trigger_signature": f"missing_python_module:{mod_root}",
@@ -389,7 +393,7 @@ def _matches_recovery(
         return False, "", False
 
     if fclass == "missing_python_module":
-        if inv.get("tool_name") == "run_command" and cmd:
+        if tool_name == "run_command" and cmd:
             is_probe = bool(
                 _DIAG_CMD_RE.search(cmd)
                 or "|| true" in cmd
@@ -402,14 +406,17 @@ def _matches_recovery(
             )
             if uses_py_or_venv and cmd != pending_fail.get("failed_command"):
                 return True, "alternate_interpreter_or_fallback", False
-        elif inv.get("tool_name") in {"read_file", "edit_file", "write_file", "replace_file_content", "multi_replace_file_content"}:
-            return True, "alternate_tool_or_path", False
         return False, "", False
 
     if fclass == "missing_binary_or_cmd":
-        if inv.get("tool_name") == "run_command" and cmd and cmd != pending_fail.get("failed_command"):
+        if tool_name == "run_command" and cmd and cmd != pending_fail.get("failed_command"):
+            if _WHICH_PROBE_RE.search(cmd) or "|| true" in cmd:
+                return False, "", False
             return True, "alternate_tool_or_path", False
-        if inv.get("tool_name") in {"read_file", "edit_file", "write_file"}:
+        target_bin = (pending_fail.get("target") or "").lower()
+        if target_bin in {"rg", "grep", "ag", "ack"} and tool_name == "grep_search":
+            return True, "alternate_tool_or_path", False
+        if target_bin in {"fd", "find", "fdfind"} and tool_name == "find_by_name":
             return True, "alternate_tool_or_path", False
         return False, "", False
 
@@ -486,6 +493,7 @@ def extract_env_episodes_from_steps(
         "tdd_exit": 0,
         "diagnostic_probe": 0,
         "runtime_exception": 0,
+        "local_module_import": 0,
         "secret_rejected": 0,
         "private_rejected": 0,
         "other": 0,
@@ -859,6 +867,7 @@ def replay_env_memory(
         "tdd_exit": 0,
         "diagnostic_probe": 0,
         "runtime_exception": 0,
+        "local_module_import": 0,
         "secret_rejected": 0,
         "private_rejected": 0,
         "other": 0,
