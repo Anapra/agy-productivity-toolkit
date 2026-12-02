@@ -642,6 +642,32 @@ class TestEfficiencyAdvisor(unittest.TestCase):
             self.assertEqual(emitted_payload["advisor_candidates_staged"], 2)
             self.assertEqual(emitted_payload["candidates_staged"], 3)
 
+    def test_8_capability_unlock_emits_canonical_module_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pol_path = os.path.join(tmp, "routing_policy.json")
+            with open(pol_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "default_route": {"primary_model": "gemini-4-hydrogen-high", "fallback_models": []},
+                        "category_routes": {},
+                    },
+                    f,
+                )
+            cache = {
+                "agy_version": "1.5.22",
+                "available_models": ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"],
+                "subcommands": [],
+                "builtin_skills": [],
+                "models_sync_ok": True,
+            }
+            tips = efficiency_advisor.detect_capability_unlock(
+                tmp, cache=cache, conv_ids=[], routing_policy_path=pol_path,
+            )
+            self.assertEqual(len(tips), 1)
+            cmd = tips[0]["benchmark_command"]
+            self.assertIn("-m agy_toolkit.eval_models", cmd)
+            self.assertNotIn("eval_models.py", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

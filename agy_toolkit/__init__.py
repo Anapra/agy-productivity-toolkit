@@ -8,7 +8,9 @@ from agy_toolkit.config import (
     REPO_ROOT,
     get_cli_home,
     get_private_dir,
+    get_routing_history_dir,
     get_routing_policy_path,
+    get_runtime_routing_policy_path,
     get_workspace_root,
 )
 
@@ -19,6 +21,8 @@ __all__ = [
     "REPO_ROOT",
     "get_cli_home",
     "get_private_dir",
+    "get_routing_history_dir",
     "get_routing_policy_path",
+    "get_runtime_routing_policy_path",
     "get_workspace_root",
 ]

@@ -36,8 +36,8 @@ from agy_toolkit.rule_registry import (  # noqa: E402
     parse_mined_rules,
 )
 
-from agy_toolkit.config import get_routing_policy_path  # noqa: E402
-DEFAULT_ROUTING_POLICY_PATH = get_routing_policy_path()
+from agy_toolkit import config  # noqa: E402
+DEFAULT_ROUTING_POLICY_PATH = config.get_routing_policy_path()
 _MODEL_SHORT_LABELS = {
     "gemini-3.8-flash-low": "flash-low",
     "gemini-3.8-flash-medium": "flash-med",
@@ -61,7 +61,7 @@ _CAT_SHORT_LABELS = (
 
 def format_model_routing_line(policy_path: str | None = None) -> str | None:
     """Return a single-line summary of calibrated routing_policy.json in <1ms without subprocesses."""
-    path = policy_path or os.environ.get("AGY_ROUTING_POLICY_PATH") or DEFAULT_ROUTING_POLICY_PATH
+    path = policy_path or config.get_routing_policy_path()
     if not os.path.exists(path):
         return None
     try:

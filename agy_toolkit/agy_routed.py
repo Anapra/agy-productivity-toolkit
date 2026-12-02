@@ -26,6 +26,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from agy_toolkit import config  # noqa: E402
 from agy_toolkit.eval_models import _extract_agy_metrics  # noqa: E402
 from agy_toolkit.model_router import (  # noqa: E402
     DEFAULT_POLICY_PATH,
@@ -121,13 +122,13 @@ def run_routed_prompt(
     *,
     prompt: str,
     category: str | None = None,
-    policy_path: str = DEFAULT_POLICY_PATH,
+    policy_path: str | None = None,
     workspace_dir: str | None = None,
     timeout: float = 120.0,
     verify_cmd: list[str] | str | None = None,
     runner: Callable[[str, dict[str, Any], str, float], tuple[int, str, str, float, bool]] | None = None,
 ) -> dict[str, Any]:
-    policy = load_routing_policy(policy_path)
+    policy = load_routing_policy(policy_path or config.get_routing_policy_path())
     resolved_cat = classify_prompt_category(prompt, category)
     ws = os.path.realpath(workspace_dir or os.getcwd())
     task = {"id": "daily_prompt", "category": resolved_cat, "prompt": prompt}
@@ -178,7 +179,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Daily Calibrated CLI Router Wrapper", allow_abbrev=False)
     parser.add_argument("-p", "--prompt", default=None, help="Headless prompt to execute via calibrated fallback policy")
     parser.add_argument("--category", default=None, help="Explicit task category override")
-    parser.add_argument("--policy", default=DEFAULT_POLICY_PATH, help="Path to routing_policy.json")
+    parser.add_argument("--policy", default=None, help="Path to routing_policy.json (defaults to active runtime or bundled policy)")
     parser.add_argument("--workspace", default=None, help="Working directory (defaults to current directory)")
     parser.add_argument("--verify-cmd", default=None, help="Optional shell=False verification command to run before accepting primary response")
     parser.add_argument("--print-model", action="store_true", help="Print selected primary model and exit")
@@ -188,7 +189,8 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="Emit full JSON attempt provenance for -p")
     args = parser.parse_args()
 
-    policy = load_routing_policy(args.policy)
+    resolved_policy_path = args.policy or config.get_routing_policy_path()
+    policy = load_routing_policy(resolved_policy_path)
     cat = classify_prompt_category(args.prompt or "", args.category)
     route = select_route({"category": cat}, policy)
 
@@ -211,7 +213,7 @@ def main() -> None:
     result = run_routed_prompt(
         prompt=args.prompt,
         category=cat,
-        policy_path=args.policy,
+        policy_path=resolved_policy_path,
         workspace_dir=ws,
         timeout=args.timeout,
         verify_cmd=args.verify_cmd,

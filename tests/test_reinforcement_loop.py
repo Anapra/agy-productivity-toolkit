@@ -111,6 +111,36 @@ class TestAutoApproveHardening(unittest.TestCase):
         self.assertEqual(self._eval("pytest"), "ask")
         self.assertEqual(self._eval("pytest tests/"), "ask")
 
+    def test_canonical_module_and_console_script_auto_approve_gating(self):
+        venv_py = os.path.expanduser("~/.local/share/agy-toolkit/venv/bin/python")
+        venv_bin = os.path.expanduser("~/.local/share/agy-toolkit/venv/bin")
+        # Allowed read-only canonical module invocations (python3 and canonical venv python)
+        self.assertEqual(self._eval("python3 -m agy_toolkit.promote_candidate --workspace /workspace-root/workspace-alpha --list"), "allow")
+        self.assertEqual(self._eval(f"{venv_py} -m agy_toolkit.promote_candidate --all-workspaces"), "allow")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.hook_latency_report --json"), "allow")
+        self.assertEqual(self._eval(f"{venv_py} -m agy_toolkit.learning_quality_report --all-workspaces --json"), "allow")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.efficiency_advisor --dry-run --json"), "allow")
+
+        # Allowed read-only packaged console entrypoints
+        self.assertEqual(self._eval("agy-promote --list"), "allow")
+        self.assertEqual(self._eval(f"{venv_bin}/agy-latency --json"), "allow")
+        self.assertEqual(self._eval("agy-quality-report --json"), "allow")
+        self.assertEqual(self._eval("agy-advisor --dry-run"), "allow")
+
+        # Mutating flags, unsafe invocations, secrets, and personal quarantine MUST remain gated
+        self.assertEqual(self._eval("python3 -m agy_toolkit.promote_candidate --promote 1"), "ask")
+        self.assertEqual(self._eval("agy-promote --retire R-001 --reason obsolete"), "ask")
+        self.assertEqual(self._eval("agy-promote --reject 1 --reason false_positive"), "ask")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.efficiency_advisor --dry-run --sync-capabilities"), "ask")
+        self.assertEqual(self._eval("agy-advisor --sync-capabilities"), "ask")
+        self.assertEqual(self._eval("python3 -c \"print(1)\""), "ask")
+        self.assertEqual(self._eval("agy-promote --list && ls"), "ask")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.hook_latency_report --path .env"), "force_ask")
+        self.assertEqual(
+            self._eval("python3 -m agy_toolkit.promote_candidate --workspace /workspace-root/private-workspace --list"),
+            "force_ask",
+        )
+
     def test_safe_read_only_commands_still_allowed(self):
         self.assertEqual(self._eval("git status"), "allow")
         self.assertEqual(self._eval("git log -n 5"), "allow")

@@ -1473,7 +1473,13 @@ def main() -> None:
     parser.add_argument("--native", action="store_true", help="Run agy without pinning --model or --disable-slash-commands")
     parser.add_argument("--track-quota", action="store_true", help="Record `agy usage --json` before and after benchmark execution")
     parser.add_argument("--policy", default=None, help=f"Optional routing policy JSON (e.g. {DEFAULT_POLICY_PATH})")
-    parser.add_argument("--calibrate-policy", default=None, help="Write empirically calibrated routing_policy JSON to this path")
+    parser.add_argument(
+        "--calibrate-policy",
+        nargs="?",
+        const="__RUNTIME_DEFAULT__",
+        default=None,
+        help="Write empirically calibrated routing_policy JSON to this path (defaults to runtime CLI home)",
+    )
     parser.add_argument("--from-report", default=None, help="Existing report JSON to calibrate from without re-running tasks")
     parser.add_argument("--capability-cache", default=None, help=f"Capability cache JSON path for available_models filtering (default: {CAPABILITY_CACHE_PATH})")
     parser.add_argument("--include-below-threshold", action="store_true", help="Include <0.80 threshold models as fallbacks during calibration")
@@ -1529,7 +1535,7 @@ def main() -> None:
                 "deltas": _compute_quota_deltas(buckets_before, buckets_after),
             }
 
-    if args.calibrate_policy:
+    if args.calibrate_policy is not None:
         base_pol = load_routing_policy(args.policy) if args.policy else None
         avail_models = _resolve_calibration_available_models(
             report,
@@ -1542,7 +1548,8 @@ def main() -> None:
             available_models=avail_models,
             include_below_threshold=args.include_below_threshold,
         )
-        archive_and_write_policy(args.calibrate_policy, cal)
+        cal_target = None if args.calibrate_policy == "__RUNTIME_DEFAULT__" else args.calibrate_policy
+        archive_and_write_policy(cal_target, cal)
 
     if args.output:
         report = write_report(args.output, report, append=args.append_report, deduplicate=not args.no_deduplicate)

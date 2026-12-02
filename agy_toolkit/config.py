@@ -71,10 +71,27 @@ def get_telemetry_dir() -> str:
     return os.path.join(get_cli_home(), "telemetry")
 
 
-def get_routing_policy_path() -> str:
+def get_runtime_routing_policy_path() -> str:
+    """Return the writable runtime routing policy path (outside the package/repo)."""
     env_val = os.environ.get("AGY_ROUTING_POLICY_PATH", "").strip()
     if env_val:
         return os.path.realpath(os.path.expanduser(env_val))
+    return os.path.join(get_cli_home(), "routing_policy.json")
+
+
+def get_routing_history_dir() -> str:
+    """Return the writable runtime routing policy archive directory."""
+    return os.path.join(get_cli_home(), "history")
+
+
+def get_routing_policy_path() -> str:
+    """Return the active policy read path: env override, runtime policy if present, else bundled default."""
+    env_val = os.environ.get("AGY_ROUTING_POLICY_PATH", "").strip()
+    if env_val:
+        return os.path.realpath(os.path.expanduser(env_val))
+    runtime_path = os.path.join(get_cli_home(), "routing_policy.json")
+    if os.path.exists(runtime_path):
+        return runtime_path
     return str(get_benchmarks_dir() / "routing_policy.json")
 
 

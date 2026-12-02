@@ -33,6 +33,7 @@ LATENCY_REPORT_SCRIPT = os.path.realpath(os.path.join(SCRIPTS_DIR, "hook_latency
 QUALITY_REPORT_SCRIPT = os.path.realpath(os.path.join(SCRIPTS_DIR, "learning_quality_report.py"))
 EFFICIENCY_ADVISOR_SCRIPT = os.path.realpath(os.path.join(SCRIPTS_DIR, "efficiency_advisor.py"))
 TELEMETRY_DIR = os.path.realpath(config.get_telemetry_dir())
+CANONICAL_VENV_BIN = os.path.realpath(os.path.expanduser("~/.local/share/agy-toolkit/venv/bin"))
 
 # 1. STRICT DENY-LIST: Evaluated FIRST. Any match immediately forces user prompt (force_ask).
 STRICT_DENY_PATTERNS = [
@@ -295,6 +296,139 @@ def _check_segment_paths(tokens, caller_real, in_personal):
     return None, None
 
 
+def _validate_promote_flags(flag_args):
+    """Allow strictly read-only promote_candidate flags and reject mutating flags."""
+    mutating_flags = {"--promote", "--promote-all", "--reject", "--rule", "--reason", "--retire", "--force", "--scaffold-skill"}
+    allowed_flags = {"--list", "--all-workspaces", "--stats", "--workspace", "--json"}
+    i = 0
+    saw_readonly_flag = False
+    while i < len(flag_args):
+        a = flag_args[i]
+        if a in mutating_flags or any(a.startswith(mf + "=") for mf in mutating_flags):
+            return None
+        if a in {"--list", "--all-workspaces", "--stats"}:
+            saw_readonly_flag = True
+            i += 1
+        elif a == "--json":
+            i += 1
+        elif a == "--workspace":
+            if i + 1 >= len(flag_args):
+                return None
+            i += 2
+        elif a.startswith("--workspace="):
+            i += 1
+        elif a in allowed_flags:
+            i += 1
+        else:
+            return None
+    return "allow_promote_readonly" if saw_readonly_flag else None
+
+
+def _validate_latency_flags(flag_args, caller_real):
+    """Allow hook_latency_report only with optional --json and telemetry-scoped --path."""
+    i = 0
+    while i < len(flag_args):
+        a = flag_args[i]
+        if a == "--json":
+            i += 1
+        elif a == "--path":
+            if i + 1 >= len(flag_args):
+                return None
+            p_val = flag_args[i + 1]
+            p_real = os.path.realpath(os.path.join(caller_real, os.path.expanduser(p_val)))
+            if not (p_real == TELEMETRY_DIR or p_real.startswith(TELEMETRY_DIR + os.sep)):
+                return None
+            i += 2
+        elif a.startswith("--path="):
+            p_val = a.split("=", 1)[1]
+            p_real = os.path.realpath(os.path.join(caller_real, os.path.expanduser(p_val)))
+            if not (p_real == TELEMETRY_DIR or p_real.startswith(TELEMETRY_DIR + os.sep)):
+                return None
+            i += 1
+        else:
+            return None
+    return "allow_hook_latency_report"
+
+
+def _validate_quality_flags(flag_args):
+    """Allow read-only learning_quality_report flags."""
+    i = 0
+    while i < len(flag_args):
+        a = flag_args[i]
+        if a in {"--all-workspaces", "--json"}:
+            i += 1
+        elif a == "--workspace":
+            if i + 1 >= len(flag_args):
+                return None
+            i += 2
+        elif a.startswith("--workspace="):
+            i += 1
+        else:
+            return None
+    return "allow_learning_quality_report"
+
+
+def _validate_advisor_flags(flag_args):
+    """Allow efficiency_advisor only when --dry-run is passed without capability sync."""
+    i = 0
+    saw_dry_run = False
+    while i < len(flag_args):
+        a = flag_args[i]
+        if a == "--dry-run":
+            saw_dry_run = True
+            i += 1
+        elif a == "--json":
+            i += 1
+        elif a == "--workspace":
+            if i + 1 >= len(flag_args):
+                return None
+            i += 2
+        elif a.startswith("--workspace="):
+            i += 1
+        else:
+            return None
+    return "allow_efficiency_advisor_dryrun" if saw_dry_run else None
+
+
+def _is_canonical_python_cmd(cmd):
+    base = os.path.basename(cmd)
+    if base not in {"python3", "python"}:
+        return False
+    if cmd == base:
+        return True
+    cmd_real = os.path.realpath(os.path.expanduser(cmd))
+    allowed_bins = {
+        os.path.join(CANONICAL_VENV_BIN, "python"),
+        os.path.join(CANONICAL_VENV_BIN, "python3"),
+        os.path.realpath(sys.executable),
+    }
+    return cmd_real in allowed_bins
+
+
+def _canonical_console_script_name(cmd):
+    base = os.path.basename(cmd)
+    if base not in {"agy-promote", "agy-latency", "agy-quality-report", "agy-advisor"}:
+        return None
+    if cmd == base:
+        return base
+    cmd_dir = os.path.dirname(os.path.realpath(os.path.expanduser(cmd)))
+    if cmd_dir in {CANONICAL_VENV_BIN, os.path.dirname(os.path.realpath(sys.executable))}:
+        return base
+    return None
+
+
+def _validate_toolkit_target(target_key, flag_args, caller_real):
+    if target_key == "promote":
+        return _validate_promote_flags(flag_args)
+    if target_key == "latency":
+        return _validate_latency_flags(flag_args, caller_real)
+    if target_key == "quality":
+        return _validate_quality_flags(flag_args)
+    if target_key == "advisor":
+        return _validate_advisor_flags(flag_args)
+    return None
+
+
 def _allow_first_segment_rule_id(tokens, caller_real, in_personal):
     """Return rule_id string if allowed, else None."""
     cmd = tokens[0]
@@ -395,97 +529,40 @@ def _allow_first_segment_rule_id(tokens, caller_real, in_personal):
     if cmd == "pm2":
         return "allow_readonly_util" if (bool(args) and args[0] in {"status", "logs", "list"}) else None
 
-    if cmd == "python3":
+    console_name = _canonical_console_script_name(cmd)
+    if console_name:
+        console_targets = {
+            "agy-promote": "promote",
+            "agy-latency": "latency",
+            "agy-quality-report": "quality",
+            "agy-advisor": "advisor",
+        }
+        return _validate_toolkit_target(console_targets[console_name], args, caller_real)
+
+    if _is_canonical_python_cmd(cmd):
         if not args:
             return None
+        if args[0] == "-m":
+            if len(args) < 2:
+                return None
+            mod_targets = {
+                "agy_toolkit.promote_candidate": "promote",
+                "agy_toolkit.hook_latency_report": "latency",
+                "agy_toolkit.learning_quality_report": "quality",
+                "agy_toolkit.efficiency_advisor": "advisor",
+            }
+            target_key = mod_targets.get(args[1])
+            return _validate_toolkit_target(target_key, args[2:], caller_real) if target_key else None
+
         script_real = os.path.realpath(os.path.join(caller_real, os.path.expanduser(args[0])))
-        if script_real == PROMOTE_SCRIPT:
-            mutating_flags = {"--promote", "--promote-all", "--reject", "--rule", "--reason", "--retire", "--force", "--scaffold-skill"}
-            allowed_flags = {"--list", "--all-workspaces", "--stats", "--workspace", "--json"}
-            i = 1
-            saw_readonly_flag = False
-            while i < len(args):
-                a = args[i]
-                if a in mutating_flags or any(a.startswith(mf + "=") for mf in mutating_flags):
-                    return None
-                if a in {"--list", "--all-workspaces", "--stats"}:
-                    saw_readonly_flag = True
-                    i += 1
-                elif a == "--json":
-                    i += 1
-                elif a == "--workspace":
-                    if i + 1 >= len(args):
-                        return None
-                    i += 2
-                elif a.startswith("--workspace="):
-                    i += 1
-                elif a in allowed_flags:
-                    i += 1
-                else:
-                    return None
-            return "allow_promote_readonly" if saw_readonly_flag else None
-
-        if script_real == LATENCY_REPORT_SCRIPT:
-            i = 1
-            while i < len(args):
-                a = args[i]
-                if a == "--json":
-                    i += 1
-                elif a == "--path":
-                    if i + 1 >= len(args):
-                        return None
-                    p_val = args[i + 1]
-                    p_real = os.path.realpath(os.path.join(caller_real, os.path.expanduser(p_val)))
-                    if not (p_real == TELEMETRY_DIR or p_real.startswith(TELEMETRY_DIR + os.sep)):
-                        return None
-                    i += 2
-                elif a.startswith("--path="):
-                    p_val = a.split("=", 1)[1]
-                    p_real = os.path.realpath(os.path.join(caller_real, os.path.expanduser(p_val)))
-                    if not (p_real == TELEMETRY_DIR or p_real.startswith(TELEMETRY_DIR + os.sep)):
-                        return None
-                    i += 1
-                else:
-                    return None
-            return "allow_hook_latency_report"
-
-        if script_real == QUALITY_REPORT_SCRIPT:
-            i = 1
-            while i < len(args):
-                a = args[i]
-                if a in {"--all-workspaces", "--json"}:
-                    i += 1
-                elif a == "--workspace":
-                    if i + 1 >= len(args):
-                        return None
-                    i += 2
-                elif a.startswith("--workspace="):
-                    i += 1
-                else:
-                    return None
-            return "allow_learning_quality_report"
-
-        if script_real == EFFICIENCY_ADVISOR_SCRIPT:
-            i = 1
-            saw_dry_run = False
-            while i < len(args):
-                a = args[i]
-                if a == "--dry-run":
-                    saw_dry_run = True
-                    i += 1
-                elif a == "--json":
-                    i += 1
-                elif a == "--workspace":
-                    if i + 1 >= len(args):
-                        return None
-                    i += 2
-                elif a.startswith("--workspace="):
-                    i += 1
-                else:
-                    return None
-            return "allow_efficiency_advisor_dryrun" if saw_dry_run else None
-
-        return None
+        script_targets = {
+            PROMOTE_SCRIPT: "promote",
+            LATENCY_REPORT_SCRIPT: "latency",
+            QUALITY_REPORT_SCRIPT: "quality",
+            EFFICIENCY_ADVISOR_SCRIPT: "advisor",
+        }
+        target_key = script_targets.get(script_real)
+        return _validate_toolkit_target(target_key, args[1:], caller_real) if target_key else None
 
     return None
 
