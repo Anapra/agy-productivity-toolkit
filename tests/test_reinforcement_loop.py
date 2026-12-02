@@ -500,6 +500,69 @@ class TestSubprocessHookContract(unittest.TestCase):
             self.assertEqual(len(cands), 1)
             self.assertEqual(cands[0]["raw"], "still uses 3113")
 
+    def test_private_dir_content_filter_stop_budget_promoted_tip_dedup_and_unittest_gate(self):
+        # 1. python3 -m unittest remains gated behind "ask"
+        res_ut = auto_approve_command.evaluate_command(
+            "python3 -B -m unittest discover -s /workspace-root/workspace-alpha/tests",
+            {"cwd": "/workspace-root/workspace-alpha"},
+        )
+        self.assertEqual(res_ut["decision"], "ask")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            priv = os.path.join(tmp, "private-ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+            tp = os.path.join(tmp, "priv_leak_transcript.jsonl")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": f"Reading {priv}/notes.md"}) + "\n")
+                f.write(json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\ndon't read private notes again\n</USER_REQUEST>"}) + "\n")
+
+            with mock.patch.object(miner_core, "PERSONAL_DIR", priv):
+                self.assertTrue(miner_core.transcript_references_private_dir(tp, ""))
+                staged_cnt, _ = miner_core.run_stop_mine_with_stats(
+                    {"cwd": ws, "transcriptPath": tp, "conversationId": "anon-empty-ws"},
+                    workspace_override=ws,
+                )
+            self.assertEqual(staged_cnt, 0)
+            self.assertEqual(promote_candidate.load_candidates(os.path.join(ws, ".agents", "staging", "candidates.jsonl")), [])
+
+            # 2. extract_from_transcript_with_stats enforces budget_seconds=0.0 cleanly
+            tp2 = os.path.join(tmp, "normal.jsonl")
+            with open(tp2, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": "Hello"}) + "\n")
+                f.write(json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\ndon't skip tests\n</USER_REQUEST>"}) + "\n")
+            cands_to, _, _, _, stats_to = miner_core.extract_from_transcript_with_stats(tp2, budget_seconds=0.0)
+            self.assertEqual(cands_to, [])
+            self.assertTrue(stats_to["timed_out"])
+
+            # 3. Duplicate promoted tip rows collapse cleanly via _merge_fresh_items & promote() idempotency
+            staging = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            dup_tip = {
+                "candidate_type": "efficiency_tip",
+                "tip_key": "efficiency_prompt_friction_v1",
+                "detector_id": "efficiency_prompt_friction_v1",
+                "matchedRule": "Split chained commands",
+                "proposed_rule": "Split chained commands into separate single commands.",
+                "raw": "Split chained commands into separate single commands.",
+                "status": "pending_human_review",
+            }
+            with open(staging, "w", encoding="utf-8") as f:
+                f.write(json.dumps({**dup_tip, "status": "promoted", "promoted_rule_id": "R-001", "promoted_rule": dup_tip["proposed_rule"]}) + "\n")
+                f.write(json.dumps({**dup_tip, "status": "promoted", "promoted_rule_id": "R-001", "promoted_rule": dup_tip["proposed_rule"]}) + "\n")
+                f.write(json.dumps(dup_tip) + "\n")
+            with open(os.path.join(ws, ".agents", "rules", "mined_rules.md"), "w", encoding="utf-8") as f:
+                f.write(
+                    "# Rules\n- **[R-001]** *(promoted: 2026-11-27T18:00:00Z | source: legacy:0 | detector: efficiency_prompt_friction_v1)* "
+                    + dup_tip["proposed_rule"] + "\n"
+                )
+            items = promote_candidate.load_candidates(staging)
+            self.assertTrue(promote_candidate.promote(ws, items, [1], staging))
+            after = promote_candidate.load_candidates(staging)
+            self.assertEqual(len(after), 1)
+            self.assertEqual(after[0]["promoted_rule_id"], "R-001")
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [dup_tip]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

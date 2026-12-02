@@ -169,6 +169,8 @@ def _merge_fresh_items(
     seen_keys: set[tuple[Any, ...]] = set()
     for row in fresh:
         k = _dedup_key(row)
+        if k in seen_keys:
+            continue
         seen_keys.add(k)
         if k in by_key:
             merged.append(by_key[k])
@@ -245,7 +247,11 @@ def promote(
 
             for pos, (target, final_rule) in enumerate(planned):
                 idx = unique_indices[pos]
-                default_rule = str(target.get("matchedRule", target.get("raw", ""))).strip()
+                default_rule = str(
+                    target.get("proposed_rule")
+                    if target.get("candidate_type") == "efficiency_tip"
+                    else target.get("matchedRule", target.get("raw", ""))
+                ).strip()
                 raw_cid = str(target.get("conversation_id") or "").strip()
                 has_real_source = bool(raw_cid) and target.get("stepIndex") is not None
                 cid_short = raw_cid[:8] if raw_cid else "legacy"
@@ -257,11 +263,41 @@ def promote(
                     if has_real_source
                     else None
                 )
-                if existing_by_src is not None:
+                tip_key = str(target.get("tip_key") or "").strip() if target.get("candidate_type") == "efficiency_tip" else ""
+                active_rule_ids = {r.get("id") for r in working_rules}
+                existing_by_tip = None
+                if tip_key and existing_by_src is None:
+                    existing_by_tip = next(
+                        (
+                            r
+                            for r in working_rules
+                            if f"detector: {tip_key})" in str(r.get("raw_line") or "")
+                            or f"detector: {tip_key} " in str(r.get("raw_line") or "")
+                        ),
+                        None,
+                    )
+                    if existing_by_tip is None:
+                        promoted_row = next(
+                            (
+                                it
+                                for it in fresh_for_ids
+                                if it.get("status") == "promoted"
+                                and str(it.get("tip_key") or "").strip() == tip_key
+                                and it.get("promoted_rule_id") in active_rule_ids
+                            ),
+                            None,
+                        )
+                        if promoted_row is not None:
+                            existing_by_tip = next(
+                                (r for r in working_rules if r.get("id") == promoted_row.get("promoted_rule_id")),
+                                None,
+                            )
+                existing_match = existing_by_src or existing_by_tip
+                if existing_match is not None:
                     target["status"] = "promoted"
                     target["promoted_at"] = now_iso
-                    target["promoted_rule_id"] = existing_by_src["id"]
-                    target["promoted_rule"] = existing_by_src["text"]
+                    target["promoted_rule_id"] = existing_match["id"]
+                    target["promoted_rule"] = existing_match["text"]
                     target["was_edited"] = cleaned_overrides is not None and final_rule != default_rule
                     updated_targets.append(target)
                     continue

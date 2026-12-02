@@ -1,37 +1,39 @@
 {
   "schema_version": 1,
   "calibrated": true,
-  "calibrated_at": "2026-12-02T12:05:54Z",
+  "calibrated_at": "2026-12-02T14:44:02Z",
   "baseline_reference": "2026-12-02T11:08:43Z",
   "provenance": {
     "report_sha256": "d3702e8eacff7c7a2c307f71f01b3e9cb4624fc5e3fb2b335f9647cd1a84d10e",
     "report_recorded_at": "2026-12-02T11:08:43Z",
     "report_tasks_count": 25,
-    "report_models_count": 6,
+    "report_models_count": 4,
     "report_models": [
-      "claude-sonnet-4-6",
-      "gemini-3.8-flash-low",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-low",
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-xhigh"
     ],
+    "excluded_unavailable_models": [
+      "claude-sonnet-4-6",
+      "gemini-3.8-flash-low"
+    ],
+    "include_below_threshold": false,
     "baseline_reference": "2026-12-02T11:08:43Z"
   },
   "calibration_thresholds": {
     "min_completion_rate": 0.8,
     "min_avg_score": 0.85
   },
-  "below_threshold_categories": [],
+  "below_threshold_categories": [
+    "arch_infra_plan"
+  ],
   "default_route_met_threshold": true,
   "default_route": {
     "primary_model": "gemini-4-hydrogen-low",
     "fallback_models": [
-      "gemini-3.8-flash-low",
       "gemini-4-hydrogen-medium",
-      "gemini-4-hydrogen-high",
-      "claude-sonnet-4-6",
-      "gemini-4-hydrogen-xhigh"
+      "gemini-4-hydrogen-high"
     ],
     "max_wall_ms": 63457.9,
     "max_tool_calls": 10,
@@ -39,26 +41,20 @@
   },
   "category_routes": {
     "arch_infra_plan": {
-      "primary_model": "gemini-3.8-flash-low",
+      "primary_model": "gemini-4-hydrogen-low",
       "fallback_models": [
-        "claude-sonnet-4-6",
-        "gemini-4-hydrogen-low",
         "gemini-4-hydrogen-medium",
-        "gemini-4-hydrogen-high",
-        "gemini-4-hydrogen-xhigh"
+        "gemini-4-hydrogen-high"
       ],
       "max_wall_ms": 63457.9,
-      "max_tool_calls": 11,
+      "max_tool_calls": 10,
       "max_tokens": 44911
     },
     "bigquery_sql": {
       "primary_model": "gemini-4-hydrogen-medium",
       "fallback_models": [
         "gemini-4-hydrogen-low",
-        "gemini-4-hydrogen-high",
-        "gemini-3.8-flash-low",
-        "claude-sonnet-4-6",
-        "gemini-4-hydrogen-xhigh"
+        "gemini-4-hydrogen-high"
       ],
       "max_wall_ms": 71296.2,
       "max_tool_calls": 10,
@@ -67,11 +63,8 @@
     "python_impl": {
       "primary_model": "gemini-4-hydrogen-low",
       "fallback_models": [
-        "gemini-3.8-flash-low",
         "gemini-4-hydrogen-medium",
-        "gemini-4-hydrogen-high",
-        "claude-sonnet-4-6",
-        "gemini-4-hydrogen-xhigh"
+        "gemini-4-hydrogen-high"
       ],
       "max_wall_ms": 63457.9,
       "max_tool_calls": 10,
@@ -82,25 +75,20 @@
       "fallback_models": [
         "gemini-4-hydrogen-medium",
         "gemini-4-hydrogen-high",
-        "gemini-3.8-flash-low",
-        "gemini-4-hydrogen-xhigh",
-        "claude-sonnet-4-6"
+        "gemini-4-hydrogen-xhigh"
       ],
       "max_wall_ms": 63457.9,
       "max_tool_calls": 10,
       "max_tokens": 44911
     },
     "terminal_debugging": {
-      "primary_model": "gemini-3.8-flash-low",
+      "primary_model": "gemini-4-hydrogen-low",
       "fallback_models": [
-        "gemini-4-hydrogen-low",
-        "claude-sonnet-4-6",
         "gemini-4-hydrogen-medium",
-        "gemini-4-hydrogen-high",
-        "gemini-4-hydrogen-xhigh"
+        "gemini-4-hydrogen-high"
       ],
-      "max_wall_ms": 63457.9,
-      "max_tool_calls": 14,
+      "max_wall_ms": 63772.6,
+      "max_tool_calls": 10,
       "max_tokens": 44911
     }
   }

@@ -37,6 +37,7 @@ from agy_toolkit.miner_core import (  # noqa: E402
     has_secret_content,
     match_correction_patterns,
     parse_workspace_uris,
+    transcript_references_private_dir,
     unwrap_user_request,
     uri_matches_workspace,
 )
@@ -141,14 +142,16 @@ def collect_stratified_corpus(
 
     for cid, raw_uris in db_rows:
         parsed_uris = parse_workspace_uris(raw_uris)
+        tp = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
+        if uri_matches_workspace(raw_uris, PERSONAL_DIR) or (
+            not parsed_uris and transcript_references_private_dir(tp, raw_uris)
+        ):
+            stats["excluded_personal_convs"] += 1
+            continue
         if not parsed_uris:
             stats["excluded_empty_ws_convs"] += 1
             continue
-        if uri_matches_workspace(raw_uris, PERSONAL_DIR):
-            stats["excluded_personal_convs"] += 1
-            continue
 
-        tp = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
         if not os.path.exists(tp):
             continue
 

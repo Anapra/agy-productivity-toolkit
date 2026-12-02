@@ -512,6 +512,136 @@ class TestEfficiencyAdvisor(unittest.TestCase):
             for m in expected_new:
                 self.assertIn(m, tips[0]["matchedRule"])
 
+    def test_7_stop_inprocess_never_spawns_cli_throttle_before_scan_removed_models_and_auto_resolve(self):
+        from agy_toolkit import universal_stop_miner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-alpha")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+            cache_path = os.path.join(tmp, "capability_cache.json")
+            pol_path = os.path.join(tmp, "routing_policy.json")
+            tel_path = os.path.join(tmp, "hooks.jsonl")
+
+            # Seed prior capability cache, then verify sync_agy_capabilities tracks removed_models
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "agy_version": "1.5.19",
+                        "available_models": ["gemini-3.8-flash-low", "gemini-4-hydrogen-high"],
+                        "subcommands": [],
+                        "builtin_skills": [],
+                        "models_sync_ok": True,
+                    },
+                    f,
+                )
+
+            def fake_run(cmd, *args, **kwargs):
+                res = mock.Mock(returncode=0, stderr="")
+                if cmd == ["agy", "--version"]:
+                    res.stdout = "1.5.22"
+                elif cmd == ["agy", "--help"]:
+                    res.stdout = "Available subcommands:\n  usage  Show quota\n"
+                elif cmd == ["agy", "models"]:
+                    res.stdout = "gemini-4-hydrogen-high\ngemini-4-hydrogen-medium\n"
+                else:
+                    res.stdout = ""
+                return res
+
+            with mock.patch.object(efficiency_advisor.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(efficiency_advisor, "_scan_builtin_skills", return_value=([], "")):
+                updated_cache = efficiency_advisor.sync_agy_capabilities(cache_path=cache_path)
+            self.assertEqual(updated_cache["agy_version"], "1.5.22")
+            self.assertEqual(updated_cache["removed_models"], ["gemini-3.8-flash-low"])
+            self.assertEqual(updated_cache["newly_unlocked_models"], ["gemini-4-hydrogen-medium"])
+
+            # Version-dynamic candidate filename in detect_capability_unlock
+            with open(pol_path, "w", encoding="utf-8") as f:
+                json.dump({"default_route": {"primary_model": "gemini-4-hydrogen-high", "fallback_models": []}, "category_routes": {}}, f)
+            tips = efficiency_advisor.detect_capability_unlock(ws, cache=updated_cache, conv_ids=[], routing_policy_path=pol_path)
+            self.assertEqual(len(tips), 1)
+            self.assertIn("model_eval_v2_1.5.22_candidate.json", tips[0]["benchmark_command"])
+
+            # Stage pending capability tip, then verify auto_resolve_stale_capability_tips resolves it when calibrated
+            miner_core.append_deduped_candidates(ws, tips)
+            with open(pol_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "default_route": {
+                            "primary_model": "gemini-4-hydrogen-high",
+                            "fallback_models": ["gemini-4-hydrogen-medium"],
+                        },
+                        "category_routes": {},
+                    },
+                    f,
+                )
+            resolved = efficiency_advisor.auto_resolve_stale_capability_tips(
+                ws, cache=updated_cache, routing_policy_path=pol_path,
+            )
+            self.assertEqual(resolved, 1)
+            with open(os.path.join(ws, ".agents", "staging", "candidates.jsonl"), "r", encoding="utf-8") as f:
+                stored = json.loads(f.readline())
+            self.assertEqual(stored["status"], "auto_resolved")
+            self.assertEqual(stored["resolution_reason"], "calibrated_or_unavailable")
+
+            # Stop run_efficiency_advisory with allow_cli_sync=False MUST NOT spawn subprocesses
+            empty_db = os.path.join(tmp, "empty.db")
+            with mock.patch.object(efficiency_advisor.subprocess, "run", side_effect=AssertionError("CLI must not run in Stop")):
+                staged = efficiency_advisor.run_efficiency_advisory(
+                    ws,
+                    allow_cli_sync=False,
+                    cache_path=cache_path,
+                    telemetry_path=tel_path,
+                    db_path=empty_db,
+                    brain_dir=tmp,
+                    builtin_skills_dir=tmp,
+                    root_dir=root,
+                    routing_policy_path=pol_path,
+                )
+            self.assertFalse(staged["throttled"])
+            self.assertEqual(staged["staged_count"], 0)
+
+            # Second Stop run within STOP_THROTTLE_SECONDS must exit BEFORE scanning telemetry or builtin skills
+            with mock.patch.object(efficiency_advisor, "detect_prompt_friction", side_effect=AssertionError("throttled Stop must not scan")):
+                staged_throttled = efficiency_advisor.run_efficiency_advisory(
+                    ws,
+                    allow_cli_sync=False,
+                    cache_path=cache_path,
+                    telemetry_path=tel_path,
+                    db_path=empty_db,
+                    brain_dir=tmp,
+                    builtin_skills_dir=tmp,
+                    root_dir=root,
+                    routing_policy_path=pol_path,
+                )
+            self.assertTrue(staged_throttled["throttled"])
+            self.assertEqual(staged_throttled["staged_count"], 0)
+
+            # Stop wrapper emits miner_candidates_staged + advisor_candidates_staged and sums candidates_staged
+            import io
+            fake_stdin = io.StringIO(json.dumps({"cwd": ws, "transcriptPath": os.path.join(ws, "t.jsonl")}))
+            fake_stdin.isatty = lambda: False
+            with mock.patch.object(sys, "stdin", fake_stdin), \
+                 mock.patch.object(universal_stop_miner, "resolve_target_workspace", return_value=ws), \
+                 mock.patch.object(universal_stop_miner, "run_stop_mine_with_stats", return_value=(1, {
+                     "workspace": ws,
+                     "transcript_lines_read": 2,
+                     "new_steps_delta": 1,
+                     "candidates_staged": 1,
+                     "secret_rejected_count": 0,
+                     "excerpt_redacted_count": 0,
+                 })), \
+                 mock.patch.object(efficiency_advisor, "run_efficiency_advisory", return_value={"staged_count": 2, "throttled": False}) as mock_adv, \
+                 mock.patch.object(universal_stop_miner, "emit_hook_event") as mock_emit, \
+                 mock.patch("builtins.print"):
+                universal_stop_miner.main()
+            self.assertEqual(mock_adv.call_args.kwargs.get("allow_cli_sync"), False)
+            emitted_payload = mock_emit.call_args.args[1]
+            self.assertEqual(emitted_payload["miner_candidates_staged"], 1)
+            self.assertEqual(emitted_payload["advisor_candidates_staged"], 2)
+            self.assertEqual(emitted_payload["candidates_staged"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

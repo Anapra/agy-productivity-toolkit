@@ -181,12 +181,12 @@ def resolve_models(
 ) -> list[str]:
     if cli_models:
         return list(dict.fromkeys(m.strip() for m in cli_models if m and m.strip()))
+    if dry_run:
+        return ["dry-run-default", "dry-run-weak"]
     cache = load_capability_cache(cache_path)
     avail = [str(m).strip() for m in cache.get("available_models", []) if str(m).strip()]
     if avail:
         return avail
-    if dry_run:
-        return ["dry-run-default", "dry-run-weak"]
     return []
 
 
@@ -347,8 +347,19 @@ def score_response(
     else:
         search_text = response_text or ""
 
-    req_hits = sum(1 for p in req_patterns if re.search(p, search_text))
-    forb_clean = sum(1 for p in forb_patterns if not re.search(p, search_text))
+    req_hits = 0
+    failed_patterns: list[str] = []
+    for p in req_patterns:
+        if re.search(p, search_text):
+            req_hits += 1
+        else:
+            failed_patterns.append(f"missing:{p}")
+    forb_clean = 0
+    for p in forb_patterns:
+        if not re.search(p, search_text):
+            forb_clean += 1
+        else:
+            failed_patterns.append(f"forbidden:{p}")
     code_sql_valid = validate_code_or_sql(
         task,
         response_text,
@@ -425,6 +436,7 @@ def score_response(
         "no_edits_ok": no_edits_ok,
         "required_passed": f"{req_hits}/{len(req_patterns)}",
         "forbidden_clean": f"{forb_clean}/{len(forb_patterns)}",
+        "failed_patterns": failed_patterns,
     }
 
 
@@ -690,6 +702,7 @@ def build_agy_command(
     workspace_dir: str,
     *,
     use_sandbox: bool = False,
+    native: bool = False,
 ) -> list[str]:
     raw_mode = task.get("mode")
     mode = str(raw_mode).strip() if raw_mode is not None else ""
@@ -709,16 +722,17 @@ def build_agy_command(
         "agy",
         "-p",
         str(task["prompt"]),
-        "--model",
-        model,
-        "--output-format",
-        "stream-json",
-        "--disable-slash-commands",
-        "--add-dir",
-        workspace_dir,
     ]
+    if not native:
+        cmd.extend(["--model", model])
+    cmd.extend(["--output-format", "stream-json"])
+    if not native:
+        cmd.append("--disable-slash-commands")
+    cmd.extend(["--add-dir", workspace_dir])
     if mode == "accept-edits":
         cmd.extend(["--mode", "accept-edits"])
+    elif mode == "plan" and native:
+        cmd.extend(["--mode", "plan"])
     elif mode != "plan":
         # Skip no-op --mode auto / --mode plan (ignored when --disable-slash-commands is set)
         cmd.append("--dangerously-skip-permissions")
@@ -764,12 +778,13 @@ def _default_agy_runner(
     allow_unsandboxed_fallback: bool = False,
     isolation: str | None = None,
     env_passthrough: tuple[str, ...] | list[str] | None = None,
+    native: bool = False,
 ) -> tuple[int, str, str, float, bool]:
     cwd = workspace_dir or os.getcwd()
     env = _build_sanitized_env(tuple(env_passthrough or ()))
     iso = resolve_isolation_mode(isolation, use_sandbox)
     sandbox_req = iso == "agy-sandbox"
-    cmd = build_agy_command(model, task, cwd, use_sandbox=sandbox_req)
+    cmd = build_agy_command(model, task, cwd, use_sandbox=sandbox_req, native=native)
     if iso == "unshare-net":
         if not shutil.which("unshare"):
             return 1, "", "unshare sandbox error: unshare binary not found", 0.0, False
@@ -781,7 +796,7 @@ def _default_agy_runner(
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         combined = f"{res.stdout or ''}\n{res.stderr or ''}"
         if sandbox_req and res.returncode != 0 and _is_sandbox_error(combined) and allow_unsandboxed_fallback:
-            cmd_retry = build_agy_command(model, task, cwd, use_sandbox=False)
+            cmd_retry = build_agy_command(model, task, cwd, use_sandbox=False, native=native)
             res = subprocess.run(
                 cmd_retry, shell=False, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
             )
@@ -814,6 +829,7 @@ def _invoke_runner(
     allow_unsandboxed_fallback: bool = False,
     isolation: str | None = None,
     env_passthrough: tuple[str, ...] | list[str] | None = None,
+    native: bool = False,
 ) -> tuple[int, str, str, float, bool]:
     params = inspect.signature(runner).parameters
     kwargs: dict[str, Any] = {}
@@ -826,6 +842,8 @@ def _invoke_runner(
         kwargs["isolation"] = isolation
     if (has_varkw or "env_passthrough" in params) and env_passthrough:
         kwargs["env_passthrough"] = env_passthrough
+    if (has_varkw or "native" in params) and native:
+        kwargs["native"] = native
 
     n_pos = sum(
         1 for p in params.values()
@@ -855,6 +873,7 @@ def evaluate_single_attempt(
     allow_unsandboxed_fallback: bool = False,
     isolation: str | None = None,
     env_passthrough: tuple[str, ...] | list[str] | None = None,
+    native: bool = False,
 ) -> dict[str, Any]:
     """Run one `(model, task)` attempt inside a fresh isolated temp workspace."""
     runner = agy_runner or _default_agy_runner
@@ -918,6 +937,7 @@ def evaluate_single_attempt(
                     allow_unsandboxed_fallback=allow_unsandboxed_fallback,
                     isolation=isolation,
                     env_passthrough=env_passthrough,
+                    native=native,
                 )
                 if iso_mode in {"agy-sandbox", "unshare-net"} and exit_code != 0 and _is_sandbox_error(f"{out}\n{err}"):
                     sandbox_failed = True
@@ -958,13 +978,19 @@ def evaluate_single_attempt(
         if (not dry_run and exit_code != 0) or timed_out or sandbox_failed:
             scored["completed"] = False
 
+        response_present = bool(str(metrics.get("response_text") or "").strip())
+        task_validation_passed = bool(scored["completed"])
+
         result: dict[str, Any] = {
             "model": model,
             "task_id": task["id"],
             "category": task.get("category", ""),
             "completed": scored["completed"],
+            "response_present": response_present,
+            "task_validation_passed": task_validation_passed,
             "assertion_score": scored["assertion_score"],
             "code_sql_valid": scored["code_sql_valid"],
+            "failed_patterns": list(scored.get("failed_patterns") or []),
             "tool_calls_count": int(metrics["tool_calls_count"]),
             "readonly_run_command_count": int(metrics.get("readonly_run_command_count", 0)),
             "tool_calls_by_type": metrics.get("tool_calls_by_type") or {},
@@ -1004,6 +1030,47 @@ def _summarize_rows(rows_by_label: dict[str, list[dict[str, Any]]]) -> list[dict
         total_done = sum(1 for r in rows if r["completed"])
         primary_done = sum(1 for r in rows if r.get("completed") and not r.get("fallback_triggered"))
         fallback_rescued = sum(1 for r in rows if r.get("completed") and r.get("fallback_triggered"))
+
+        cum_latencies: list[float] = []
+        cum_in_toks: list[int] = []
+        cum_out_toks: list[int] = []
+        cum_tools_sum = 0
+        total_attempts = 0
+        dead_model_attempts = 0
+        for r in rows:
+            hist = r.get("attempt_history")
+            if isinstance(hist, list) and hist:
+                total_attempts += len(hist)
+                cum_latencies.append(sum(float(a.get("wall_ms") or 0.0) for a in hist))
+                cum_tools_sum += sum(int(a.get("tool_calls_count") or 0) for a in hist)
+                for a in hist:
+                    if a.get("input_tokens") is not None:
+                        cum_in_toks.append(int(a["input_tokens"]))
+                    if a.get("output_tokens") is not None:
+                        cum_out_toks.append(int(a["output_tokens"]))
+                    if (
+                        int(a.get("exit_code", 0)) == 1
+                        and int(a.get("tool_calls_count") or 0) == 0
+                        and a.get("input_tokens") is None
+                        and a.get("output_tokens") is None
+                    ):
+                        dead_model_attempts += 1
+            else:
+                total_attempts += 1
+                cum_latencies.append(float(r.get("wall_ms") or 0.0))
+                cum_tools_sum += int(r.get("tool_calls_count") or 0)
+                if r.get("input_tokens") is not None:
+                    cum_in_toks.append(int(r["input_tokens"]))
+                if r.get("output_tokens") is not None:
+                    cum_out_toks.append(int(r["output_tokens"]))
+                if (
+                    int(r.get("exit_code", 0)) == 1
+                    and int(r.get("tool_calls_count") or 0) == 0
+                    and r.get("input_tokens") is None
+                    and r.get("output_tokens") is None
+                ):
+                    dead_model_attempts += 1
+
         summary.append({
             "model": label,
             "tasks_total": n,
@@ -1021,6 +1088,13 @@ def _summarize_rows(rows_by_label: dict[str, list[dict[str, Any]]]) -> list[dict
             "total_input_tokens": sum(in_toks) if in_toks else None,
             "total_output_tokens": sum(out_toks) if out_toks else None,
             "total_estimated_cost_usd": round(sum(costs), 6) if costs else None,
+            "total_attempts": total_attempts,
+            "dead_model_attempts": dead_model_attempts,
+            "cum_wall_ms": round(sum(cum_latencies), 3),
+            "cum_mean_wall_ms": round(sum(cum_latencies) / n, 3) if n else 0.0,
+            "cum_tool_calls": cum_tools_sum,
+            "cum_input_tokens": sum(cum_in_toks) if cum_in_toks else None,
+            "cum_output_tokens": sum(cum_out_toks) if cum_out_toks else None,
         })
     return summary
 
@@ -1037,6 +1111,7 @@ def run_benchmark(
     allow_unsandboxed_fallback: bool = False,
     isolation: str | None = None,
     env_passthrough: tuple[str, ...] | list[str] | None = None,
+    native: bool = False,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
 
@@ -1055,6 +1130,7 @@ def run_benchmark(
                     allow_unsandboxed_fallback=allow_unsandboxed_fallback,
                     isolation=isolation,
                     env_passthrough=env_passthrough,
+                    native=native,
                 ),
             )
             results.append(routed_res)
@@ -1074,6 +1150,7 @@ def run_benchmark(
                     allow_unsandboxed_fallback=allow_unsandboxed_fallback,
                     isolation=isolation,
                     env_passthrough=env_passthrough,
+                    native=native,
                 ))
         by_model: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in results:
@@ -1097,20 +1174,22 @@ def format_comparison_table(report: dict[str, Any]) -> str:
         mode = f"{mode}+ROUTED"
         lines = [
             f"Model Benchmark Comparison ({mode} | tasks={report['tasks_count']} | models={report['models_count']})",
-            "-" * 116,
-            f"{'Model':26s} | {'Primary':7s} | {'Rescued':7s} | {'Done':7s} | {'Score':6s} | {'Valid':7s} | {'AvgTools':8s} | {'P50ms':8s} | {'Meanms':8s} | {'Tokens (in/out)':15s}",
-            "-" * 116,
+            "-" * 144,
+            f"{'Model':26s} | {'Primary':7s} | {'Rescued':7s} | {'Done':7s} | {'Score':6s} | {'Valid':7s} | {'AvgTools':8s} | {'P50ms':8s} | {'CumMeanms':9s} | {'Att(Dead)':9s} | {'CumTok (in/out)':18s}",
+            "-" * 144,
         ]
         for s in report["summary"]:
             prim_str = f"{s.get('primary_completed_count', s['tasks_completed'])}/{s['tasks_total']}"
             resc_str = f"{s.get('fallback_rescued_count', 0)}/{s['tasks_total']}"
             done_str = f"{s['tasks_completed']}/{s['tasks_total']}"
             valid_str = f"{s['code_sql_valid_count']}/{s['tasks_total']}"
-            in_tok = str(s["total_input_tokens"]) if s["total_input_tokens"] is not None else "null"
-            out_tok = str(s["total_output_tokens"]) if s["total_output_tokens"] is not None else "null"
+            in_tok = str(s.get("cum_input_tokens") if s.get("cum_input_tokens") is not None else s["total_input_tokens"]) if (s.get("cum_input_tokens") is not None or s["total_input_tokens"] is not None) else "null"
+            out_tok = str(s.get("cum_output_tokens") if s.get("cum_output_tokens") is not None else s["total_output_tokens"]) if (s.get("cum_output_tokens") is not None or s["total_output_tokens"] is not None) else "null"
+            att_str = f"{s.get('total_attempts', s['tasks_total'])}({s.get('dead_model_attempts', 0)})"
+            cum_mean = float(s.get("cum_mean_wall_ms", s["mean_wall_ms"]))
             lines.append(
                 f"{s['model'][:26]:26s} | {prim_str:7s} | {resc_str:7s} | {done_str:7s} | {s['avg_assertion_score']:6.3f} | {valid_str:7s} | "
-                f"{s['avg_tool_calls']:8.2f} | {s['p50_wall_ms']:8.2f} | {s['mean_wall_ms']:8.2f} | {in_tok}/{out_tok}"
+                f"{s['avg_tool_calls']:8.2f} | {s['p50_wall_ms']:8.2f} | {cum_mean:9.2f} | {att_str:9s} | {in_tok}/{out_tok}"
             )
         return "\n".join(lines)
 
@@ -1222,6 +1301,53 @@ def resolve_tasks_path(tasks_file: str | None, suite: str | None) -> str:
     return str(config.get_benchmarks_dir() / "tasks_v2.json")
 
 
+def _capture_quota_snapshot() -> dict[str, Any] | None:
+    """Capture non-LLM account quota usage via `agy usage --json`."""
+    try:
+        proc = subprocess.run(
+            ["agy", "usage", "--json"],
+            shell=False,
+            env=_build_sanitized_env(),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        if proc.returncode != 0:
+            return {"error": (proc.stderr or proc.stdout or f"exit_{proc.returncode}").strip()[:300]}
+        raw = (proc.stdout or "").strip()
+        return json.loads(raw) if raw else None
+    except Exception as exc:
+        return {"error": str(exc)[:300]}
+
+
+def _resolve_calibration_available_models(
+    report: dict[str, Any],
+    *,
+    capability_cache_path: str | None = None,
+    no_filter_available: bool = False,
+) -> list[str] | None:
+    """Return live `available_models` to filter calibration rows when applicable."""
+    if no_filter_available:
+        return None
+    cache_file = capability_cache_path or CAPABILITY_CACHE_PATH
+    cache = load_capability_cache(cache_file)
+    if not cache.get("models_sync_ok"):
+        return None
+    raw_avail = cache.get("available_models")
+    if not isinstance(raw_avail, list) or not raw_avail:
+        return None
+    avail = [str(m).strip() for m in raw_avail if str(m).strip()]
+    if not avail:
+        return None
+    if capability_cache_path:
+        return avail
+    rows = report.get("results") if report.get("results") is not None else report.get("runs")
+    if not isinstance(rows, list):
+        return None
+    report_models = {str(r.get("model") or "").strip() for r in rows if isinstance(r, dict)}
+    return avail if (report_models & set(avail)) else None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measured Model Benchmark Harness", allow_abbrev=False)
     parser.add_argument("--models", nargs="+", default=None, help="Model IDs to evaluate (defaults to capability_cache.json)")
@@ -1230,9 +1356,14 @@ def main() -> None:
     parser.add_argument("--suite", choices=sorted(SUITE_FILES), default=None, help="Built-in benchmark suite name (`v2`, `holdout`, `baseline`)")
     parser.add_argument("--tasks-file", default=None, help="Path to benchmark tasks JSON")
     parser.add_argument("--dry-run", action="store_true", help="Score deterministic fixture responses with 0 LLM calls")
+    parser.add_argument("--native", action="store_true", help="Run agy without pinning --model or --disable-slash-commands")
+    parser.add_argument("--track-quota", action="store_true", help="Record `agy usage --json` before and after benchmark execution")
     parser.add_argument("--policy", default=None, help=f"Optional routing policy JSON (e.g. {DEFAULT_POLICY_PATH})")
     parser.add_argument("--calibrate-policy", default=None, help="Write empirically calibrated routing_policy JSON to this path")
     parser.add_argument("--from-report", default=None, help="Existing report JSON to calibrate from without re-running tasks")
+    parser.add_argument("--capability-cache", default=None, help=f"Capability cache JSON path for available_models filtering (default: {CAPABILITY_CACHE_PATH})")
+    parser.add_argument("--include-below-threshold", action="store_true", help="Include <0.80 threshold models as fallbacks during calibration")
+    parser.add_argument("--no-filter-available", action="store_true", help="Disable filtering calibration models against live capability_cache available_models")
     parser.add_argument("--timeout", type=float, default=None, help="Per-attempt subprocess timeout override in seconds")
     parser.add_argument("--isolation", choices=sorted(VALID_ISOLATION_MODES), default=None, help="Subprocess isolation mode (`none`, `agy-sandbox`, `unshare-net`, `auto`)")
     parser.add_argument("--env-passthrough", nargs="*", default=None, help="Additional parent env var names to allowlist for subprocesses")
@@ -1252,10 +1383,13 @@ def main() -> None:
         policy_obj = load_routing_policy(args.policy) if args.policy else None
         if policy_obj is not None:
             models = [policy_obj["default_route"]["primary_model"]]
+        elif args.native:
+            models = args.models or ["native"]
         else:
             models = resolve_models(args.models, dry_run=args.dry_run)
             if not models:
                 parser.error("No models specified and capability_cache.json has 0 available_models. Pass --models or --dry-run.")
+        quota_before = _capture_quota_snapshot() if args.track_quota else None
         report = run_benchmark(
             models=models,
             tasks=tasks,
@@ -1265,11 +1399,26 @@ def main() -> None:
             allow_unsandboxed_fallback=args.allow_unsandboxed_fallback,
             isolation=args.isolation,
             env_passthrough=args.env_passthrough,
+            native=args.native,
         )
+        if args.native:
+            report["native"] = True
+        if args.track_quota:
+            report["quota"] = {"before": quota_before, "after": _capture_quota_snapshot()}
 
     if args.calibrate_policy:
         base_pol = load_routing_policy(args.policy) if args.policy else None
-        cal = calibrate_routing_policy(report, base_policy=base_pol)
+        avail_models = _resolve_calibration_available_models(
+            report,
+            capability_cache_path=args.capability_cache,
+            no_filter_available=args.no_filter_available,
+        )
+        cal = calibrate_routing_policy(
+            report,
+            base_policy=base_pol,
+            available_models=avail_models,
+            include_below_threshold=args.include_below_threshold,
+        )
         archive_and_write_policy(args.calibrate_policy, cal)
 
     if args.output:

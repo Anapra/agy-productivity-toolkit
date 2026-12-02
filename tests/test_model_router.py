@@ -448,6 +448,40 @@ class TestModelRouter(unittest.TestCase):
             loaded = model_router.load_routing_policy(p)
             self.assertEqual(loaded["provenance"]["report_sha256"], prov_a["report_sha256"])
 
+    def test_11_calibrate_filters_unavailable_and_below_threshold_models(self):
+        rep = {
+            "results": [
+                # Dead/removed model that happens to have low latency/high score on old report
+                {"model": "gemini-3.8-flash-low", "task_id": "t1", "category": "bigquery_sql", "completed": True, "assertion_score": 1.0, "wall_ms": 500.0, "tool_calls_count": 2},
+                {"model": "gemini-4-hydrogen-medium", "task_id": "t1", "category": "bigquery_sql", "completed": True, "assertion_score": 1.0, "wall_ms": 1500.0, "tool_calls_count": 2},
+                {"model": "gemini-4-hydrogen-xhigh", "task_id": "t1", "category": "bigquery_sql", "completed": False, "assertion_score": 0.2, "wall_ms": 4000.0, "tool_calls_count": 2},
+                # Below-threshold category where overall_eligible (medium) beats overall-weak (xhigh)
+                {"model": "gemini-4-hydrogen-medium", "task_id": "t2", "category": "arch_infra_plan", "completed": False, "assertion_score": 0.8, "wall_ms": 2000.0, "tool_calls_count": 2},
+                {"model": "gemini-4-hydrogen-xhigh", "task_id": "t2", "category": "arch_infra_plan", "completed": False, "assertion_score": 0.4, "wall_ms": 5000.0, "tool_calls_count": 2},
+            ]
+        }
+        cal_strict = model_router.calibrate_routing_policy(
+            rep,
+            min_completion_rate=0.8,
+            min_avg_score=0.85,
+            available_models=["gemini-4-hydrogen-medium", "gemini-4-hydrogen-xhigh"],
+        )
+        # Note: medium is 1/2 overall (0.5 < 0.8), so test with a passing 2nd bigquery_sql task so medium is overall-eligible?
+        # Here bigquery_sql meets >=0.8 for medium ONLY -> xhigh excluded from bigquery_sql fallbacks!
+        bq_route = cal_strict["category_routes"]["bigquery_sql"]
+        self.assertEqual(bq_route["primary_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(bq_route["fallback_models"], [])
+        self.assertEqual(cal_strict["provenance"]["excluded_unavailable_models"], ["gemini-3.8-flash-low"])
+
+        cal_inc = model_router.calibrate_routing_policy(
+            rep,
+            min_completion_rate=0.8,
+            min_avg_score=0.85,
+            available_models=["gemini-4-hydrogen-medium", "gemini-4-hydrogen-xhigh"],
+            include_below_threshold=True,
+        )
+        self.assertEqual(cal_inc["category_routes"]["bigquery_sql"]["fallback_models"], ["gemini-4-hydrogen-xhigh"])
+
 
 if __name__ == "__main__":
     unittest.main()

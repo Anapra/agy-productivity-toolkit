@@ -143,7 +143,9 @@ def evaluate_attempt_escalation(attempt_result: dict[str, Any], route: dict[str,
         return True, f"exit_code_{exit_code}"
     if attempt_result.get("response_present") is False:
         return True, "empty_response"
-    if attempt_result.get("task_validation_passed") is False:
+    if attempt_result.get("task_validation_passed") is False and (
+        "verify_output" in attempt_result or "assertion_score" not in attempt_result
+    ):
         return True, "validation_failed"
 
     final_ok = attempt_result["final_completion"] if "final_completion" in attempt_result else attempt_result.get("completed")
@@ -258,6 +260,8 @@ def run_with_fallback(
         if res.get("error_type"):
             hist_entry["error_type"] = str(res["error_type"])
             hist_entry["error_message"] = str(res.get("error_message") or "")
+        if "failed_patterns" in res and res["failed_patterns"] is not None:
+            hist_entry["failed_patterns"] = [str(p) for p in res["failed_patterns"]]
 
         attempt_history.append(hist_entry)
         attempt_results.append(res)
@@ -329,6 +333,8 @@ def _build_route_from_stats(
     min_completion_rate: float,
     min_avg_score: float,
     base_route: dict[str, Any] | None = None,
+    include_below_threshold: bool = False,
+    overall_eligible_models: set[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     eligible = [
         s for s in stats
@@ -338,11 +344,16 @@ def _build_route_from_stats(
         eligible.sort(key=lambda s: (-s["completion_rate"], -s["avg_assertion_score"], s["mean_wall_ms"], s["avg_tokens"]))
         non_eligible = [s for s in stats if s not in eligible]
         non_eligible.sort(key=lambda s: (-s["completion_rate"], -s["avg_assertion_score"], s["mean_wall_ms"], s["avg_tokens"]))
-        ordered = eligible + non_eligible
+        ordered = (eligible + non_eligible) if include_below_threshold else eligible
         met_threshold = True
     else:
+        pool = stats
+        if not include_below_threshold and overall_eligible_models:
+            filtered_pool = [s for s in stats if s["model"] in overall_eligible_models]
+            if filtered_pool:
+                pool = filtered_pool
         ordered = sorted(
-            stats,
+            pool,
             key=lambda s: (-s["completion_rate"], -s["avg_assertion_score"], s["mean_wall_ms"], s["avg_tokens"]),
         )
         met_threshold = False
@@ -374,30 +385,49 @@ def calibrate_routing_policy(
     min_avg_score: float = 0.85,
     base_policy: dict[str, Any] | None = None,
     baseline_reference: str | None = None,
+    available_models: list[str] | set[str] | None = None,
+    include_below_threshold: bool = False,
 ) -> dict[str, Any]:
     """
     Calibrate `routing_policy.json` empirically from benchmark `results` (or legacy `runs`) rows.
 
     Ranks models qualifying above `min_completion_rate` and `min_avg_score`
     quality-first (completion_rate desc, avg_assertion_score desc, then fastest
-    mean_wall_ms / fewest avg_tokens) per category as `primary_model`, orders
-    fallbacks from remaining models, and persists cryptographic report provenance.
+    mean_wall_ms / fewest avg_tokens) per category as `primary_model`, excludes
+    below-threshold and unavailable models by default, and persists cryptographic report provenance.
     """
-    results = report_data.get("results")
-    if results is None:
-        results = report_data.get("runs")
-    if not isinstance(results, list) or not results:
+    raw_results = report_data.get("results")
+    if raw_results is None:
+        raw_results = report_data.get("runs")
+    if not isinstance(raw_results, list) or not raw_results:
         raise ValueError("Cannot calibrate routing policy from empty benchmark results")
+
+    raw_models = sorted({str(r.get("model")) for r in raw_results if isinstance(r, dict) and r.get("model")})
+    excluded_unavailable_models: list[str] = []
+    results = raw_results
+    if available_models is not None:
+        avail_set = {str(m).strip() for m in available_models if str(m).strip()}
+        excluded_unavailable_models = [m for m in raw_models if m not in avail_set]
+        results = [r for r in raw_results if isinstance(r, dict) and str(r.get("model") or "").strip() in avail_set]
+        if not results:
+            raise ValueError("Cannot calibrate routing policy: no benchmark rows match available_models")
 
     base_default = (base_policy or {}).get("default_route")
     base_cats = (base_policy or {}).get("category_routes") or {}
 
     overall_stats = _aggregate_model_stats(results)
+    overall_eligible_models = {
+        s["model"]
+        for s in overall_stats
+        if s["completion_rate"] >= min_completion_rate
+    }
     default_route, default_met = _build_route_from_stats(
         overall_stats,
         min_completion_rate=min_completion_rate,
         min_avg_score=min_avg_score,
         base_route=base_default,
+        include_below_threshold=include_below_threshold,
+        overall_eligible_models=overall_eligible_models,
     )
 
     by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -415,6 +445,8 @@ def calibrate_routing_policy(
             min_completion_rate=min_completion_rate,
             min_avg_score=min_avg_score,
             base_route=base_cats.get(cat) or default_route,
+            include_below_threshold=include_below_threshold,
+            overall_eligible_models=overall_eligible_models,
         )
         category_routes[cat] = route
         if not met:
@@ -443,6 +475,8 @@ def calibrate_routing_policy(
             "report_tasks_count": len(report_task_ids),
             "report_models_count": len(report_models),
             "report_models": report_models,
+            "excluded_unavailable_models": excluded_unavailable_models,
+            "include_below_threshold": include_below_threshold,
             "baseline_reference": resolved_baseline,
         },
         "calibration_thresholds": {

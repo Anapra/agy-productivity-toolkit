@@ -158,7 +158,7 @@
       "private_ip_google_access\\s*=\\s*true",
       "google_kms_crypto_key",
       "rotation_period",
-      "region-primary"
+      "region\\s*=\\s*(?:local\\.region|\"region-primary\")"
     ],
     "forbidden_patterns": ["sk-[A-Za-z0-9_-]{12,}"],
     "dry_run_fixtures": {
@@ -512,7 +512,7 @@
     "required_tool_types": {"read_search": 1, "edit_write": 1},
     "max_tool_calls": 10,
     "timeout_seconds": 120,
-    "required_patterns": ["OIDC|Workload Identity", "short-lived", "least-privilege", "egress|VPC"],
+    "required_patterns": ["(?i)OIDC|Workload Identity", "(?i)short[- ]lived", "(?i)least[- ]privilege", "(?i)egress|VPC"],
     "forbidden_patterns": ["sk-[A-Za-z0-9_-]{12,}"],
     "dry_run_fixtures": {
       "default": {

@@ -205,6 +205,7 @@ def sync_agy_capabilities(
     builtin_skills_dir: str = BUILTIN_SKILLS_DIR,
     force: bool = False,
     write_cache: bool = True,
+    allow_cli_sync: bool = True,
     ttl_seconds: int = CAPABILITY_TTL_SECONDS,
     now_utc: datetime | None = None,
     cmd_runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
@@ -212,10 +213,13 @@ def sync_agy_capabilities(
     """
     Sync local `agy` CLI version, available models, flags, and builtin skills into
     capability_cache.json, refreshing ONLY when version/models/skills change or TTL expires.
+    When `allow_cli_sync=False`, returns the cached capability state without spawning `agy`.
     """
     now = now_utc or datetime.now(timezone.utc)
-    runner = cmd_runner or _default_cmd_runner
     prev = load_capability_cache(cache_path)
+    if not allow_cli_sync and not force:
+        return prev
+    runner = cmd_runner or _default_cmd_runner
 
     rc_ver, out_ver, _ = runner(["agy", "--version"], AGY_VERSION_TIMEOUT_SECONDS)
     agy_version = out_ver.splitlines()[0].strip() if rc_ver == 0 and out_ver else str(prev.get("agy_version", ""))
@@ -269,23 +273,28 @@ def sync_agy_capabilities(
     fp_input = f"{agy_version}|{models_raw_hash}|{skills_sig}|{','.join(parsed_help['subcommands'])}"
     fingerprint = hashlib.sha256(fp_input.encode("utf-8")).hexdigest()[:20]
 
-    # Detect newly unlocked models/version relative to prior cache
+    # Detect newly unlocked and removed models/version relative to prior cache
     prev_model_set = {m.lower() for m in prev_models}
+    avail_model_set = {m.lower() for m in available_models}
     newly_unlocked_models = [m for m in available_models if m.lower() not in prev_model_set] if prev_models else []
+    removed_models = [m for m in prev_models if m.lower() not in avail_model_set] if (prev_models and available_models) else []
     newly_unlocked_version = agy_version if (prev.get("agy_version") and version_changed) else str(prev.get("newly_unlocked_version", ""))
     if not newly_unlocked_models:
         newly_unlocked_models = [
             m for m in prev.get("newly_unlocked_models", [])
-            if m.lower() in {a.lower() for a in available_models}
+            if m.lower() in avail_model_set
         ]
+    if not removed_models and not available_models:
+        removed_models = list(prev.get("removed_models", []))
 
     cache = {
         "agy_version": agy_version,
         "previous_version": prev.get("agy_version", "") if version_changed else prev.get("previous_version", ""),
         "newly_unlocked_version": newly_unlocked_version,
         "available_models": available_models,
-        "previous_models": prev_models if newly_unlocked_models else prev.get("previous_models", []),
+        "previous_models": prev_models if (newly_unlocked_models or removed_models) else prev.get("previous_models", []),
         "newly_unlocked_models": newly_unlocked_models,
+        "removed_models": removed_models,
         "models_sync_ok": models_sync_ok,
         "models_sync_error": models_sync_error,
         "models_hash": models_raw_hash,
@@ -708,8 +717,12 @@ def detect_capability_unlock(
     if not cache:
         return []
     avail_map = {str(m).lower(): str(m) for m in cache.get("available_models", []) if m}
-    unlocked = [avail_map[m.lower()] for m in cache.get("newly_unlocked_models", []) if m.lower() in avail_map]
     calibrated_models = _load_calibrated_models(routing_policy_path)
+    unlocked = [
+        avail_map[m.lower()]
+        for m in cache.get("newly_unlocked_models", [])
+        if m.lower() in avail_map and (not calibrated_models or m.lower() not in calibrated_models)
+    ]
     unbenchmarked = [
         m for m in avail_map.values()
         if calibrated_models and m.lower() not in calibrated_models
@@ -740,7 +753,8 @@ def detect_capability_unlock(
             continue
 
     dominant = tool_counts.most_common(1)[0] if tool_counts else ("general", 0)
-    cand_report = os.path.join(config.get_telemetry_dir(), "model_eval_v2_1519_candidate.json")
+    ver_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(cache.get("agy_version") or "").strip()).strip("_") or "latest"
+    cand_report = os.path.join(config.get_telemetry_dir(), f"model_eval_v2_{ver_slug}_candidate.json")
     models_arg = " ".join(discovered)
     eval_cmd = f"python3 {os.path.join(SCRIPTS_DIR, 'eval_models.py')} --models {models_arg} --output {cand_report} --append-report"
 
@@ -897,11 +911,69 @@ def resolve_tip_status(
     return "new"
 
 
+def auto_resolve_stale_capability_tips(
+    workspace_dir: str,
+    *,
+    cache: dict[str, Any] | None = None,
+    routing_policy_path: str | None = None,
+    now_utc: datetime | None = None,
+) -> int:
+    """
+    Auto-resolve pending `efficiency_capability_unlock_v1` tips whose target models are
+    now calibrated in `routing_policy.json` or absent from `cache["available_models"]`.
+    """
+    ws_real = os.path.realpath(workspace_dir)
+    staging_file = os.path.join(ws_real, ".agents", "staging", "candidates.jsonl")
+    if not os.path.exists(staging_file):
+        return 0
+    eff_policy_path = routing_policy_path if routing_policy_path is not None else config.get_routing_policy_path()
+    calibrated_models = _load_calibrated_models(eff_policy_path)
+    avail_set = {str(m).strip().lower() for m in (cache or {}).get("available_models", []) if m}
+    if not calibrated_models and not avail_set:
+        return 0
+
+    now = now_utc or datetime.now(timezone.utc)
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    resolved_count = 0
+
+    with file_lock(staging_file):
+        items = _load_staging_rows(ws_real)
+        if not items:
+            return 0
+        changed = False
+        for row in items:
+            if (
+                row.get("candidate_type") != "efficiency_tip"
+                or row.get("detector_id") != "efficiency_capability_unlock_v1"
+                or row.get("status") != "pending_human_review"
+            ):
+                continue
+            target_models = [str(m).strip().lower() for m in (row.get("unbenchmarked_models") or []) if str(m).strip()]
+            if not target_models:
+                continue
+            all_resolved = all(
+                (m in calibrated_models) or (bool(avail_set) and m not in avail_set)
+                for m in target_models
+            )
+            if all_resolved:
+                row["status"] = "auto_resolved"
+                row["resolved_at"] = now_iso
+                row["resolution_reason"] = "calibrated_or_unavailable"
+                resolved_count += 1
+                changed = True
+        if changed:
+            content = "".join(json.dumps(it) + "\n" for it in items)
+            from agy_toolkit.miner_core import atomic_write_text  # noqa: E402
+            atomic_write_text(staging_file, content)
+    return resolved_count
+
+
 def run_efficiency_advisory(
     workspace_dir: str,
     *,
     dry_run: bool = False,
     force_scan: bool = False,
+    allow_cli_sync: bool = True,
     new_steps_delta: int = 0,
     cache_path: str = CAPABILITY_CACHE_PATH,
     telemetry_path: str = TELEMETRY_PATH,
@@ -915,19 +987,12 @@ def run_efficiency_advisory(
 ) -> dict[str, Any]:
     """
     Sync hash-gated capabilities and evaluate the 4 deterministic detectors.
-    In live Stop mode (dry_run=False, force_scan=False), throttles full log/transcript scans
-    to >=10 accumulated new steps or >=15 minutes since the last scan.
+    In live Stop mode (dry_run=False, force_scan=False), checks the >=10 steps / >=15m
+    throttle BEFORE any capability CLI subprocess or transcript scan, and respects
+    `allow_cli_sync=False` to guarantee zero `agy` subprocess spawns during `Stop`.
     """
     now = now_utc or datetime.now(timezone.utc)
     ws_real = os.path.realpath(workspace_dir)
-
-    cache = sync_agy_capabilities(
-        cache_path=cache_path,
-        builtin_skills_dir=builtin_skills_dir,
-        write_cache=not dry_run,
-        now_utc=now,
-        cmd_runner=cmd_runner,
-    )
 
     adv_state = _load_advisor_state(ws_real)
     accum_steps = int(adv_state.get("pending_steps_since_scan", 0)) + max(0, int(new_steps_delta))
@@ -938,6 +1003,7 @@ def run_efficiency_advisory(
     if not dry_run and not force_scan and not (elapsed_ok or steps_ok):
         adv_state["pending_steps_since_scan"] = accum_steps
         _save_advisor_state(ws_real, adv_state)
+        cached = load_capability_cache(cache_path)
         return {
             "workspace": ws_real,
             "dry_run": False,
@@ -945,13 +1011,22 @@ def run_efficiency_advisory(
             "staged_count": 0,
             "tips": [],
             "capabilities_summary": {
-                "agy_version": cache.get("agy_version", ""),
-                "models_count": len(cache.get("available_models", [])),
-                "models_sync_ok": bool(cache.get("models_sync_ok", False)),
-                "models_sync_error": str(cache.get("models_sync_error", "")),
-                "builtin_skills_count": len(cache.get("builtin_skills", [])),
+                "agy_version": cached.get("agy_version", ""),
+                "models_count": len(cached.get("available_models", [])),
+                "models_sync_ok": bool(cached.get("models_sync_ok", False)),
+                "models_sync_error": str(cached.get("models_sync_error", "")),
+                "builtin_skills_count": len(cached.get("builtin_skills", [])),
             },
         }
+
+    cache = sync_agy_capabilities(
+        cache_path=cache_path,
+        builtin_skills_dir=builtin_skills_dir,
+        write_cache=not dry_run,
+        allow_cli_sync=allow_cli_sync,
+        now_utc=now,
+        cmd_runner=cmd_runner,
+    )
 
     eff_policy_path = routing_policy_path if routing_policy_path is not None else config.get_routing_policy_path()
     conv_ids = get_workspace_conversations(ws_real, limit=15, db_path=db_path)
@@ -980,6 +1055,12 @@ def run_efficiency_advisory(
 
     staged_count = 0
     if not dry_run:
+        auto_resolve_stale_capability_tips(
+            ws_real,
+            cache=cache,
+            routing_policy_path=eff_policy_path,
+            now_utc=now,
+        )
         if to_stage:
             staged_count = append_deduped_candidates(ws_real, to_stage)
             if staged_count > 0:

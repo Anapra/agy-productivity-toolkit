@@ -48,16 +48,24 @@ def main():
 
         stats["workspace"] = resolve_target_workspace(payload)
         _, stats = run_stop_mine_with_stats(payload)
+        miner_staged = int(stats.get("candidates_staged", 0))
+        advisor_staged = 0
         try:
             from agy_toolkit.efficiency_advisor import run_efficiency_advisory
 
-            run_efficiency_advisory(
+            adv_res = run_efficiency_advisory(
                 stats["workspace"],
                 dry_run=False,
+                allow_cli_sync=False,
                 new_steps_delta=stats.get("new_steps_delta", 0),
             )
+            if isinstance(adv_res, dict):
+                advisor_staged = int(adv_res.get("staged_count", 0))
         except Exception:
             pass
+        stats["miner_candidates_staged"] = miner_staged
+        stats["advisor_candidates_staged"] = advisor_staged
+        stats["candidates_staged"] = miner_staged + advisor_staged
         print(json.dumps({"decision": "stop"}))
     except Exception as exc:
         ok = False
@@ -74,6 +82,8 @@ def main():
                 "transcript_lines_read": stats.get("transcript_lines_read", 0),
                 "new_steps_delta": stats.get("new_steps_delta", 0),
                 "candidates_staged": stats.get("candidates_staged", 0),
+                "miner_candidates_staged": stats.get("miner_candidates_staged", 0),
+                "advisor_candidates_staged": stats.get("advisor_candidates_staged", 0),
                 "secret_rejected_count": stats.get("secret_rejected_count", 0),
                 "excerpt_redacted_count": stats.get("excerpt_redacted_count", 0),
             },

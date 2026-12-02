@@ -453,6 +453,36 @@ def purge_foreign_conv_ids(workspace_dir, db_path=DB_PATH):
         return removed
 
 
+def transcript_references_private_dir(transcript_path, workspace_uri="", private_dir=None):
+    """Return True if workspace_uri or an empty-workspace transcript references the private dir."""
+    priv = str(private_dir if private_dir is not None else PERSONAL_DIR or "").strip()
+    if uri_matches_workspace(workspace_uri, priv):
+        return True
+    if parse_workspace_uris(workspace_uri):
+        return False
+    if not transcript_path or not os.path.exists(transcript_path):
+        return False
+    if not priv or priv in ("/", "~"):
+        return False
+    priv_norm = os.path.normpath(os.path.expanduser(priv))
+    priv_real = os.path.realpath(priv_norm)
+    priv_candidates = {p for p in (priv_norm, priv_real) if p and p != "/"}
+    priv_base = os.path.basename(priv_norm.rstrip("/"))
+    patterns = [re.compile(re.escape(p) + r"(?:[/\\\"'\s,\}\]]|$)") for p in priv_candidates]
+    if priv_base:
+        patterns.append(re.compile(r"(?:^|[\s\"'(=:/~])/" + re.escape(priv_base) + r"(?:[/\\\"'\s,\}\]]|$)"))
+        patterns.append(re.compile(r"~/" + re.escape(priv_base) + r"(?:[/\\\"'\s,\}\]]|$)"))
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                for pat in patterns:
+                    if pat.search(line):
+                        return True
+    except Exception:
+        return False
+    return False
+
+
 def extract_from_transcript_with_stats(
     transcript_path,
     last_processed_step=-1,
@@ -463,6 +493,7 @@ def extract_from_transcript_with_stats(
     max_len=DEFAULT_MAX_LEN,
     start_offset=0,
     prior_agent_hint=None,
+    budget_seconds=None,
 ):
     """
     Incrementally scan transcript_path from start_offset for step_index > last_processed_step.
@@ -477,10 +508,12 @@ def extract_from_transcript_with_stats(
         "step_errors": 0,
         "end_offset": 0,
         "last_agent_content": prior_agent_hint,
+        "timed_out": False,
     }
     if not transcript_path or not os.path.exists(transcript_path):
         return [], last_processed_step, 0, -1, stats
 
+    t_start = time.monotonic()
     active_patterns = patterns if patterns is not None else TUNED_V2_CORRECTION_PATTERNS
     cid = conversation_id or infer_conversation_id(transcript_path)
     candidates = []
@@ -501,6 +534,9 @@ def extract_from_transcript_with_stats(
             if seek_offset > 0:
                 f.seek(seek_offset)
             while True:
+                if budget_seconds is not None and (time.monotonic() - t_start) >= float(budget_seconds):
+                    stats["timed_out"] = True
+                    break
                 pos_before = f.tell()
                 raw_line = f.readline()
                 if not raw_line:
@@ -529,6 +565,9 @@ def extract_from_transcript_with_stats(
         last_agent_content = stats["last_agent_content"]
 
         for i, step in enumerate(steps):
+            if budget_seconds is not None and (time.monotonic() - t_start) >= float(budget_seconds):
+                stats["timed_out"] = True
+                break
             step_idx = step.get("step_index", i)
             if step_idx > max_step:
                 max_step = step_idx
@@ -632,9 +671,19 @@ def append_deduped_candidates(workspace_dir, candidates):
     os.makedirs(staging_dir, exist_ok=True)
     staging_file = os.path.join(staging_dir, "candidates.jsonl")
 
+    rules_file = os.path.join(workspace_dir, ".agents", "rules", "mined_rules.md")
+    promoted_tip_keys = set()
+    if os.path.exists(rules_file):
+        try:
+            with open(rules_file, "r", encoding="utf-8") as rf:
+                for m in re.finditer(r"detector:\s*([A-Za-z0-9_.:-]+)", rf.read()):
+                    promoted_tip_keys.add(("efficiency_tip", m.group(1).strip()))
+        except Exception:
+            pass
+
     with file_lock(staging_file):
         existing_items = []
-        existing_keys = set()
+        existing_keys = set(promoted_tip_keys)
         if os.path.exists(staging_file):
             try:
                 with open(staging_file, "r", encoding="utf-8") as f:
@@ -712,7 +761,7 @@ def update_cursor(workspace_dir, cid_to_step, byte_offsets=None, last_agent_cont
         atomic_write_text(state_file, json.dumps(state, indent=2) + "\n")
 
 
-def run_stop_mine_with_stats(payload, workspace_override=None):
+def run_stop_mine_with_stats(payload, workspace_override=None, budget_seconds=0.15):
     """Entrypoint logic for Stop hooks returning (staged_count, telemetry_stats)."""
     transcript_path = str(payload.get("transcriptPath", "") or "").strip()
     target_workspace = os.path.realpath(workspace_override) if workspace_override else resolve_target_workspace(payload)
@@ -723,6 +772,7 @@ def run_stop_mine_with_stats(payload, workspace_override=None):
         "candidates_staged": 0,
         "secret_rejected_count": 0,
         "excerpt_redacted_count": 0,
+        "timed_out": False,
     }
     if not transcript_path:
         return 0, stop_stats
@@ -733,6 +783,8 @@ def run_stop_mine_with_stats(payload, workspace_override=None):
     start_offset = state.get("byte_offsets", {}).get(cid, 0) if cid and isinstance(state.get("byte_offsets"), dict) else 0
     prior_hint = state.get("last_agent_contents", {}).get(cid) if cid and isinstance(state.get("last_agent_contents"), dict) else None
     ws_uri = get_conversation_workspace_uri(cid, target_workspace)
+    if transcript_references_private_dir(transcript_path, ws_uri):
+        return 0, stop_stats
 
     candidates, max_step, total_steps, last_user_idx, stats = extract_from_transcript_with_stats(
         transcript_path,
@@ -741,6 +793,7 @@ def run_stop_mine_with_stats(payload, workspace_override=None):
         workspace_uri=ws_uri,
         start_offset=start_offset,
         prior_agent_hint=prior_hint,
+        budget_seconds=budget_seconds,
     )
     staged_count = append_deduped_candidates(target_workspace, candidates)
 
@@ -773,6 +826,7 @@ def run_stop_mine_with_stats(payload, workspace_override=None):
             "candidates_staged": staged_count,
             "secret_rejected_count": stats["secret_rejected"],
             "excerpt_redacted_count": stats["excerpt_redacted"],
+            "timed_out": bool(stats.get("timed_out", False)),
         }
     )
     return staged_count, stop_stats
@@ -812,6 +866,8 @@ def run_incremental_mine(workspace_dir, db_path=DB_PATH, brain_dir=BRAIN_DIR, bu
         start_offset = byte_offsets_in.get(cid, 0)
         prior_hint = agent_hints_in.get(cid)
         ws_uri = get_conversation_workspace_uri(cid, ws_real, db_path=db_path)
+        if transcript_references_private_dir(transcript_path, ws_uri):
+            continue
         candidates, max_step, _, _, stats = extract_from_transcript_with_stats(
             transcript_path,
             last_processed_step=last_step,
@@ -877,6 +933,8 @@ def dry_run_all_transcripts(use_broad=False, brain_dir=BRAIN_DIR, db_path=DB_PAT
     for tp in transcripts:
         cid = infer_conversation_id(tp)
         ws_uri = cid_to_ws.get(cid, "")
+        if transcript_references_private_dir(tp, ws_uri):
+            continue
         cands, _, _, _ = extract_from_transcript(
             tp,
             last_processed_step=-1,

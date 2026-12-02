@@ -272,6 +272,30 @@ class TestHookTelemetryAndReporter(unittest.TestCase):
                 },
             )
 
+    def test_5_stop_whitelist_allows_miner_and_advisor_staged_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = os.path.join(tmp, "hooks.jsonl")
+            hook_telemetry.emit_hook_event(
+                "Stop",
+                {
+                    "workspace": tmp,
+                    "duration_ms": 12.5,
+                    "transcript_lines_read": 4,
+                    "new_steps_delta": 2,
+                    "miner_candidates_staged": 1,
+                    "advisor_candidates_staged": 1,
+                    "candidates_staged": 2,
+                    "secret_rejected_count": 0,
+                    "excerpt_redacted_count": 0,
+                },
+                telemetry_path=tel,
+            )
+            with open(tel, "r", encoding="utf-8") as f:
+                ev = json.loads(f.readline())
+            self.assertEqual(ev["miner_candidates_staged"], 1)
+            self.assertEqual(ev["advisor_candidates_staged"], 1)
+            self.assertEqual(ev["candidates_staged"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

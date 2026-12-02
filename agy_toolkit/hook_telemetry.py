@@ -61,6 +61,8 @@ ALLOWED_HOOK_KEYS: dict[str, frozenset[str]] = {
         "transcript_lines_read",
         "new_steps_delta",
         "candidates_staged",
+        "miner_candidates_staged",
+        "advisor_candidates_staged",
         "secret_rejected_count",
         "excerpt_redacted_count",
     }),

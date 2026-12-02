@@ -650,6 +650,71 @@ class TestEvalModelsAndHookIsolation(unittest.TestCase):
         self.assertEqual(r_suite.returncode, 0, r_suite.stderr)
         self.assertEqual(json.loads(r_suite.stdout)["tasks_count"], 15)
 
+    def test_16_attempt_validation_failed_patterns_cumulative_summary_native_cmd_and_holdout_regexes(self):
+        import re
+        # 1. evaluate_single_attempt populates non-null response_present, task_validation_passed & failed_patterns
+        task = {
+            "id": "t_pat",
+            "category": "repo_investigation",
+            "prompt": "Find x",
+            "mode": "plan",
+            "required_patterns": ["MUST_EXIST"],
+            "forbidden_patterns": [],
+            "max_tool_calls": 4,
+        }
+        attempt_fail = eval_models.evaluate_single_attempt(
+            "m1",
+            task,
+            agy_runner=lambda m, t, ws, to: (0, json.dumps({"event": "result", "result": {"response": "missing token", "usage": {"input_tokens": 100, "output_tokens": 20}}}), "", 150.0, False),
+        )
+        self.assertTrue(attempt_fail["response_present"])
+        self.assertFalse(attempt_fail["task_validation_passed"])
+        self.assertEqual(attempt_fail["failed_patterns"], ["missing:MUST_EXIST"])
+
+        # 2. Routed run preserves "assertions_failed" trigger & propagates failed_patterns + cumulative summary
+        pol = {
+            "schema_version": 1,
+            "default_route": {"primary_model": "dead-m", "fallback_models": ["m-fail", "m-pass"], "max_wall_ms": 5000.0, "max_tool_calls": 4},
+            "category_routes": {},
+        }
+
+        def routed_runner(m, t, ws, to):
+            if m == "dead-m":
+                return 1, "", "model error", 100.0, False
+            if m == "m-fail":
+                return 0, json.dumps({"event": "result", "result": {"response": "no match", "usage": {"input_tokens": 100, "output_tokens": 20}}}), "", 200.0, False
+            return 0, json.dumps({"event": "result", "result": {"response": "MUST_EXIST here", "usage": {"input_tokens": 300, "output_tokens": 50}}}), "", 400.0, False
+
+        rep = eval_models.run_benchmark(models=["dead-m"], tasks=[task], policy=pol, agy_runner=routed_runner)
+        row = rep["results"][0]
+        self.assertTrue(row["completed"])
+        self.assertEqual(row["attempt_history"][1]["trigger_reason"], "assertions_failed")
+        self.assertEqual(row["attempt_history"][1]["failed_patterns"], ["missing:MUST_EXIST"])
+        s = rep["summary"][0]
+        self.assertEqual(s["total_attempts"], 3)
+        self.assertEqual(s["dead_model_attempts"], 1)
+        self.assertEqual(s["cum_wall_ms"], 700.0)
+        self.assertEqual(s["cum_input_tokens"], 400)
+        self.assertEqual(s["cum_output_tokens"], 70)
+        table = eval_models.format_comparison_table(rep)
+        self.assertIn("CumMeanms", table)
+        self.assertIn("3(1)", table)
+
+        # 3. build_agy_command(..., native=True) omits --model and --disable-slash-commands
+        native_cmd = eval_models.build_agy_command("native", task, "/tmp/ws", native=True)
+        self.assertNotIn("--model", native_cmd)
+        self.assertNotIn("--disable-slash-commands", native_cmd)
+        self.assertIn("--mode", native_cmd)
+
+        # 4. Updated holdout regexes accept valid real-world HCL & case/spacing variants
+        holdout = {t["id"]: t for t in eval_models.load_tasks(eval_models.HOLDOUT_TASKS_PATH)}
+        vpc_pats = [re.compile(p) for p in holdout["holdout_arch_infra_vpcsc_tf"]["required_patterns"]]
+        self.assertTrue(any(p.search('  region = local.region\n') for p in vpc_pats if "local" in p.pattern))
+        self.assertTrue(any(p.search('  region = "region-primary"\n') for p in vpc_pats if "local" in p.pattern))
+        wif_pats = [re.compile(p) for p in holdout["holdout_arch_infra_iam_wif_design"]["required_patterns"]]
+        wif_sample = "Use oidc Federation with Short Lived tokens, Least Privilege IAM, and vpc egress controls."
+        self.assertTrue(all(p.search(wif_sample) for p in wif_pats))
+
 
 if __name__ == "__main__":
     unittest.main()
