@@ -242,6 +242,7 @@ def run_with_fallback(
         hist_entry: dict[str, Any] = {
             "attempt": idx + 1,
             "model": model,
+            "resolved_model": res.get("resolved_model"),
             "completed": bool(res.get("completed", final_comp)),
             "process_success": bool(proc_ok),
             "response_present": resp_present,

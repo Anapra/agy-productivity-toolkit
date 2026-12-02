@@ -446,13 +446,27 @@ class TestQuarantineAndPerWorkspaceIndex(unittest.TestCase):
 
 
 class TestSubprocessHookContract(unittest.TestCase):
+    def setUp(self):
+        self._tel_tmp = tempfile.TemporaryDirectory()
+        self._telemetry_path = os.path.join(self._tel_tmp.name, "hooks.jsonl")
+        self._cli_home = os.path.join(self._tel_tmp.name, "cli_home")
+
+    def tearDown(self):
+        self._tel_tmp.cleanup()
+
     def _run_hook(self, script, stdin_text, cwd=None):
+        env = {
+            **os.environ,
+            "AGENT_TELEMETRY_PATH": self._telemetry_path,
+            "AGY_CLI_HOME": self._cli_home,
+        }
         return subprocess.run(
             [sys.executable, script],
             input=stdin_text,
             capture_output=True,
             text=True,
             cwd=cwd,
+            env=env,
         )
 
     def test_auto_approve_subprocess_contract(self):
@@ -499,6 +513,10 @@ class TestSubprocessHookContract(unittest.TestCase):
             cands = promote_candidate.load_candidates(os.path.join(ws, ".agents", "staging", "candidates.jsonl"))
             self.assertEqual(len(cands), 1)
             self.assertEqual(cands[0]["raw"], "still uses 3113")
+            self.assertTrue(os.path.exists(self._telemetry_path))
+            with open(self._telemetry_path, "r", encoding="utf-8") as tf:
+                tel_lines = [json.loads(line) for line in tf if line.strip()]
+            self.assertTrue(any(ev.get("hook") == "Stop" for ev in tel_lines))
 
     def test_private_dir_content_filter_stop_budget_promoted_tip_dedup_and_unittest_gate(self):
         # 1. python3 -m unittest remains gated behind "ask"
