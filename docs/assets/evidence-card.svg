@@ -26,20 +26,20 @@
   <!-- Card 2: V2 Matrix -->
   <rect x="265" y="88" width="205" height="176" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />
   <text x="283" y="116" fill="#06b6d4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">V2 BENCHMARK MATRIX</text>
-  <text x="283" y="156" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">100</text>
-  <text x="283" y="182" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">25 tasks x 4 live models</text>
-  <text x="283" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">5 categories in mkdtemp()</text>
-  <text x="283" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Top single models: 22/25</text>
-  <text x="283" y="240" fill="#06b6d4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">(88.0% done, 0.988 score)</text>
+  <text x="283" y="156" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">150</text>
+  <text x="283" y="182" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">25 tasks x 6 live models</text>
+  <text x="283" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">hydrogen-low: 22/25 (0.989)</text>
+  <text x="283" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">4.08 avg tools | 24.53s P50</text>
+  <text x="283" y="240" fill="#06b6d4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">24,231 out tokens (agy 1.5.19)</text>
 
   <!-- Card 3: Out-of-Sample Holdout -->
   <rect x="490" y="88" width="205" height="176" rx="10" fill="#161b22" stroke="#2dd4bf" stroke-width="2" />
-  <text x="508" y="116" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">HOLDOUT VALIDATION</text>
-  <text x="508" y="156" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">5/5</text>
-  <text x="508" y="182" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">1.000 avg score (routed)</text>
-  <text x="508" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">6.60 avg tools  |  29.7s P50</text>
-  <text x="508" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Live fallback rescued 1/5</text>
-  <text x="508" y="240" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">clean-workspace arch_infra</text>
+  <text x="508" y="116" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">LIVE 15-TASK HOLDOUT</text>
+  <text x="508" y="156" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="700">13/15</text>
+  <text x="508" y="182" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">9/15 Primary (+50% vs base)</text>
+  <text x="508" y="206" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">0.988 score | 3.67 avg tools</text>
+  <text x="508" y="223" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">26.42s P50 (-20.9% latency)</text>
+  <text x="508" y="240" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">14,775 out tok (-36.9% vs Nov27)</text>
 
   <!-- Card 4: Test Verification -->
   <rect x="715" y="88" width="205" height="176" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5" />

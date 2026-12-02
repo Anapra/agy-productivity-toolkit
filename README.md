@@ -58,7 +58,7 @@ Rather than guessing how the workflow slowed down day-to-day work, the toolkit i
 
 - **Human-Supervised Continuous Improvement:** Unlike autonomous self-modifying agents, this framework separates *detection* (`Stop` / `efficiency_advisor`) from *commitment* (`promote_candidate.py`). Every rule retains conversation provenance, timestamp, and non-reusable `R-nnn` IDs (`retired_rules.md`).
 - **True Multi-Workspace Quarantine:** Sensitive directories configured via `AGY_PRIVATE_DIR` cannot leak candidates into root briefings, cannot be read by sibling workspace shell calls, and are excluded from benchmark corpus mining.
-- **Tool-Enabled Empirical Calibration (Zero Hype Routing):** Model preferences come from `100` isolated disposable-workspace runs verified on actual disk mutations, AST/SQL/HCL validators, read-only shell audits, and terminal exit codes—not subjective prompt vibes.
+- **Tool-Enabled Empirical Calibration (Zero Hype Routing):** Model preferences come from `150` isolated disposable-workspace runs across `6` complete models verified on actual disk mutations, AST/SQL/HCL validators, read-only shell audits, and terminal exit codes—not subjective prompt vibes.
 - **Zero External Runtime Dependencies:** Built in **100% Python 3.11+ standard library** (`fcntl`, `sqlite3`, `shlex`, `ast`, `subprocess`, `unittest`) so there is no dependency bloat or supply-chain surface.
 
 ---
@@ -66,7 +66,7 @@ Rather than guessing how the workflow slowed down day-to-day work, the toolkit i
 ## 06 — Results & Evidence
 
 <p align="center">
-  <img src="docs/assets/evidence-card.svg" alt="Empirical Evidence Scorecard: 47.3% Friction Baseline, 100 V2 Benchmark Runs, 5/5 Live Holdout Validation, 74/74 Tests" width="960" />
+  <img src="docs/assets/evidence-card.svg" alt="Empirical Evidence Scorecard: 47.3% Friction Baseline, 150 V2 Benchmark Runs, 13/15 Live Holdout (9/15 Primary), 74/74 Tests" width="960" />
 </p>
 
 ### Framework Metrics Snapshot
@@ -77,26 +77,26 @@ Rather than guessing how the workflow slowed down day-to-day work, the toolkit i
 
 ### Five Key Empirical Findings
 
-1. **No single model wins across all engineering tasks:** `gemini-3.8-flash-low` and `gemini-4-hydrogen-medium` tie overall at `22/25 (88.0%)` / `0.988`, yet swap category leads depending on tool use vs. structured querying.
-2. **SQL and repository exploration favor different routing choices than debugging and Python implementation:** `gemini-4-hydrogen-medium` dominates `bigquery_sql` (`5/5`, `3.60` avg tools) and `repo_investigation` (`5/5`, `23.3s` mean), while `gemini-3.8-flash-low` leads `python_impl` (`5/5`, `29.1s`) and `terminal_debugging` (`5/5`).
-3. **Higher reasoning tiers aren't automatically better:** `gemini-4-hydrogen-high` (`21/25`, `0.933`) trails both lighter Gemini tiers due to HCL/assertion misses in `arch_infra_plan` (`3/5`), while `claude-sonnet-4-6` (`20/25`) struggles mostly on `bigquery_sql` (`2/5`).
-4. **Fallback can recover failed tasks:** On the **live out-of-sample routing validation — 5 tasks**, `routed-policy` achieved **`5/5` completed (`1.000` assertion score, `6.60` avg tools, `29.7s` P50 latency)**—recovering `holdout_arch_infra_vpcsc_tf` across isolated retries (`Primary: 4/5`, `Rescued: 1/5`).
+1. **No single model wins across all engineering tasks:** Across `150` V2 runs (`6` complete models), `gemini-4-hydrogen-low` (`0.989` score, `4.08` avg tools, `24.53s` P50, `24,231` out tokens), `gemini-3.8-flash-low`, and `gemini-4-hydrogen-medium` tie at `22/25 (88.0%)` yet swap category leads.
+2. **SQL and repository/code tasks favor distinct routing choices:** `gemini-4-hydrogen-low` wins `python_impl` (`5/5`, `27.4s`) and `repo_investigation` (`5/5`, `21.3s`), `gemini-4-hydrogen-medium` stays the sole `5/5` winner on `bigquery_sql` (`3.60` avg tools), and `gemini-3.8-flash-low` leads `terminal_debugging` (`5/5`) and `arch_infra_plan` (`4/5`).
+3. **Heavy reasoning tiers hurt latency and completion:** `gemini-4-hydrogen-xhigh` drops to `11/25 (44.0%)` (`0.766` score, `57.15s` P50, `178,686` out tokens) and `gemini-4-hydrogen-high` (`21/25`, `0.933`) trails all three lighter Gemini tiers.
+4. **Re-calibration delivers `+50%` more primary wins on the live 15-task holdout (`--isolation agy-sandbox`):** Comparing the promoted `1.5.19` policy against the Nov 27 baseline head-to-head on 15 unseen tasks keeps `13/15` done (`0.988` score) while raising primary wins from `6/15` to **`9/15`**, cutting avg tools (`4.33` → `3.67`), P50 latency (`33.39s` → `26.42s`, `-20.9%`), and output tokens (`23,432` → `14,775`, `-36.9%`).
 5. **Tool-enabled evaluation gives more meaningful evidence than text-only tests:** The early 5-task prompt-only pilot showed `AvgTools = 0.00` across all 4 models, measuring standalone text rather than file reads, edits, and real test runs.
 
 <details>
-<summary><strong>Category Winners & Holdout Summary</strong> (click to expand compact table)</summary>
+<summary><strong>Category Winners &amp; Live 15-Task Holdout Summary</strong> (click to expand compact table)</summary>
 
-| Category | Calibrated Primary | Fallback 1 | Primary V2 Done | Live Out-of-Sample Routing Validation (5 Tasks) |
-|----------|--------------------|------------|-----------------|-------------------------------------------------|
-| `python_impl` | **`gemini-3.8-flash-low`** | `gemini-4-hydrogen-medium` | `5/5 (100%)` | `1/1 (100%)` via `flash-low` (`30.9s`) |
-| `bigquery_sql` | **`gemini-4-hydrogen-medium`** | `gemini-4-hydrogen-high` | `5/5 (100%)` | `1/1 (100%)` via `hydrogen-med` (`23.4s`) |
-| `repo_investigation` | **`gemini-4-hydrogen-medium`** | `gemini-4-hydrogen-high` | `5/5 (100%)` | `1/1 (100%)` via `hydrogen-med` (`22.4s`) |
-| `terminal_debugging` | **`gemini-3.8-flash-low`** | `claude-sonnet-4-6` | `5/5 (100%)` | `1/1 (100%)` via `flash-low` (`29.8s`) |
-| `arch_infra_plan` | **`gemini-3.8-flash-low`** | `claude-sonnet-4-6` | `4/5 (80%)` | `1/1 (100%)` rescued by `hydrogen-high` (`29.7s`) |
+| Category | Promoted Primary (`1.5.19`) | Fallback 1 | Primary V2 Done | Live 15-Task Holdout (`1.5.19` vs. Nov 27 Baseline) |
+|----------|-----------------------------|------------|-----------------|-----------------------------------------------------|
+| `python_impl` | **`gemini-4-hydrogen-low`** | `gemini-3.8-flash-low` | `5/5 (100%)` | **`3/3` Primary** (`27.9s` mean) vs. `0/3` Primary (`3/3` rescued) |
+| `bigquery_sql` | **`gemini-4-hydrogen-medium`** | `gemini-4-hydrogen-low` | `5/5 (100%)` | **`3/3` Primary** (`29.4s` mean) vs. `3/3` Primary (`34.2s` mean) |
+| `repo_investigation` | **`gemini-4-hydrogen-low`** | `gemini-4-hydrogen-medium` | `5/5 (100%)` | **`3/3` Primary** (`18.8s` mean) vs. `3/3` Primary (`22.3s` mean) |
+| `terminal_debugging` | **`gemini-3.8-flash-low`** | `gemini-4-hydrogen-low` | `5/5 (100%)` | `3/3` Done (rescued by `hydrogen-low`, `34.6s`) vs. `3/3` Done (rescued by `hydrogen-med`, `39.2s`) |
+| `arch_infra_plan` | **`gemini-3.8-flash-low`** | `claude-sonnet-4-6` | `4/5 (80%)` | `1/3` Done (rescued by `hydrogen-low`, `21.7s`) vs. `1/3` Done (`35.4s`) |
 
 </details>
 
-> 📊 **Full Data & Methodology:** See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the complete 25-row category-by-category V2 matrix (100 live runs), early text-only pilot (`AvgTools = 0.00`), 6 detailed findings, and both the **Live out-of-sample routing validation — 5 tasks** (`5/5`, `1.000`, `6.60` tools, `29.7s` P50) and the **Expanded offline holdout suite — 15 tasks** (`15/15` disjoint fixture suite).
+> 📊 **Full Data & Methodology:** See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the complete 30-row category-by-category V2 matrix (`150` live runs across `6` complete models), early text-only pilot (`AvgTools = 0.00`), 6 detailed findings, and the live 15-task out-of-sample holdout head-to-head (`9/15` primary, `13/15` done, `0.988` score, `3.67` avg tools, `26.42s` P50, `14,775` out tokens).
 
 ---
 
@@ -145,7 +145,7 @@ agy-productivity-toolkit/
 ├── agy_toolkit/          # 17 stdlib-only modules (config, hooks, mining, governance, routing, evals)
 ├── benchmarks/           # Sanitized 25-task V2 suite, 15-task expanded holdout, fixtures, calibrated policy
 ├── docs/
-│   ├── BENCHMARKS.md     # Full 25-row benchmark matrix, methodology & dual holdout details
+│   ├── BENCHMARKS.md     # Full 30-row benchmark matrix, methodology & 15-task holdout comparison
 │   ├── DEMO_SCRIPT.md    # 90-second terminal recording storyboard
 │   └── assets/           # hero-loop-card.svg, demo.gif, feedback-loop.svg, evidence-card.svg & terminal-demo.svg
 ├── examples/             # hooks.json template, synthetic samples, run_demo.sh & render_demo_gif.py
@@ -183,8 +183,8 @@ bash examples/run_demo.sh
 | `00–15s` | **Starting problem & guard** `[DEMO — SYNTHETIC WORKSPACE]` | `auto_approve_command.py` blocks chained/private commands while allowing safe reads |
 | `15–30s` | **System observes** `[DEMO — SYNTHETIC WORKSPACE]` | `hook_latency_report.py` summarizes telemetry; `universal_stop_miner.py` stages a correction |
 | `30–50s` | **Learns & human approves** `[DEMO — SYNTHETIC WORKSPACE]` | `promote_candidate.py --list` displays the raw candidate, human review refines it, `--promote 1` writes `R-001`, and `universal_session_start.py` reloads it |
-| `50–70s` | **Intelligent routing** `[VERIFIED LIVE EVIDENCE]` | `agy_routed.py --print-route` & `--print-model` display the Nov 27 calibrated category winners |
-| `70–90s` | **Measured evidence** `[DEMO — SYNTHETIC WORKSPACE]` | `eval_models.py --suite holdout --dry-run` verifies the **Expanded offline holdout suite — 15 tasks** (`15/15`), contrasting with the **Live out-of-sample routing validation — 5 tasks** (`5/5`, `1.000`, `6.60` tools, `29.7s` P50) |
+| `50–70s` | **Intelligent routing** `[VERIFIED LIVE EVIDENCE]` | `agy_routed.py --print-route` & `--print-model` display the `1.5.19` calibrated category winners |
+| `70–90s` | **Measured evidence** `[DEMO — SYNTHETIC WORKSPACE]` | `eval_models.py --suite holdout --dry-run` verifies the **15-task holdout suite** (`15/15` dry-run), backing the live `--isolation agy-sandbox` head-to-head (`13/15` done, `9/15` primary, `26.42s` P50) |
 
 See [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) for the narration script synced to each beat.
 
