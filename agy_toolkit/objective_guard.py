@@ -57,6 +57,11 @@ def _is_secret_path(target_real: str) -> bool:
     return any(re.match(pat, base, re.IGNORECASE) for pat in SECRET_BASENAME_PATTERNS)
 
 
+def _is_supervisor_state_path(target_real: str, cwd: str) -> bool:
+    sup_dir = os.path.realpath(os.path.join(os.path.realpath(cwd), ".agy", "supervisor"))
+    return target_real == sup_dir or target_real.startswith(sup_dir + os.sep)
+
+
 def _is_in_dir(target_real: str, directory: str) -> bool:
     dir_real = os.path.realpath(directory)
     return target_real == dir_real or target_real.startswith(dir_real + os.sep)
@@ -131,6 +136,8 @@ def evaluate_objective_scope(
             return {"decision": "deny", "reason": f"Ambiguous or missing target path for {name}"}
         for raw in raw_paths:
             target_real = _resolve_path(raw, cwd)
+            if _is_supervisor_state_path(target_real, cwd):
+                return {"decision": "deny", "reason": f"Supervisor state path protected: {target_real}"}
             if _is_secret_path(target_real):
                 return {"decision": "deny", "reason": f"Secret path blocked by objective guard: {target_real}"}
             if private_dir and _is_in_dir(target_real, private_dir) and not _is_in_dir(os.path.realpath(cwd), private_dir):
@@ -144,6 +151,8 @@ def evaluate_objective_scope(
         targets = _extract_command_write_targets(command)
         for raw in targets:
             target_real = _resolve_path(raw, cwd)
+            if _is_supervisor_state_path(target_real, cwd):
+                return {"decision": "deny", "reason": f"Supervisor state path protected: {target_real}"}
             if _is_secret_path(target_real):
                 return {"decision": "deny", "reason": f"Secret path blocked by objective guard: {target_real}"}
             if private_dir and _is_in_dir(target_real, private_dir) and not _is_in_dir(os.path.realpath(cwd), private_dir):

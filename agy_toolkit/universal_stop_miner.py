@@ -66,7 +66,59 @@ def main():
         stats["miner_candidates_staged"] = miner_staged
         stats["advisor_candidates_staged"] = advisor_staged
         stats["candidates_staged"] = miner_staged + advisor_staged
-        print(json.dumps({"decision": "stop"}))
+        stop_out = {"decision": "stop"}
+        contract_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
+        if contract_path:
+            from agy_toolkit.objective_guard import load_objective_contract
+            from agy_toolkit.objective_supervisor import (
+                ObservationStore,
+                evaluate_objective_progress,
+                to_stop_hook_response,
+            )
+
+            contract, contract_err = load_objective_contract(contract_path)
+            if contract and not contract_err:
+                obj_id = str(contract.get("objective_id", "default"))
+                sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
+                store = ObservationStore(stats["workspace"])
+                obs = store.load(objective_id=obj_id, session_id=sess_id)
+                trusted_evidence = []
+                tp_path = str(payload.get("transcriptPath", "") or "").strip()
+                if tp_path and os.path.exists(tp_path):
+                    try:
+                        with open(tp_path, "r", encoding="utf-8") as tfh:
+                            for tline in tfh:
+                                tline = tline.strip()
+                                if not tline:
+                                    continue
+                                row = json.loads(tline)
+                                if (
+                                    isinstance(row, dict)
+                                    and row.get("tool_name") == "run_command"
+                                    and row.get("command")
+                                    and row.get("exit_code") is not None
+                                ):
+                                    trusted_evidence.append({
+                                        "source": "host_transcript",
+                                        "trusted_host_verified": True,
+                                        "tool_name": "run_command",
+                                        "outcome": "succeeded" if row.get("exit_code") == 0 else "failed",
+                                        "command": str(row.get("command")),
+                                        "exit_code": int(row.get("exit_code")),
+                                    })
+                    except Exception:
+                        trusted_evidence = []
+                sup_decision = evaluate_objective_progress(
+                    obs,
+                    contract,
+                    workspace=stats["workspace"],
+                    session_id=sess_id,
+                    store=store,
+                    trusted_evidence=trusted_evidence,
+                )
+                sup_resp = to_stop_hook_response(sup_decision)
+                stop_out = sup_resp if sup_resp.get("decision") == "continue" else {}
+        print(json.dumps(stop_out))
     except Exception as exc:
         ok = False
         err = exc
