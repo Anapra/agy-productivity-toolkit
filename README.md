@@ -215,4 +215,16 @@ export AGY_ROUTING_POLICY_PATH="$(pwd)/benchmarks/routing_policy.json"
 
 ---
 
+## `v2.0.0` Release Highlights
+
+- **Phase 1 — Canonical Venv Runtime & Externalized State:**
+  - Single-source non-editable venv deployment (`~/.local/share/agy-toolkit/venv`) with canonical `-m agy_toolkit.*` allowlisting.
+  - Externalized runtime state (`routing_policy.json`, `history/`, `agy_toolkit.json` non-interactive `private_dir` persistence).
+  - Fixed `empty_response` escalation precedence in `model_router.py` (`+68.6s` eliminated on `holdout_arch_infra_iam_wif_design`), reaching `15/15` primary completion at `436.1s` (`-36.5%` wall time and `-44.6%` weekly quota vs. `--native`).
+- **Phase 2 — Zero-LLM `env_memory` Failure-to-Procedure Pipeline:**
+  - Transcript-based multi-tool pairing with strict noise, TDD, secret, and private-workspace filtering (`901.9 ms` across 94 sessions, `0` private leaks, `4` strict environment-trap classes, `10` high-signal candidate drafts).
+  - `>=2` session + verified recovery threshold, human `--promote --rule` governance, and `pre_promotion_hits` vs. `post_promotion_hits` tracking.
+
+---
+
 Licensed under the [MIT License](LICENSE).
