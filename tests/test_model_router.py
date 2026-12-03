@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG_DIR = os.path.join(REPO_ROOT, "agy_toolkit")
@@ -481,6 +482,116 @@ class TestModelRouter(unittest.TestCase):
             include_below_threshold=True,
         )
         self.assertEqual(cal_inc["category_routes"]["bigquery_sql"]["fallback_models"], ["gemini-4-hydrogen-xhigh"])
+
+    def test_12_empty_response_suppressed_when_validation_passes_and_preserved_otherwise(self):
+        route = {
+            "primary_model": "m1",
+            "fallback_models": ["m2", "m3"],
+            "max_wall_ms": 60000.0,
+            "max_tool_calls": 10,
+            "max_tokens": 50000,
+        }
+        # Validated file-edit task with empty trailing chat text must NOT escalate
+        ok_silent = {
+            "model": "m1",
+            "completed": True,
+            "response_present": False,
+            "task_validation_passed": True,
+            "assertion_score": 1.0,
+            "exit_code": 0,
+            "timed_out": False,
+            "wall_ms": 25000.0,
+            "tool_calls_count": 3,
+            "input_tokens": 16000,
+            "output_tokens": 1200,
+        }
+        should, reason = model_router.evaluate_attempt_escalation(ok_silent, route)
+        self.assertFalse(should)
+        self.assertEqual(reason, "")
+
+        # run_with_fallback finishes in 1 attempt instead of escalating across 3
+        calls = []
+
+        def attempt_fn(model, task_snap):
+            calls.append(model)
+            return dict(ok_silent, model=model)
+
+        res = model_router.run_with_fallback(
+            task={"id": "t_silent_pass", "category": "arch_infra_plan"},
+            policy={"schema_version": 1, "default_route": route, "category_routes": {}},
+            attempt_fn=attempt_fn,
+        )
+        self.assertEqual(calls, ["m1"])
+        self.assertFalse(res["fallback_triggered"])
+        self.assertEqual(len(res["attempt_history"]), 1)
+
+        # Prompt-only empty response without validation (task_validation_passed=None) MUST still escalate
+        no_val_empty = {
+            "model": "m1",
+            "completed": False,
+            "final_completion": False,
+            "response_present": False,
+            "task_validation_passed": None,
+            "exit_code": 0,
+            "timed_out": False,
+            "wall_ms": 100.0,
+            "tool_calls_count": 0,
+        }
+        should_no_val, reason_no_val = model_router.evaluate_attempt_escalation(no_val_empty, route)
+        self.assertTrue(should_no_val)
+        self.assertEqual(reason_no_val, "empty_response")
+
+        # Silent passing task over max_wall_ms MUST still escalate on budget
+        slow_silent = dict(ok_silent, wall_ms=70000.0)
+        should_slow, reason_slow = model_router.evaluate_attempt_escalation(slow_silent, route)
+        self.assertTrue(should_slow)
+        self.assertEqual(reason_slow, "max_wall_ms_exceeded")
+
+    def test_13_externalized_runtime_policy_and_history_paths(self):
+        from agy_toolkit import config  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_home = os.path.join(tmp, "cli_home")
+            os.makedirs(cli_home, exist_ok=True)
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {"AGY_ROUTING_POLICY_PATH", "AGY_CLI_HOME"}
+            }
+            clean_env["AGY_CLI_HOME"] = cli_home
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                runtime_pol = config.get_runtime_routing_policy_path()
+                hist_dir = config.get_routing_history_dir()
+                self.assertEqual(runtime_pol, os.path.realpath(os.path.join(cli_home, "routing_policy.json")))
+                self.assertEqual(hist_dir, os.path.realpath(os.path.join(cli_home, "history")))
+
+                # Before runtime policy exists, read path falls back read-only to bundled default
+                bundled_pol = os.path.realpath(str(config.get_benchmarks_dir() / "routing_policy.json"))
+                self.assertEqual(os.path.realpath(config.get_routing_policy_path()), bundled_pol)
+
+                # Writing calibrated policy via None/runtime defaults writes into AGY_CLI_HOME, never REPO_ROOT/benchmarks
+                pol_v1 = {
+                    "schema_version": 1,
+                    "calibrated": True,
+                    "calibrated_at": "2026-12-02T19:00:00Z",
+                    "default_route": {"primary_model": "m-rt-1", "fallback_models": []},
+                    "category_routes": {},
+                }
+                pol_v2 = {
+                    "schema_version": 1,
+                    "calibrated": True,
+                    "calibrated_at": "2026-12-02T19:05:00Z",
+                    "default_route": {"primary_model": "m-rt-2", "fallback_models": []},
+                    "category_routes": {},
+                }
+                model_router.archive_and_write_policy(None, pol_v1)
+                self.assertTrue(os.path.exists(runtime_pol))
+                self.assertEqual(os.path.realpath(config.get_routing_policy_path()), runtime_pol)
+                self.assertEqual(model_router.load_routing_policy()["default_route"]["primary_model"], "m-rt-1")
+
+                archived = model_router.archive_and_write_policy(None, pol_v2)
+                self.assertIsNotNone(archived)
+                self.assertTrue(os.path.realpath(archived).startswith(hist_dir + os.sep))
+                self.assertFalse(os.path.exists(str(config.get_benchmarks_dir() / "history")))
 
 
 if __name__ == "__main__":

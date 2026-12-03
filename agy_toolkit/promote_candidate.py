@@ -217,9 +217,13 @@ def promote(
         for pos, idx in enumerate(unique_indices):
             if 1 <= idx <= len(pending):
                 target = pending[idx - 1]
-                default_rule = str(
-                    target.get("proposed_rule") if target.get("candidate_type") == "efficiency_tip" else target.get("matchedRule", target.get("raw", ""))
-                ).strip()
+                ctype = target.get("candidate_type")
+                if ctype == "env_procedure":
+                    default_rule = str(target.get("procedure") or target.get("proposed_rule") or "").strip()
+                elif ctype == "efficiency_tip":
+                    default_rule = str(target.get("proposed_rule") or "").strip()
+                else:
+                    default_rule = str(target.get("matchedRule", target.get("raw", ""))).strip()
                 final_rule = cleaned_overrides[pos] if cleaned_overrides is not None else default_rule
                 planned.append((target, final_rule))
             else:
@@ -247,11 +251,13 @@ def promote(
 
             for pos, (target, final_rule) in enumerate(planned):
                 idx = unique_indices[pos]
-                default_rule = str(
-                    target.get("proposed_rule")
-                    if target.get("candidate_type") == "efficiency_tip"
-                    else target.get("matchedRule", target.get("raw", ""))
-                ).strip()
+                ctype = target.get("candidate_type")
+                if ctype == "env_procedure":
+                    default_rule = str(target.get("procedure") or target.get("proposed_rule") or "").strip()
+                elif ctype == "efficiency_tip":
+                    default_rule = str(target.get("proposed_rule") or "").strip()
+                else:
+                    default_rule = str(target.get("matchedRule", target.get("raw", ""))).strip()
                 raw_cid = str(target.get("conversation_id") or "").strip()
                 has_real_source = bool(raw_cid) and target.get("stepIndex") is not None
                 cid_short = raw_cid[:8] if raw_cid else "legacy"
@@ -263,7 +269,7 @@ def promote(
                     if has_real_source
                     else None
                 )
-                tip_key = str(target.get("tip_key") or "").strip() if target.get("candidate_type") == "efficiency_tip" else ""
+                tip_key = str(target.get("tip_key") or "").strip() if ctype in ("efficiency_tip", "env_procedure") else ""
                 active_rule_ids = {r.get("id") for r in working_rules}
                 existing_by_tip = None
                 if tip_key and existing_by_src is None:
@@ -330,6 +336,10 @@ def promote(
                 target["promoted_rule_id"] = rid
                 target["promoted_rule"] = final_rule
                 target["was_edited"] = cleaned_overrides is not None and final_rule != default_rule
+                if ctype == "env_procedure" and tip_key:
+                    from agy_toolkit.env_memory import mark_env_procedure_promoted
+
+                    mark_env_procedure_promoted(workspace_dir, tip_key, promoted_at=now_iso)
                 if scaffold_skill_flag and target.get("candidate_type") == "efficiency_tip" and target.get("skill_name"):
                     from agy_toolkit.efficiency_advisor import scaffold_skill
 
@@ -510,7 +520,7 @@ def compute_online_stats(
     for ws in workspaces:
         staging_file = os.path.join(os.path.realpath(ws), ".agents", "staging", "candidates.jsonl")
         for item in load_candidates(staging_file):
-            if item.get("candidate_type") == "efficiency_tip":
+            if item.get("candidate_type") in ("efficiency_tip", "env_procedure"):
                 continue
             det = str(item.get("detector_id") or "legacy_unknown")
             status = item.get("status")

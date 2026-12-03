@@ -253,11 +253,13 @@ def evaluate_workspace_quality(
 
     repeat_rate = round(len(repeated_rules) / measurable_rules, 4) if measurable_rules else 0.0
 
-    # Efficiency advisor tip counts (kept separate from rule effectiveness denominators)
+    # Efficiency advisor tip counts & env_procedure counts (kept separate from rule effectiveness denominators)
     from agy_toolkit.efficiency_advisor import is_tip_cooled_down, load_dismissed_tips
+    from agy_toolkit.env_memory import load_env_memory_state
 
     staging_file = os.path.join(ws_real, ".agents", "staging", "candidates.jsonl")
     tip_stats = {"pending": 0, "promoted": 0, "rejected": 0, "active_cooldowns": 0}
+    env_stats = {"pending": 0, "promoted": 0, "rejected": 0, "pre_promotion_hits": 0, "post_promotion_hits": 0}
     if os.path.exists(staging_file):
         try:
             with open(staging_file, "r", encoding="utf-8") as f:
@@ -268,17 +270,29 @@ def evaluate_workspace_quality(
                         it = json.loads(line)
                     except Exception:
                         continue
-                    if it.get("candidate_type") != "efficiency_tip":
-                        continue
+                    ctype = it.get("candidate_type")
                     st = it.get("status")
-                    if st == "pending_human_review":
-                        tip_stats["pending"] += 1
-                    elif st == "promoted":
-                        tip_stats["promoted"] += 1
-                    elif st == "rejected":
-                        tip_stats["rejected"] += 1
+                    if ctype == "efficiency_tip":
+                        if st == "pending_human_review":
+                            tip_stats["pending"] += 1
+                        elif st == "promoted":
+                            tip_stats["promoted"] += 1
+                        elif st == "rejected":
+                            tip_stats["rejected"] += 1
+                    elif ctype == "env_procedure":
+                        if st == "pending_human_review":
+                            env_stats["pending"] += 1
+                        elif st == "promoted":
+                            env_stats["promoted"] += 1
+                        elif st == "rejected":
+                            env_stats["rejected"] += 1
         except Exception:
             pass
+    env_state = load_env_memory_state(ws_real)
+    for sig_rec in (env_state.get("signatures") or {}).values():
+        if isinstance(sig_rec, dict):
+            env_stats["pre_promotion_hits"] += int(sig_rec.get("pre_promotion_hits", 0))
+            env_stats["post_promotion_hits"] += int(sig_rec.get("post_promotion_hits", 0))
     dismissed_map = load_dismissed_tips(ws_real)
     tip_stats["active_cooldowns"] = sum(
         1 for tk in dismissed_map if is_tip_cooled_down(tk, dismissed_map, now_utc=now)
@@ -305,6 +319,7 @@ def evaluate_workspace_quality(
         "repeat_correction_rate": repeat_rate,
         "graduation_queue": graduation_queue,
         "efficiency_tips": tip_stats,
+        "env_procedures": env_stats,
     }
 
 
@@ -381,6 +396,10 @@ def build_quality_report(
         k: sum(r.get("efficiency_tips", {}).get(k, 0) for r in ws_reports)
         for k in ("pending", "promoted", "rejected", "active_cooldowns")
     }
+    env_summary = {
+        k: sum(r.get("env_procedures", {}).get(k, 0) for r in ws_reports)
+        for k in ("pending", "promoted", "rejected", "pre_promotion_hits", "post_promotion_hits")
+    }
 
     return {
         "workspaces_evaluated": len(ws_reports),
@@ -395,6 +414,7 @@ def build_quality_report(
             "graduation_queue_count": total_graduation,
             "stage5_escalation_triggered": stage5_triggers["any_triggered"],
             "efficiency_tips": eff_summary,
+            "env_procedures": env_summary,
         },
         "workspaces": ws_reports,
         "online_miner_health": online_stats,

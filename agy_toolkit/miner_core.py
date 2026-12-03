@@ -494,6 +494,7 @@ def extract_from_transcript_with_stats(
     start_offset=0,
     prior_agent_hint=None,
     budget_seconds=None,
+    env_steps_out=None,
 ):
     """
     Incrementally scan transcript_path from start_offset for step_index > last_processed_step.
@@ -625,6 +626,8 @@ def extract_from_transcript_with_stats(
                     }
                 )
         stats["last_agent_content"] = last_agent_content
+        if isinstance(env_steps_out, list):
+            env_steps_out.extend(s for s in steps if s.get("step_index", -1) > last_processed_step)
     except Exception:
         pass
 
@@ -654,7 +657,7 @@ def extract_from_transcript(
 
 
 def _dedup_key(item):
-    if item.get("candidate_type") == "efficiency_tip" and item.get("tip_key"):
+    if item.get("candidate_type") in ("efficiency_tip", "env_procedure") and item.get("tip_key"):
         return ("efficiency_tip", str(item.get("tip_key")).strip())
     cid = str(item.get("conversation_id") or "").strip()
     step_idx = item.get("stepIndex")
@@ -692,7 +695,7 @@ def append_deduped_candidates(workspace_dir, candidates):
                             try:
                                 parsed = json.loads(line)
                                 existing_items.append(parsed)
-                                if parsed.get("candidate_type") == "efficiency_tip" and parsed.get("status") not in (
+                                if parsed.get("candidate_type") in ("efficiency_tip", "env_procedure") and parsed.get("status") not in (
                                     "pending_human_review",
                                     "promoted",
                                 ):
@@ -786,6 +789,7 @@ def run_stop_mine_with_stats(payload, workspace_override=None, budget_seconds=0.
     if transcript_references_private_dir(transcript_path, ws_uri):
         return 0, stop_stats
 
+    delta_steps = []
     candidates, max_step, total_steps, last_user_idx, stats = extract_from_transcript_with_stats(
         transcript_path,
         last_processed_step=last_step,
@@ -794,8 +798,19 @@ def run_stop_mine_with_stats(payload, workspace_override=None, budget_seconds=0.
         start_offset=start_offset,
         prior_agent_hint=prior_hint,
         budget_seconds=budget_seconds,
+        env_steps_out=delta_steps,
     )
     staged_count = append_deduped_candidates(target_workspace, candidates)
+    env_staged = 0
+    if delta_steps and not stats.get("timed_out"):
+        try:
+            from agy_toolkit.env_memory import process_transcript_steps
+
+            env_res = process_transcript_steps(target_workspace, delta_steps, conversation_id=cid, root_dir=ROOT_DIR)
+            env_staged = int(env_res.get("staged_count", 0))
+            staged_count += env_staged
+        except Exception:
+            pass
 
     if cid and (max_step > last_step or stats.get("end_offset", 0) != start_offset):
         update_cursor(
@@ -868,6 +883,7 @@ def run_incremental_mine(workspace_dir, db_path=DB_PATH, brain_dir=BRAIN_DIR, bu
         ws_uri = get_conversation_workspace_uri(cid, ws_real, db_path=db_path)
         if transcript_references_private_dir(transcript_path, ws_uri):
             continue
+        delta_steps = []
         candidates, max_step, _, _, stats = extract_from_transcript_with_stats(
             transcript_path,
             last_processed_step=last_step,
@@ -875,9 +891,17 @@ def run_incremental_mine(workspace_dir, db_path=DB_PATH, brain_dir=BRAIN_DIR, bu
             workspace_uri=ws_uri,
             start_offset=start_offset,
             prior_agent_hint=prior_hint,
+            env_steps_out=delta_steps,
         )
         if candidates:
             all_new_candidates.extend(candidates)
+        if delta_steps:
+            try:
+                from agy_toolkit.env_memory import process_transcript_steps
+
+                process_transcript_steps(ws_real, delta_steps, conversation_id=cid, root_dir=ROOT_DIR)
+            except Exception:
+                pass
         updates[cid] = max_step
         if os.path.exists(transcript_path):
             offset_updates[cid] = stats.get("end_offset", 0)

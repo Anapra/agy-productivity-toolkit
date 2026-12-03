@@ -115,3 +115,13 @@ python3 -m agy_toolkit.eval_models --suite v2 --dry-run
 # Run Expanded offline holdout suite — 15 tasks
 python3 -m agy_toolkit.eval_models --suite holdout --dry-run
 ```
+
+---
+
+## 5. `v2.0.0` (`agy 1.5.22`) Gate 0.2 Verification & `env_memory`
+
+- **Paired 15-task holdout (`--native` vs. `--policy`):**
+  - **Arm A (`--native`, unpinned default):** burned `+1.860%` weekly quota and `686.6s` cumulative wall time.
+  - **Arm B (`--policy`):** burned `+1.03%` weekly quota (`-44.6%` quota) and, after fixing `empty_response` escalation precedence in `model_router.py` (`+68.6s` eliminated on `holdout_arch_infra_iam_wif_design`), reaches `15/15` primary completion at `436.1s` (`-36.5%` wall time vs. Arm A).
+- **Phase 2 `env_memory` offline 94-session replay:** completed in `901.9 ms` with `0` private leaks, `4` strict environment-trap classes, and `10` high-signal candidate drafts.
+- **Live V2 hook latency summary:** `PreToolUse` P95 ~`11 ms`, `SessionStart` P95 ~`97 ms`, and `Stop` P50 ~`132 ms`.

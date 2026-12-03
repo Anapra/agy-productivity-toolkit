@@ -700,11 +700,18 @@ class TestEvalModelsAndHookIsolation(unittest.TestCase):
         self.assertIn("CumMeanms", table)
         self.assertIn("3(1)", table)
 
-        # 3. build_agy_command(..., native=True) omits --model and --disable-slash-commands
-        native_cmd = eval_models.build_agy_command("native", task, "/tmp/ws", native=True)
-        self.assertNotIn("--model", native_cmd)
-        self.assertNotIn("--disable-slash-commands", native_cmd)
-        self.assertIn("--mode", native_cmd)
+        # 3. build_agy_command(..., native=True) keeps strict argv parity with native=False (differs only by --model)
+        for sample_task in (
+            {"id": "t_plan", "category": "repo_investigation", "prompt": "p", "mode": "plan"},
+            {"id": "t_ae", "category": "bigquery_sql", "prompt": "p", "mode": "accept-edits"},
+            {"id": "t_auto", "category": "python_impl", "prompt": "p", "mode": "auto"},
+        ):
+            native_cmd = eval_models.build_agy_command("native", sample_task, "/tmp/ws", use_sandbox=True, native=True)
+            policy_cmd = eval_models.build_agy_command("gemini-4-hydrogen-low", sample_task, "/tmp/ws", use_sandbox=True, native=False)
+            self.assertNotIn("--model", native_cmd)
+            self.assertIn("--disable-slash-commands", native_cmd)
+            idx_m = policy_cmd.index("--model")
+            self.assertEqual(native_cmd, policy_cmd[:idx_m] + policy_cmd[idx_m + 2:])
 
         # 4. Updated holdout regexes accept valid real-world HCL & case/spacing variants
         holdout = {t["id"]: t for t in eval_models.load_tasks(eval_models.HOLDOUT_TASKS_PATH)}
@@ -714,6 +721,95 @@ class TestEvalModelsAndHookIsolation(unittest.TestCase):
         wif_pats = [re.compile(p) for p in holdout["holdout_arch_infra_iam_wif_design"]["required_patterns"]]
         wif_sample = "Use oidc Federation with Short Lived tokens, Least Privilege IAM, and vpc egress controls."
         self.assertTrue(all(p.search(wif_sample) for p in wif_pats))
+
+    def test_17_resolved_model_extraction_summary_and_quota_delta_parser(self):
+        task = {
+            "id": "t_res",
+            "category": "repo_investigation",
+            "prompt": "Check",
+            "mode": "plan",
+            "required_patterns": ["OK"],
+            "forbidden_patterns": [],
+            "max_tool_calls": 4,
+        }
+        ndjson = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-hydrogen-medium"}}),
+            json.dumps({"event": "result", "result": {"response": "OK", "usage": {"input_tokens": 50, "output_tokens": 10}}}),
+        ])
+        m = eval_models._extract_agy_metrics(ndjson)
+        self.assertEqual(m["resolved_model"], "gemini-4-hydrogen-medium")
+
+        rep = eval_models.run_benchmark(
+            models=["native"],
+            tasks=[task],
+            native=True,
+            agy_runner=lambda model, t, ws, to, **kw: (0, ndjson, "", 120.0, False),
+        )
+        rep["native"] = True
+        self.assertEqual(rep["results"][0]["resolved_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(rep["summary"][0]["resolved_models"], {"gemini-4-hydrogen-medium": 1})
+
+        # Routed run propagates resolved_model into attempt_history too
+        pol = {
+            "schema_version": 1,
+            "default_route": {"primary_model": "m1", "fallback_models": [], "max_wall_ms": 5000.0, "max_tool_calls": 4},
+            "category_routes": {},
+        }
+        rep_routed = eval_models.run_benchmark(
+            models=["m1"],
+            tasks=[task],
+            policy=pol,
+            agy_runner=lambda model, t, ws, to, **kw: (0, ndjson, "", 120.0, False),
+        )
+        self.assertEqual(rep_routed["results"][0]["resolved_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(rep_routed["results"][0]["attempt_history"][0]["resolved_model"], "gemini-4-hydrogen-medium")
+
+        # Quota bucket extraction and delta calculation (including window_reset=True)
+        snap_before = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.640236, "reset_time": "2026-12-08T15:55:07Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.714003, "reset_time": "2026-12-02T18:59:08Z"},
+                        ],
+                    }]
+                },
+            },
+        }
+        snap_after = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.624242, "reset_time": "2026-12-08T15:55:07Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.990000, "reset_time": "2026-12-02T23:59:08Z"},
+                        ],
+                    }]
+                },
+            },
+        }
+        b_before = eval_models._extract_quota_buckets(snap_before)
+        b_after = eval_models._extract_quota_buckets(snap_after)
+        deltas = eval_models._compute_quota_deltas(b_before, b_after)
+        self.assertEqual(deltas["gemini-weekly"]["consumed_fraction"], 0.015994)
+        self.assertEqual(deltas["gemini-weekly"]["consumed_pct"], 1.599)
+        self.assertFalse(deltas["gemini-weekly"]["window_reset"])
+        self.assertTrue(deltas["gemini-5h"]["window_reset"])
+        self.assertEqual(deltas["gemini-5h"]["consumed_fraction"], -0.275997)
+
+        rep["quota"] = {"before": snap_before, "after": snap_after, "buckets_before": b_before, "buckets_after": b_after, "deltas": deltas}
+        table = eval_models.format_comparison_table(rep)
+        self.assertIn("Resolved models: gemini-4-hydrogen-medium=1", table)
+        self.assertIn("Quota burn:", table)
+        self.assertIn("gemini-weekly: +1.599% (reset=False)", table)
+        self.assertIn("reset=True", table)
 
 
 if __name__ == "__main__":

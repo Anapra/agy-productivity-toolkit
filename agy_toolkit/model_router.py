@@ -30,7 +30,7 @@ if _REPO_ROOT not in sys.path:
 from agy_toolkit import config  # noqa: E402
 
 DEFAULT_POLICY_PATH = config.get_routing_policy_path()
-DEFAULT_HISTORY_DIR = str(config.get_benchmarks_dir() / "history")
+DEFAULT_HISTORY_DIR = config.get_routing_history_dir()
 BASELINE_REFERENCE_TS = "sample-baseline"
 
 # Only operational/transient runtime failures should convert into fallback escalations;
@@ -96,11 +96,12 @@ def _normalize_route(raw: dict[str, Any], defaults: dict[str, Any] | None = None
     }
 
 
-def load_routing_policy(path: str = DEFAULT_POLICY_PATH) -> dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as f:
+def load_routing_policy(path: str | None = None) -> dict[str, Any]:
+    resolved_path = path if path is not None else config.get_routing_policy_path()
+    with open(resolved_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object in routing policy: {path}")
+        raise ValueError(f"Expected JSON object in routing policy: {resolved_path}")
     default_route = _normalize_route(data.get("default_route") or {})
     raw_cats = data.get("category_routes") or {}
     if not isinstance(raw_cats, dict):
@@ -141,14 +142,15 @@ def evaluate_attempt_escalation(attempt_result: dict[str, Any], route: dict[str,
     exit_code = int(attempt_result.get("exit_code", 0))
     if exit_code != 0:
         return True, f"exit_code_{exit_code}"
-    if attempt_result.get("response_present") is False:
+    final_ok = attempt_result["final_completion"] if "final_completion" in attempt_result else attempt_result.get("completed")
+    validated_pass = attempt_result.get("task_validation_passed") is True and bool(final_ok)
+    if attempt_result.get("response_present") is False and not validated_pass:
         return True, "empty_response"
     if attempt_result.get("task_validation_passed") is False and (
         "verify_output" in attempt_result or "assertion_score" not in attempt_result
     ):
         return True, "validation_failed"
 
-    final_ok = attempt_result["final_completion"] if "final_completion" in attempt_result else attempt_result.get("completed")
     if not bool(final_ok):
         return True, "assertions_failed"
 
@@ -242,6 +244,7 @@ def run_with_fallback(
         hist_entry: dict[str, Any] = {
             "attempt": idx + 1,
             "model": model,
+            "resolved_model": res.get("resolved_model"),
             "completed": bool(res.get("completed", final_comp)),
             "process_success": bool(proc_ok),
             "response_present": resp_present,
@@ -491,15 +494,21 @@ def calibrate_routing_policy(
 
 
 def archive_and_write_policy(
-    policy_path: str,
+    policy_path: str | None,
     new_policy: dict[str, Any],
     *,
     history_dir: str | None = None,
 ) -> str | None:
     """Archive any existing `policy_path` into `history_dir` before writing `new_policy`."""
     archived_path: str | None = None
-    target_abs = os.path.abspath(policy_path)
-    hist_dir = os.path.abspath(history_dir) if history_dir else os.path.join(os.path.dirname(target_abs), "history")
+    runtime_default = os.path.abspath(config.get_runtime_routing_policy_path())
+    target_abs = os.path.abspath(policy_path) if policy_path else runtime_default
+    if history_dir:
+        hist_dir = os.path.abspath(history_dir)
+    elif target_abs == runtime_default:
+        hist_dir = os.path.abspath(config.get_routing_history_dir())
+    else:
+        hist_dir = os.path.join(os.path.dirname(target_abs), "history")
 
     if os.path.exists(target_abs):
         os.makedirs(hist_dir, exist_ok=True)

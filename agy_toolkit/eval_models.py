@@ -493,6 +493,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
     estimated_cost_usd: float | None = None
     text_chunks: list[str] = []
     final_result_text: str | None = None
+    resolved_model: str | None = None
     saw_structured_event = False
 
     def _record_and_classify(tname: str, cid: str | None, *cmd_sources: Any) -> None:
@@ -559,10 +560,28 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
         )
 
     for ev in events:
+        init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else None
+        if ev.get("event") == "init" or init_obj is not None:
+            saw_structured_event = True
+            cand_m = (init_obj or {}).get("model") if isinstance(init_obj, dict) else None
+            if not (isinstance(cand_m, str) and cand_m.strip()):
+                cand_m = ev.get("model")
+            if isinstance(cand_m, str) and cand_m.strip() and resolved_model is None:
+                resolved_model = cand_m.strip()
+            if ev.get("event") == "init" and "step_type" not in ev and "result" not in ev:
+                continue
+
+        top_m = ev.get("model")
+        if isinstance(top_m, str) and top_m.strip() and resolved_model is None:
+            resolved_model = top_m.strip()
+
         # Antigravity CLI v1.5.18 `{"event":"step_update","step_update":{...}}`
         su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else (ev if "step_type" in ev else None)
         if isinstance(su, dict):
             saw_structured_event = True
+            su_m = su.get("model")
+            if isinstance(su_m, str) and su_m.strip() and resolved_model is None:
+                resolved_model = su_m.strip()
             stype = str(su.get("step_type") or "")
             sidx = su.get("step_index")
             sstate = str(su.get("state") or "")
@@ -597,6 +616,9 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
         res_val = ev.get("result")
         if isinstance(res_val, dict):
             saw_structured_event = True
+            res_m = res_val.get("model")
+            if isinstance(res_m, str) and res_m.strip() and resolved_model is None:
+                resolved_model = res_m.strip()
             if isinstance(res_val.get("response"), str):
                 final_result_text = res_val["response"]
             elif isinstance(res_val.get("text"), str):
@@ -687,6 +709,7 @@ def _extract_agy_metrics(stdout_text: str, *, caller_cwd: str | None = None) -> 
 
     return {
         "response_text": response_text,
+        "resolved_model": resolved_model,
         "tool_calls_count": tool_calls_count,
         "readonly_run_command_count": readonly_run_command_count,
         "tool_calls_by_type": {k: v for k, v in by_type.items() if v > 0},
@@ -725,14 +748,15 @@ def build_agy_command(
     ]
     if not native:
         cmd.extend(["--model", model])
-    cmd.extend(["--output-format", "stream-json"])
-    if not native:
-        cmd.append("--disable-slash-commands")
-    cmd.extend(["--add-dir", workspace_dir])
+    cmd.extend([
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--add-dir",
+        workspace_dir,
+    ])
     if mode == "accept-edits":
         cmd.extend(["--mode", "accept-edits"])
-    elif mode == "plan" and native:
-        cmd.extend(["--mode", "plan"])
     elif mode != "plan":
         # Skip no-op --mode auto / --mode plan (ignored when --disable-slash-commands is set)
         cmd.append("--dangerously-skip-permissions")
@@ -983,6 +1007,7 @@ def evaluate_single_attempt(
 
         result: dict[str, Any] = {
             "model": model,
+            "resolved_model": metrics.get("resolved_model"),
             "task_id": task["id"],
             "category": task.get("category", ""),
             "completed": scored["completed"],
@@ -1037,7 +1062,12 @@ def _summarize_rows(rows_by_label: dict[str, list[dict[str, Any]]]) -> list[dict
         cum_tools_sum = 0
         total_attempts = 0
         dead_model_attempts = 0
+        resolved_models: dict[str, int] = {}
         for r in rows:
+            rm = r.get("resolved_model")
+            if isinstance(rm, str) and rm.strip():
+                rm_clean = rm.strip()
+                resolved_models[rm_clean] = resolved_models.get(rm_clean, 0) + 1
             hist = r.get("attempt_history")
             if isinstance(hist, list) and hist:
                 total_attempts += len(hist)
@@ -1095,6 +1125,7 @@ def _summarize_rows(rows_by_label: dict[str, list[dict[str, Any]]]) -> list[dict
             "cum_tool_calls": cum_tools_sum,
             "cum_input_tokens": sum(cum_in_toks) if cum_in_toks else None,
             "cum_output_tokens": sum(cum_out_toks) if cum_out_toks else None,
+            "resolved_models": resolved_models,
         })
     return summary
 
@@ -1168,6 +1199,28 @@ def run_benchmark(
     }
 
 
+def _append_report_footers(lines: list[str], report: dict[str, Any]) -> None:
+    resolved_agg: dict[str, int] = {}
+    for s in report.get("summary") or []:
+        rm_map = s.get("resolved_models")
+        if isinstance(rm_map, dict):
+            for k, v in rm_map.items():
+                resolved_agg[str(k)] = resolved_agg.get(str(k), 0) + int(v)
+    if resolved_agg or report.get("native"):
+        if resolved_agg:
+            items_str = ", ".join(f"{k}={v}" for k, v in sorted(resolved_agg.items(), key=lambda kv: (-kv[1], kv[0])))
+        else:
+            items_str = "none"
+        lines.append(f"Resolved models: {items_str}")
+    quota_deltas = (report.get("quota") or {}).get("deltas")
+    if isinstance(quota_deltas, dict) and quota_deltas:
+        parts = [
+            f"{bid}: {d['consumed_pct']:+.3f}% (reset={d['window_reset']})"
+            for bid, d in sorted(quota_deltas.items())
+        ]
+        lines.append(f"Quota burn: {', '.join(parts)}")
+
+
 def format_comparison_table(report: dict[str, Any]) -> str:
     mode = "DRY-RUN" if report.get("dry_run") else "LIVE"
     if report.get("routed"):
@@ -1191,6 +1244,7 @@ def format_comparison_table(report: dict[str, Any]) -> str:
                 f"{s['model'][:26]:26s} | {prim_str:7s} | {resc_str:7s} | {done_str:7s} | {s['avg_assertion_score']:6.3f} | {valid_str:7s} | "
                 f"{s['avg_tool_calls']:8.2f} | {s['p50_wall_ms']:8.2f} | {cum_mean:9.2f} | {att_str:9s} | {in_tok}/{out_tok}"
             )
+        _append_report_footers(lines, report)
         return "\n".join(lines)
 
     lines = [
@@ -1208,6 +1262,7 @@ def format_comparison_table(report: dict[str, Any]) -> str:
             f"{s['model'][:26]:26s} | {done_str:7s} | {s['avg_assertion_score']:6.3f} | {valid_str:7s} | "
             f"{s['avg_tool_calls']:8.2f} | {s['p50_wall_ms']:8.2f} | {s['mean_wall_ms']:8.2f} | {in_tok}/{out_tok}"
         )
+    _append_report_footers(lines, report)
     return "\n".join(lines)
 
 
@@ -1301,6 +1356,65 @@ def resolve_tasks_path(tasks_file: str | None, suite: str | None) -> str:
     return str(config.get_benchmarks_dir() / "tasks_v2.json")
 
 
+def _extract_quota_buckets(snapshot: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Extract normalized quota buckets from an `agy usage --json` snapshot."""
+    if not isinstance(snapshot, dict):
+        return {}
+    cmd_obj = snapshot.get("command")
+    if not isinstance(cmd_obj, dict):
+        return {}
+    data_obj = cmd_obj.get("data")
+    if not isinstance(data_obj, dict):
+        return {}
+    groups = data_obj.get("groups")
+    if not isinstance(groups, list):
+        return {}
+
+    buckets_out: dict[str, dict[str, Any]] = {}
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        raw_buckets = grp.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            bid = str(b.get("id") or "").strip()
+            rem = b.get("remaining_fraction")
+            if not bid or not isinstance(rem, (int, float)):
+                continue
+            buckets_out[bid] = {
+                "remaining_fraction": float(rem),
+                "reset_time": str(b.get("reset_time") or ""),
+                "window": str(b.get("window") or ""),
+            }
+    return buckets_out
+
+
+def _compute_quota_deltas(
+    buckets_before: dict[str, dict[str, Any]],
+    buckets_after: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute per-bucket quota burn deltas between before/after bucket dicts."""
+    deltas: dict[str, dict[str, Any]] = {}
+    for bid, b_before in buckets_before.items():
+        if bid not in buckets_after:
+            continue
+        b_after = buckets_after[bid]
+        rem_before = float(b_before["remaining_fraction"])
+        rem_after = float(b_after["remaining_fraction"])
+        diff = rem_before - rem_after
+        rt_before = str(b_before.get("reset_time") or "")
+        rt_after = str(b_after.get("reset_time") or "")
+        deltas[bid] = {
+            "consumed_fraction": round(diff, 6),
+            "consumed_pct": round(diff * 100.0, 3),
+            "window_reset": bool(rt_before and rt_after and rt_before != rt_after),
+        }
+    return deltas
+
+
 def _capture_quota_snapshot() -> dict[str, Any] | None:
     """Capture non-LLM account quota usage via `agy usage --json`."""
     try:
@@ -1359,7 +1473,13 @@ def main() -> None:
     parser.add_argument("--native", action="store_true", help="Run agy without pinning --model or --disable-slash-commands")
     parser.add_argument("--track-quota", action="store_true", help="Record `agy usage --json` before and after benchmark execution")
     parser.add_argument("--policy", default=None, help=f"Optional routing policy JSON (e.g. {DEFAULT_POLICY_PATH})")
-    parser.add_argument("--calibrate-policy", default=None, help="Write empirically calibrated routing_policy JSON to this path")
+    parser.add_argument(
+        "--calibrate-policy",
+        nargs="?",
+        const="__RUNTIME_DEFAULT__",
+        default=None,
+        help="Write empirically calibrated routing_policy JSON to this path (defaults to runtime CLI home)",
+    )
     parser.add_argument("--from-report", default=None, help="Existing report JSON to calibrate from without re-running tasks")
     parser.add_argument("--capability-cache", default=None, help=f"Capability cache JSON path for available_models filtering (default: {CAPABILITY_CACHE_PATH})")
     parser.add_argument("--include-below-threshold", action="store_true", help="Include <0.80 threshold models as fallbacks during calibration")
@@ -1404,9 +1524,18 @@ def main() -> None:
         if args.native:
             report["native"] = True
         if args.track_quota:
-            report["quota"] = {"before": quota_before, "after": _capture_quota_snapshot()}
+            quota_after = _capture_quota_snapshot()
+            buckets_before = _extract_quota_buckets(quota_before)
+            buckets_after = _extract_quota_buckets(quota_after)
+            report["quota"] = {
+                "before": quota_before,
+                "after": quota_after,
+                "buckets_before": buckets_before,
+                "buckets_after": buckets_after,
+                "deltas": _compute_quota_deltas(buckets_before, buckets_after),
+            }
 
-    if args.calibrate_policy:
+    if args.calibrate_policy is not None:
         base_pol = load_routing_policy(args.policy) if args.policy else None
         avail_models = _resolve_calibration_available_models(
             report,
@@ -1419,7 +1548,8 @@ def main() -> None:
             available_models=avail_models,
             include_below_threshold=args.include_below_threshold,
         )
-        archive_and_write_policy(args.calibrate_policy, cal)
+        cal_target = None if args.calibrate_policy == "__RUNTIME_DEFAULT__" else args.calibrate_policy
+        archive_and_write_policy(cal_target, cal)
 
     if args.output:
         report = write_report(args.output, report, append=args.append_report, deduplicate=not args.no_deduplicate)

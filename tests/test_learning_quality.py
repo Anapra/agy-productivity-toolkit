@@ -447,6 +447,32 @@ class TestStage4LearningQuality(unittest.TestCase):
             self.assertEqual(rep["measurable_rules"], 1)
             self.assertEqual(rep["repeat_correction_rate"], 1.0)
 
+    def test_9_env_procedures_reported_with_pre_post_hit_counters(self):
+        from agy_toolkit import env_memory  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+            mod_steps = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 run.py"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nModuleNotFoundError: No module named 'yaml'"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": ".venv/bin/python run.py"}}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+            ]
+            env_memory.process_transcript_steps(ws, mod_steps, conversation_id="c1", root_dir=tmp)
+            env_memory.process_transcript_steps(ws, mod_steps, conversation_id="c2", root_dir=tmp)
+            staging = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            items = promote_candidate.load_candidates(staging)
+            self.assertTrue(promote_candidate.promote(ws, items, [1], staging))
+            env_memory.process_transcript_steps(ws, mod_steps, conversation_id="c3", root_dir=tmp)
+
+            rep = learning_quality_report.evaluate_workspace_quality(ws, db_path=os.path.join(tmp, "missing.db"), brain_dir=tmp)
+            self.assertIn("env_procedures", rep)
+            self.assertEqual(rep["env_procedures"]["promoted"], 1)
+            self.assertEqual(rep["env_procedures"]["pre_promotion_hits"], 2)
+            self.assertEqual(rep["env_procedures"]["post_promotion_hits"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

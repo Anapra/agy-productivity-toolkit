@@ -111,6 +111,36 @@ class TestAutoApproveHardening(unittest.TestCase):
         self.assertEqual(self._eval("pytest"), "ask")
         self.assertEqual(self._eval("pytest tests/"), "ask")
 
+    def test_canonical_module_and_console_script_auto_approve_gating(self):
+        venv_py = os.path.expanduser("~/.local/share/agy-toolkit/venv/bin/python")
+        venv_bin = os.path.expanduser("~/.local/share/agy-toolkit/venv/bin")
+        # Allowed read-only canonical module invocations (python3 and canonical venv python)
+        self.assertEqual(self._eval("python3 -m agy_toolkit.promote_candidate --workspace /workspace-root/workspace-alpha --list"), "allow")
+        self.assertEqual(self._eval(f"{venv_py} -m agy_toolkit.promote_candidate --all-workspaces"), "allow")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.hook_latency_report --json"), "allow")
+        self.assertEqual(self._eval(f"{venv_py} -m agy_toolkit.learning_quality_report --all-workspaces --json"), "allow")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.efficiency_advisor --dry-run --json"), "allow")
+
+        # Allowed read-only packaged console entrypoints
+        self.assertEqual(self._eval("agy-promote --list"), "allow")
+        self.assertEqual(self._eval(f"{venv_bin}/agy-latency --json"), "allow")
+        self.assertEqual(self._eval("agy-quality-report --json"), "allow")
+        self.assertEqual(self._eval("agy-advisor --dry-run"), "allow")
+
+        # Mutating flags, unsafe invocations, secrets, and personal quarantine MUST remain gated
+        self.assertEqual(self._eval("python3 -m agy_toolkit.promote_candidate --promote 1"), "ask")
+        self.assertEqual(self._eval("agy-promote --retire R-001 --reason obsolete"), "ask")
+        self.assertEqual(self._eval("agy-promote --reject 1 --reason false_positive"), "ask")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.efficiency_advisor --dry-run --sync-capabilities"), "ask")
+        self.assertEqual(self._eval("agy-advisor --sync-capabilities"), "ask")
+        self.assertEqual(self._eval("python3 -c \"print(1)\""), "ask")
+        self.assertEqual(self._eval("agy-promote --list && ls"), "ask")
+        self.assertEqual(self._eval("python3 -m agy_toolkit.hook_latency_report --path .env"), "force_ask")
+        self.assertEqual(
+            self._eval("python3 -m agy_toolkit.promote_candidate --workspace /workspace-root/private-workspace --list"),
+            "force_ask",
+        )
+
     def test_safe_read_only_commands_still_allowed(self):
         self.assertEqual(self._eval("git status"), "allow")
         self.assertEqual(self._eval("git log -n 5"), "allow")
@@ -446,13 +476,27 @@ class TestQuarantineAndPerWorkspaceIndex(unittest.TestCase):
 
 
 class TestSubprocessHookContract(unittest.TestCase):
+    def setUp(self):
+        self._tel_tmp = tempfile.TemporaryDirectory()
+        self._telemetry_path = os.path.join(self._tel_tmp.name, "hooks.jsonl")
+        self._cli_home = os.path.join(self._tel_tmp.name, "cli_home")
+
+    def tearDown(self):
+        self._tel_tmp.cleanup()
+
     def _run_hook(self, script, stdin_text, cwd=None):
+        env = {
+            **os.environ,
+            "AGENT_TELEMETRY_PATH": self._telemetry_path,
+            "AGY_CLI_HOME": self._cli_home,
+        }
         return subprocess.run(
             [sys.executable, script],
             input=stdin_text,
             capture_output=True,
             text=True,
             cwd=cwd,
+            env=env,
         )
 
     def test_auto_approve_subprocess_contract(self):
@@ -499,6 +543,10 @@ class TestSubprocessHookContract(unittest.TestCase):
             cands = promote_candidate.load_candidates(os.path.join(ws, ".agents", "staging", "candidates.jsonl"))
             self.assertEqual(len(cands), 1)
             self.assertEqual(cands[0]["raw"], "still uses 3113")
+            self.assertTrue(os.path.exists(self._telemetry_path))
+            with open(self._telemetry_path, "r", encoding="utf-8") as tf:
+                tel_lines = [json.loads(line) for line in tf if line.strip()]
+            self.assertTrue(any(ev.get("hook") == "Stop" for ev in tel_lines))
 
     def test_private_dir_content_filter_stop_budget_promoted_tip_dedup_and_unittest_gate(self):
         # 1. python3 -m unittest remains gated behind "ask"
@@ -562,6 +610,43 @@ class TestSubprocessHookContract(unittest.TestCase):
             self.assertEqual(len(after), 1)
             self.assertEqual(after[0]["promoted_rule_id"], "R-001")
             self.assertEqual(miner_core.append_deduped_candidates(ws, [dup_tip]), 0)
+
+    def test_stop_hook_stages_env_procedure_within_budget_and_quarantines_private(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-stop")
+            priv = os.path.join(root, "private-ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+            os.makedirs(priv, exist_ok=True)
+
+            # Session 1 via Stop
+            tp1 = os.path.join(tmp, "s1.jsonl")
+            _s1 = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 s1.py"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nModuleNotFoundError: No module named 'httpx'"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": ".venv/bin/python s1.py"}}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+            ]
+            with open(tp1, "w", encoding="utf-8") as f:
+                for row in _s1:
+                    f.write(json.dumps(row) + "\n")
+
+            tp2 = os.path.join(tmp, "s2.jsonl")
+            with open(tp2, "w", encoding="utf-8") as f:
+                for row in _s1:
+                    f.write(json.dumps(row) + "\n")
+
+            with mock.patch.object(miner_core, "PERSONAL_DIR", priv), \
+                 mock.patch.object(miner_core, "ROOT_DIR", root):
+                t0 = time.perf_counter()
+                miner_core.run_stop_mine_with_stats({"cwd": ws, "transcriptPath": tp1, "conversationId": "stop-s1"}, workspace_override=ws)
+                staged_cnt, _ = miner_core.run_stop_mine_with_stats({"cwd": ws, "transcriptPath": tp2, "conversationId": "stop-s2"}, workspace_override=ws)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(staged_cnt, 1)
+                self.assertLess(elapsed_ms, 200.0)
 
 
 if __name__ == "__main__":
