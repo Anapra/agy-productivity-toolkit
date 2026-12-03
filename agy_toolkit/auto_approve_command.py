@@ -25,6 +25,7 @@ if _REPO_ROOT not in sys.path:
 
 from agy_toolkit import config  # noqa: E402
 from agy_toolkit.hook_telemetry import emit_hook_event, ms_since  # noqa: E402
+from agy_toolkit.objective_guard import evaluate_objective_scope, load_objective_contract  # noqa: E402
 
 PERSONAL_DIR = os.path.realpath(config.get_private_dir())
 ROOT_DIR = os.path.realpath(config.get_workspace_root())
@@ -678,10 +679,25 @@ def main():
         else:
             command = ""
 
-        if tool_name == "run_command":
-            decision_dict, rule_id = evaluate_command_with_rule(command, payload)
+        contract_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
+        contract, contract_err = load_objective_contract(contract_path)
+        if contract_err:
+            decision_dict = {"decision": "deny", "reason": contract_err}
+            rule_id = "deny_malformed_contract"
         else:
-            rule_id = "default_ask"
+            guard_decision = evaluate_objective_scope(
+                tool_call if isinstance(tool_call, dict) else {},
+                ws_for_log,
+                contract,
+                private_dir=PERSONAL_DIR,
+            )
+            if guard_decision is not None:
+                decision_dict = guard_decision
+                rule_id = "objective_scope_allow" if guard_decision.get("decision") == "allow" else "deny_objective_scope"
+            elif tool_name == "run_command":
+                decision_dict, rule_id = evaluate_command_with_rule(command, payload)
+            else:
+                rule_id = "default_ask"
 
         print(json.dumps(decision_dict))
     except Exception as exc:
