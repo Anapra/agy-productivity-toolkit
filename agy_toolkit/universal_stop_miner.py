@@ -69,55 +69,36 @@ def main():
         stop_out = {"decision": "stop"}
         contract_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
         if contract_path:
-            from agy_toolkit.objective_guard import load_objective_contract
-            from agy_toolkit.objective_supervisor import (
-                ObservationStore,
-                evaluate_objective_progress,
-                to_stop_hook_response,
-            )
-
-            contract, contract_err = load_objective_contract(contract_path)
-            if contract and not contract_err:
-                obj_id = str(contract.get("objective_id", "default"))
-                sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
-                store = ObservationStore(stats["workspace"])
-                obs = store.load(objective_id=obj_id, session_id=sess_id)
-                trusted_evidence = []
-                tp_path = str(payload.get("transcriptPath", "") or "").strip()
-                if tp_path and os.path.exists(tp_path):
-                    try:
-                        with open(tp_path, "r", encoding="utf-8") as tfh:
-                            for tline in tfh:
-                                tline = tline.strip()
-                                if not tline:
-                                    continue
-                                row = json.loads(tline)
-                                if (
-                                    isinstance(row, dict)
-                                    and row.get("tool_name") == "run_command"
-                                    and row.get("command")
-                                    and row.get("exit_code") is not None
-                                ):
-                                    trusted_evidence.append({
-                                        "source": "host_transcript",
-                                        "trusted_host_verified": True,
-                                        "tool_name": "run_command",
-                                        "outcome": "succeeded" if row.get("exit_code") == 0 else "failed",
-                                        "command": str(row.get("command")),
-                                        "exit_code": int(row.get("exit_code")),
-                                    })
-                    except Exception:
-                        trusted_evidence = []
-                sup_decision = evaluate_objective_progress(
-                    obs,
-                    contract,
-                    workspace=stats["workspace"],
-                    session_id=sess_id,
-                    store=store,
-                    trusted_evidence=trusted_evidence,
+            try:
+                from agy_toolkit.objective_guard import load_objective_contract
+                from agy_toolkit.objective_supervisor import (
+                    ObservationStore,
+                    evaluate_objective_progress,
+                    to_stop_hook_response,
                 )
-                sup_resp = to_stop_hook_response(sup_decision)
-                stop_out = sup_resp if sup_resp.get("decision") == "continue" else {}
+
+                contract, contract_err = load_objective_contract(contract_path)
+                if contract and not contract_err:
+                    obj_id = str(contract.get("objective_id", "default"))
+                    sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
+                    store = ObservationStore(stats["workspace"])
+                    obs = store.load(objective_id=obj_id, session_id=sess_id)
+                    tp_path = str(payload.get("transcriptPath", "") or "").strip()
+                    cp_path = str(store.auth_dir / f"tp_cp_{obj_id}_{sess_id}.json")
+                    trusted_evidence = extract_trusted_evidence_from_transcript(tp_path, checkpoint_path=cp_path)
+                    sup_decision = evaluate_objective_progress(
+                        obs,
+                        contract,
+                        workspace=stats["workspace"],
+                        session_id=sess_id,
+                        store=store,
+                        trusted_evidence=trusted_evidence,
+                    )
+                    sup_resp = to_stop_hook_response(sup_decision)
+                    stop_out = sup_resp if sup_resp.get("decision") == "continue" else {}
+            except Exception as sup_exc:
+                err = sup_exc
+                stop_out = {"decision": "stop"}
         print(json.dumps(stop_out))
     except Exception as exc:
         ok = False
@@ -140,6 +121,101 @@ def main():
                 "excerpt_redacted_count": stats.get("excerpt_redacted_count", 0),
             },
         )
+
+
+def extract_trusted_evidence_from_transcript(
+    tp_path: str,
+    allowed_root: str | None = None,
+    checkpoint_path: str | None = None,
+    stats_out: dict | None = None,
+) -> list[dict]:
+    """Parse host-generated Antigravity transcript records incrementally into trusted supervisor evidence."""
+    if stats_out is not None:
+        stats_out["records_read"] = 0
+    tp_str = str(tp_path or "").strip()
+    if not tp_str or not os.path.exists(tp_str):
+        return []
+    root = allowed_root or os.environ.get("AGY_CLI_HOME", "").strip() or os.path.expanduser("~/.gemini/antigravity-cli")
+    root_real = os.path.realpath(root)
+    tp_real = os.path.realpath(tp_str)
+    if tp_real != root_real and not tp_real.startswith(root_real + os.sep):
+        return []
+
+    from agy_toolkit.env_memory import _EXIT_CODE_RE, _pair_invocations_with_results
+
+    offset = 0
+    cached_evidence: list[dict] = []
+    if checkpoint_path and os.path.exists(checkpoint_path):
+        try:
+            with open(checkpoint_path, "r", encoding="utf-8") as cp_fh:
+                cp = json.load(cp_fh)
+            if isinstance(cp, dict) and cp.get("tp_real") == tp_real:
+                offset = int(cp.get("offset", 0))
+                if isinstance(cp.get("evidence"), list):
+                    cached_evidence = cp["evidence"]
+        except Exception:
+            offset = 0
+            cached_evidence = []
+
+    try:
+        file_size = os.path.getsize(tp_real)
+    except OSError:
+        return []
+
+    if file_size < offset:
+        # Truncated transcript: reset safely
+        offset = 0
+        cached_evidence = []
+    elif file_size == offset:
+        return cached_evidence
+
+    steps: list[dict] = []
+    new_offset = offset
+    try:
+        with open(tp_real, "r", encoding="utf-8") as tfh:
+            tfh.seek(offset)
+            for tline in tfh:
+                tline_s = tline.strip()
+                if not tline_s:
+                    continue
+                if stats_out is not None:
+                    stats_out["records_read"] += 1
+                try:
+                    row = json.loads(tline_s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict) and row.get("type"):
+                    steps.append(row)
+            new_offset = tfh.tell()
+    except Exception:
+        return cached_evidence
+
+    new_evidence: list[dict] = []
+    for inv, res_step in _pair_invocations_with_results(steps):
+        if inv.get("tool_name") != "run_command" or not inv.get("command"):
+            continue
+        m_code = _EXIT_CODE_RE.search(str(res_step.get("content") or ""))
+        if not m_code:
+            continue
+        code = int(m_code.group(1))
+        new_evidence.append({
+            "source": "host_transcript",
+            "trusted_host_verified": True,
+            "tool_name": "run_command",
+            "outcome": "succeeded" if code == 0 else "failed",
+            "command": str(inv["command"]),
+            "exit_code": code,
+        })
+
+    combined = cached_evidence + new_evidence
+    if checkpoint_path:
+        try:
+            os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+            with open(checkpoint_path, "w", encoding="utf-8") as cfh:
+                json.dump({"tp_real": tp_real, "offset": new_offset, "evidence": combined}, cfh)
+        except Exception:
+            pass
+    return combined
 
 
 if __name__ == "__main__":

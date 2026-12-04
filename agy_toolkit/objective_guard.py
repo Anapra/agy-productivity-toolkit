@@ -30,7 +30,7 @@ def load_objective_contract(contract_path: str | None) -> tuple[dict[str, Any] |
         return None, None
     path = os.path.expanduser(str(contract_path).strip())
     if not os.path.exists(path):
-        return None, None
+        return None, f"Objective contract not found: {path}"
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -40,8 +40,11 @@ def load_objective_contract(contract_path: str | None) -> tuple[dict[str, Any] |
     if not isinstance(data, dict):
         return None, "Malformed objective contract: root must be a JSON object"
     permitted = data.get("permitted_targets")
-    if not isinstance(permitted, list) or not all(isinstance(p, str) and p.strip() for p in permitted):
+    if not isinstance(permitted, list) or not permitted or not all(isinstance(p, str) and p.strip() for p in permitted):
         return None, "Malformed objective contract: permitted_targets must be a non-empty list of strings"
+    expires_at = data.get("expires_at")
+    if expires_at is not None and (isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))):
+        return None, "Malformed objective contract: expires_at must be a number"
     return data, None
 
 
@@ -59,7 +62,19 @@ def _is_secret_path(target_real: str) -> bool:
 
 def _is_supervisor_state_path(target_real: str, cwd: str) -> bool:
     sup_dir = os.path.realpath(os.path.join(os.path.realpath(cwd), ".agy", "supervisor"))
-    return target_real == sup_dir or target_real.startswith(sup_dir + os.sep)
+    if target_real == sup_dir or target_real.startswith(sup_dir + os.sep):
+        return True
+    ext_sup = os.environ.get("AGY_SUPERVISOR_STATE_DIR", "").strip()
+    if ext_sup:
+        ext_real = os.path.realpath(ext_sup)
+        if target_real == ext_real or target_real.startswith(ext_real + os.sep):
+            return True
+    contract_env = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
+    if contract_env:
+        contract_real = os.path.realpath(contract_env)
+        if target_real == contract_real:
+            return True
+    return False
 
 
 def _is_in_dir(target_real: str, directory: str) -> bool:
@@ -67,37 +82,103 @@ def _is_in_dir(target_real: str, directory: str) -> bool:
     return target_real == dir_real or target_real.startswith(dir_real + os.sep)
 
 
+_WRITE_TOOL_NAMES = {
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+}
+
+
 def _extract_write_tool_paths(args: dict[str, Any]) -> list[str] | None:
     if "Paths" in args:
         paths = args.get("Paths")
         if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
             return None
-        return paths
-    raw_path = args.get("Path")
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        return None
-    return [raw_path.strip()]
+        return [p.strip() for p in paths]
+    for key in ("Path", "TargetFile", "AbsolutePath", "file_path", "path"):
+        raw_path = args.get(key)
+        if isinstance(raw_path, str) and raw_path.strip():
+            return [raw_path.strip()]
+    return None
 
 
 def _extract_command_write_targets(command: str) -> list[str]:
     targets: list[str] = []
-    for m in re.finditer(r"(?:>>?)\s*(\S+)", command):
-        t = m.group(1)
-        if t != "/dev/null":
-            targets.append(t)
     try:
-        tokens = shlex.split(command, posix=True)
+        lexer = shlex.shlex(command, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError:
+        # Fallback for unclosed quotes: conservative regex
+        for m in re.finditer(r"(?:>>?)\s*(\S+)", command):
+            t = m.group(1).strip("\"'")
+            if t and t != "/dev/null" and not t.startswith("&"):
+                targets.append(t)
         return targets
+
     if not tokens:
         return targets
-    cmd = os.path.basename(tokens[0])
-    if cmd in _WRITE_CMDS:
-        non_flags = [t for t in tokens[1:] if not t.startswith("-")]
-        if cmd in ("cp", "mv", "install", "ln") and len(non_flags) >= 2:
-            targets.append(non_flags[-1])
+
+    # Split into segments on |, &&, ||, ;
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in ("|", "&&", "||", ";"):
+            if cur:
+                segments.append(cur)
+                cur = []
         else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+
+    _REDIR_OPS = {">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>"}
+    _WRITE_CMDS_ALL = {"tee", "touch", "mkdir", "rm", "rmdir", "truncate"}
+    _WRITE_CMDS_LAST = {"cp", "mv", "install", "ln"}
+
+    for seg in segments:
+        clean_seg: list[str] = []
+        i = 0
+        while i < len(seg):
+            tok = seg[i]
+            if tok in _REDIR_OPS:
+                if i + 1 < len(seg):
+                    t = seg[i + 1]
+                    if t != "/dev/null" and not t.startswith("&"):
+                        targets.append(t)
+                    i += 2
+                    continue
+            elif tok.startswith((">", ">>", "1>", "2>", "&>")) and not re.match(r"^[0-9&]*>&[0-9]+$", tok):
+                t = re.sub(r"^[0-9&]*>>?", "", tok)
+                if t and t != "/dev/null" and not t.startswith("&"):
+                    targets.append(t)
+                i += 1
+                continue
+            elif re.match(r"^[0-9&]*>&[0-9]+$", tok):
+                i += 1
+                continue
+            clean_seg.append(tok)
+            i += 1
+
+        while clean_seg and os.path.basename(clean_seg[0]) in ("sudo", "env", "command"):
+            clean_seg = clean_seg[1:]
+        if not clean_seg:
+            continue
+
+        cmd = os.path.basename(clean_seg[0])
+        non_flags = [t for t in clean_seg[1:] if not t.startswith("-")]
+        if cmd in _WRITE_CMDS_ALL:
             targets.extend(non_flags)
+        elif cmd in _WRITE_CMDS_LAST and len(non_flags) >= 2:
+            targets.append(non_flags[-1])
+        elif cmd == "sed":
+            has_inplace = any(t == "-i" or t.startswith("-i") or t == "--in-place" for t in clean_seg[1:])
+            if has_inplace and len(non_flags) >= 2:
+                targets.append(non_flags[-1])
+
     return targets
 
 
@@ -130,7 +211,7 @@ def evaluate_objective_scope(
 
     permitted = contract.get("permitted_targets", [])
 
-    if name in ("write_file", "edit_file"):
+    if name in _WRITE_TOOL_NAMES:
         raw_paths = _extract_write_tool_paths(args)
         if not raw_paths:
             return {"decision": "deny", "reason": f"Ambiguous or missing target path for {name}"}

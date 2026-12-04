@@ -262,6 +262,20 @@ def has_always_on_frontmatter(workspace_dir: str) -> bool:
         return False
 
 
+def _is_session_start_command(cmd: str) -> bool:
+    import shlex
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+    for i, tok in enumerate(tokens):
+        if os.path.basename(tok) == "universal_session_start.py":
+            return True
+        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "agy_toolkit.universal_session_start":
+            return True
+    return False
+
+
 def has_session_start_hook(workspace_dir: str) -> bool:
     candidate_paths = [
         os.path.join(os.path.realpath(workspace_dir), ".agents", "hooks.json"),
@@ -276,8 +290,13 @@ def has_session_start_hook(workspace_dir: str) -> bool:
             for group in data.values():
                 if isinstance(group, dict) and "SessionStart" in group:
                     for entry in group["SessionStart"]:
-                        if "universal_session_start.py" in str(entry.get("command", "")):
+                        if not isinstance(entry, dict):
+                            continue
+                        if _is_session_start_command(str(entry.get("command", ""))):
                             return True
+                        for sub in entry.get("hooks", []) if isinstance(entry.get("hooks"), list) else []:
+                            if isinstance(sub, dict) and _is_session_start_command(str(sub.get("command", ""))):
+                                return True
         except Exception:
             pass
     return False

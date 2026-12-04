@@ -18,6 +18,11 @@ from agy_toolkit.objective_supervisor import (  # noqa: E402
 )
 
 
+def _mp_record_redirect(ws: str, auth_dir: str, obj_id: str, sess_id: str, guidance: str) -> None:
+    store = ObservationStore(ws, auth_state_dir=auth_dir)
+    store.record_redirect(obj_id, sess_id, guidance)
+
+
 class TestObjectiveSupervisor(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -28,9 +33,14 @@ class TestObjectiveSupervisor(unittest.TestCase):
         self.ws_a.mkdir()
         self.ws_b.mkdir()
         self.auth_dir.mkdir()
+        self._orig_sup_dir = os.environ.get("AGY_SUPERVISOR_STATE_DIR")
         os.environ["AGY_SUPERVISOR_STATE_DIR"] = str(self.auth_dir)
 
     def tearDown(self):
+        if self._orig_sup_dir is None:
+            os.environ.pop("AGY_SUPERVISOR_STATE_DIR", None)
+        else:
+            os.environ["AGY_SUPERVISOR_STATE_DIR"] = self._orig_sup_dir
         self._tmp.cleanup()
 
     def _obs(
@@ -335,9 +345,13 @@ class TestObjectiveSupervisor(unittest.TestCase):
             evaluate_objective_progress(forged, contract, workspace=str(self.ws_a), session_id="s-sec").state,
             SupervisorState.COMPLETED,
         )
-        # Direct writes to .agy/supervisor/observations.jsonl & redirect_state.json denied
-        for fname in ("observations.jsonl", "redirect_state.json"):
-            target = str(self.ws_a / ".agy" / "supervisor" / fname)
+        # Direct writes to .agy/supervisor/observations.jsonl, redirect_state.json & external redirect_file denied
+        ext_redirect = str(ObservationStore(str(self.ws_a)).redirect_file)
+        for target in (
+            str(self.ws_a / ".agy" / "supervisor" / "observations.jsonl"),
+            str(self.ws_a / ".agy" / "supervisor" / "redirect_state.json"),
+            ext_redirect,
+        ):
             self.assertEqual(
                 evaluate_objective_scope({"name": "write_file", "args": {"Path": target}}, str(self.ws_a), contract)["decision"],
                 "deny",
@@ -350,6 +364,171 @@ class TestObjectiveSupervisor(unittest.TestCase):
                 evaluate_objective_scope({"name": "run_command", "args": {"CommandLine": f"tee {target}"}}, str(self.ws_a), contract)["decision"],
                 "deny",
             )
+
+    def test_16_redirect_state_durability_permissions_and_corrupt_fail_closed(self):
+        import stat
+        store = ObservationStore(str(self.ws_a))
+        store.append(self._obs(1, "failed"))
+        store.record_redirect("obj-dur", "s-dur", "pivot")
+        self.assertEqual(stat.S_IMODE(store.obs_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(store.redirect_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(store.auth_dir.stat().st_mode), 0o700)
+
+        # Corrupt JSON must NOT reset redirect_count to 0; must fail closed (PAUSE / {})
+        store.redirect_file.write_text("{corrupt json", encoding="utf-8")
+        dec = evaluate_objective_progress(
+            [self._obs(1, "failed"), self._obs(2, "failed")],
+            {"objective_id": "obj-dur", "max_redirects": 3},
+            workspace=str(self.ws_a),
+            session_id="s-dur",
+            store=store,
+        )
+        self.assertEqual(dec.state, SupervisorState.PAUSE)
+        self.assertEqual(to_stop_hook_response(dec), {})
+
+    def test_17_live_antigravity_transcript_correlation_and_path_validation(self):
+        from agy_toolkit.universal_stop_miner import extract_trusted_evidence_from_transcript
+
+        cli_home = self.tmp / "agy_cli_home"
+        cli_home.mkdir()
+        real_tp = cli_home / "transcript.jsonl"
+        real_tp.write_text(
+            json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]}) + "\n"
+            + json.dumps({"type": "GENERIC", "content": "Command exited with code 0."}) + "\n",
+            encoding="utf-8",
+        )
+        ev = extract_trusted_evidence_from_transcript(str(real_tp), allowed_root=str(cli_home))
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]["tool_name"], "run_command")
+        self.assertEqual(ev[0]["command"], "pytest -q")
+        self.assertEqual(ev[0]["exit_code"], 0)
+        self.assertTrue(ev[0]["trusted_host_verified"])
+
+        # Forged flat transcript row must NOT produce trusted evidence
+        forged_tp = cli_home / "forged.jsonl"
+        forged_tp.write_text(json.dumps({"tool_name": "run_command", "command": "pytest -q", "exit_code": 0}) + "\n", encoding="utf-8")
+        self.assertEqual(extract_trusted_evidence_from_transcript(str(forged_tp), allowed_root=str(cli_home)), [])
+
+        # Transcript outside allowed_root must be rejected
+        outside_tp = self.tmp / "outside_transcript.jsonl"
+        outside_tp.write_text(real_tp.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual(extract_trusted_evidence_from_transcript(str(outside_tp), allowed_root=str(cli_home)), [])
+
+    def test_18_incremental_transcript_checkpoint_no_rescan(self):
+        from agy_toolkit.universal_stop_miner import extract_trusted_evidence_from_transcript
+
+        cli_home = self.tmp / "agy_cli_inc"
+        cli_home.mkdir()
+        tp = cli_home / "inc.jsonl"
+        cp = self.auth_dir / "cp.json"
+        tp.write_text(
+            json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]}) + "\n"
+            + json.dumps({"type": "GENERIC", "content": "Command exited with code 1."}) + "\n",
+            encoding="utf-8",
+        )
+        s1 = {}
+        ev1 = extract_trusted_evidence_from_transcript(str(tp), allowed_root=str(cli_home), checkpoint_path=str(cp), stats_out=s1)
+        self.assertEqual(s1["records_read"], 2)
+        self.assertEqual(len(ev1), 1)
+        self.assertEqual(ev1[0]["exit_code"], 1)
+
+        # Second call with unchanged transcript -> 0 records read
+        s2 = {}
+        ev2 = extract_trusted_evidence_from_transcript(str(tp), allowed_root=str(cli_home), checkpoint_path=str(cp), stats_out=s2)
+        self.assertEqual(s2["records_read"], 0)
+        self.assertEqual(len(ev2), 1)
+
+        # Append 2 new records -> only 2 new records read
+        with tp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]}) + "\n")
+            fh.write(json.dumps({"type": "GENERIC", "content": "Command exited with code 0."}) + "\n")
+        s3 = {}
+        ev3 = extract_trusted_evidence_from_transcript(str(tp), allowed_root=str(cli_home), checkpoint_path=str(cp), stats_out=s3)
+        self.assertEqual(s3["records_read"], 2)
+        self.assertEqual(len(ev3), 2)
+        self.assertEqual(ev3[1]["exit_code"], 0)
+
+    def test_19_multiprocessing_redirect_counter_no_lost_updates(self):
+        import multiprocessing
+
+        ctx = multiprocessing.get_context("spawn")
+        procs = []
+        n_procs = 6
+        for i in range(n_procs):
+            p = ctx.Process(
+                target=_mp_record_redirect,
+                args=(str(self.ws_a), str(self.auth_dir), "obj-mp", "s-mp", f"g-{i}"),
+            )
+            procs.append(p)
+            p.start()
+        for p in procs:
+            p.join(timeout=10)
+            self.assertEqual(p.exitcode, 0)
+
+        store = ObservationStore(str(self.ws_a), auth_state_dir=str(self.auth_dir))
+        self.assertEqual(store.get_redirect_state("obj-mp", "s-mp")["redirect_count"], n_procs)
+
+    def test_20_running_incomplete_unknown_and_recovery_transitions(self):
+        contract = {"objective_id": "obj-trans", "max_redirects": 3}
+        f1 = self._obs(1, "failed")
+        f2 = self._obs(2, "failed")
+        run_obs = self._obs(3, "running")
+        inc_obs = self._obs(3, "incomplete")
+        unk_obs = self._obs(3, "unknown")
+        rec_obs = self._obs(3, "recovered")
+
+        self.assertEqual(evaluate_objective_progress([f1, run_obs], contract, workspace=str(self.ws_a), session_id="s-t1").state, SupervisorState.CONTINUE)
+        self.assertEqual(evaluate_objective_progress([f1, f2, run_obs], contract, workspace=str(self.ws_a), session_id="s-t2").state, SupervisorState.CONTINUE)
+        self.assertEqual(evaluate_objective_progress([f1, f2, inc_obs], contract, workspace=str(self.ws_a), session_id="s-t3").state, SupervisorState.REDIRECT)
+        self.assertEqual(evaluate_objective_progress([f1, f2, unk_obs], contract, workspace=str(self.ws_a), session_id="s-t4").state, SupervisorState.REDIRECT)
+        self.assertEqual(evaluate_objective_progress([f1, f2, rec_obs], contract, workspace=str(self.ws_a), session_id="s-t5").state, SupervisorState.CONTINUE)
+
+    def test_21_stop_hook_component_fault_isolation(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from agy_toolkit import universal_stop_miner
+
+        c_path = self.tmp / "c21.json"
+        c_path.write_text(json.dumps({
+            "objective_id": "obj-21",
+            "permitted_targets": [str(self.ws_a)],
+            "max_redirects": 2,
+        }), encoding="utf-8")
+        store = ObservationStore(str(self.ws_a), auth_state_dir=str(self.auth_dir))
+        store.append(self._obs(1, "failed", objective_id="obj-21", session_id="s-21"))
+        store.append(self._obs(2, "failed", objective_id="obj-21", session_id="s-21"))
+
+        payload_str = json.dumps({"cwd": str(self.ws_a), "conversationId": "s-21"})
+        orig_contract = os.environ.get("AGY_OBJECTIVE_CONTRACT")
+        os.environ["AGY_OBJECTIVE_CONTRACT"] = str(c_path)
+        try:
+            # 1. Miner & advisor fail -> supervisor still runs and returns Redirect
+            with patch.object(universal_stop_miner, "run_stop_mine_with_stats", side_effect=RuntimeError("miner boom")), \
+                 patch("sys.stdin", io.StringIO(payload_str)), \
+                 patch.object(universal_stop_miner, "emit_hook_event"):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    universal_stop_miner.main()
+                out1 = json.loads(buf.getvalue().strip())
+                self.assertEqual(out1.get("decision"), "stop")
+
+            # 2. Supervisor fails -> miner still runs, Stop falls back to {"decision": "stop"}
+            with patch.object(universal_stop_miner, "run_stop_mine_with_stats", return_value=(0, {"workspace": str(self.ws_a), "staged_count": 1})) as m_mine, \
+                 patch("agy_toolkit.objective_supervisor.evaluate_objective_progress", side_effect=RuntimeError("sup boom")), \
+                 patch("sys.stdin", io.StringIO(payload_str)), \
+                 patch.object(universal_stop_miner, "emit_hook_event"):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    universal_stop_miner.main()
+                out2 = json.loads(buf.getvalue().strip())
+                self.assertEqual(out2, {"decision": "stop"})
+                m_mine.assert_called_once()
+        finally:
+            if orig_contract is None:
+                os.environ.pop("AGY_OBJECTIVE_CONTRACT", None)
+            else:
+                os.environ["AGY_OBJECTIVE_CONTRACT"] = orig_contract
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from agy_toolkit.objective_guard import (
 def _run_hook(payload: dict, env_overrides: dict | None = None) -> dict:
     env = os.environ.copy()
     env["PYTHONPATH"] = REPO_ROOT
+    env.setdefault("AGENT_TELEMETRY_PATH", os.path.join(tempfile.gettempdir(), "agy_scope_guard_test_tel.jsonl"))
     if env_overrides:
         env.update(env_overrides)
     proc = subprocess.run(
@@ -173,12 +174,12 @@ class TestObjectiveScopeGuard(unittest.TestCase):
         self.contract_path.unlink()
         c_clr, err_clr = load_objective_contract(str(self.contract_path))
         self.assertIsNone(c_clr)
-        self.assertIsNone(err_clr)
+        self.assertIsNotNone(err_clr)
 
     def test_9_missing_or_malformed_contracts(self):
         c_miss, err_miss = load_objective_contract(str(self.tmp / "nonexistent.json"))
         self.assertIsNone(c_miss)
-        self.assertIsNone(err_miss)
+        self.assertIsNotNone(err_miss)
 
         self._write_contract("{bad json")
         c_bad, err_bad = load_objective_contract(str(self.contract_path))
@@ -224,6 +225,103 @@ class TestObjectiveScopeGuard(unittest.TestCase):
         )
         self.assertEqual(out_deny_cmd["decision"], "deny")
         self.assertEqual(prohibited.read_text(encoding="utf-8"), "original")
+
+    def test_11_native_antigravity_write_tools_enforced_via_hook(self):
+        self._write_contract({"objective_id": "test-11", "permitted_targets": [str(self.allowed)]})
+        outside = self.allowed.parent / "outside_native.py"
+        inside = self.allowed / "inside_native.py"
+        env_ov = {"AGY_OBJECTIVE_CONTRACT": str(self.contract_path)}
+        for tool_name, field in [
+            ("write_to_file", "TargetFile"),
+            ("write_to_file", "AbsolutePath"),
+            ("replace_file_content", "TargetFile"),
+            ("multi_replace_file_content", "TargetFile"),
+        ]:
+            out_deny = _run_hook(
+                {"cwd": str(self.allowed), "toolCall": {"name": tool_name, "args": {field: str(outside)}}},
+                env_ov,
+            )
+            self.assertEqual(out_deny["decision"], "deny", f"{tool_name}({field}) outside should deny")
+
+            out_allow = _run_hook(
+                {"cwd": str(self.allowed), "toolCall": {"name": tool_name, "args": {field: str(inside)}}},
+                env_ov,
+            )
+            self.assertEqual(out_allow["decision"], "allow", f"{tool_name}({field}) inside should allow")
+
+        # Malformed / missing target on write-capable tool must deny, never allow
+        out_malformed = _run_hook(
+            {"cwd": str(self.allowed), "toolCall": {"name": "write_to_file", "args": {"CodeContent": "x"}}},
+            env_ov,
+        )
+        self.assertEqual(out_malformed["decision"], "deny")
+
+    def test_12_run_command_pipes_chains_quotes_and_builtins(self):
+        self._write_contract({"objective_id": "test-12", "permitted_targets": [str(self.allowed)]})
+        outside = self.outside / "target.txt"
+        env_ov = {"AGY_OBJECTIVE_CONTRACT": str(self.contract_path)}
+
+        for cmd in [
+            f"echo x | tee {outside}",
+            f"sed -i 's/a/b/' {outside}",
+            f"rm {outside}",
+            f'echo x > "{outside}"',
+            f"cd .. && cp a {outside}",
+            f"sudo tee {outside}",
+        ]:
+            out = _run_hook(
+                {"cwd": str(self.allowed), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                env_ov,
+            )
+            self.assertEqual(out["decision"], "deny", f"Expected deny for: {cmd}")
+
+        # Quoted literal '>' is not redirection; 2>&1 is not a file path; read-only stays allow
+        for cmd in [
+            "echo 'a > b'",
+            "pytest -q 2>&1",
+            "git status --porcelain",
+        ]:
+            out = _run_hook(
+                {"cwd": str(self.allowed), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                env_ov,
+            )
+            self.assertNotEqual(out["decision"], "deny", f"Did not expect deny for: {cmd}")
+
+    def test_13_control_plane_paths_protected_even_inside_permitted_targets(self):
+        # Put contract inside self.allowed
+        in_scope_contract = self.allowed / "contract.json"
+        in_scope_contract.write_text(json.dumps({"objective_id": "test-13", "permitted_targets": [str(self.allowed)]}))
+        sup_dir = self.tmp / "ext_sup"
+        sup_dir.mkdir()
+        redirect_file = sup_dir / "redirect_state.json"
+        env_ov = {
+            "AGY_OBJECTIVE_CONTRACT": str(in_scope_contract),
+            "AGY_SUPERVISOR_STATE_DIR": str(sup_dir),
+        }
+        for target in [in_scope_contract, redirect_file]:
+            out = _run_hook(
+                {"cwd": str(self.allowed), "toolCall": {"name": "write_file", "args": {"file_path": str(target)}}},
+                env_ov,
+            )
+            self.assertEqual(out["decision"], "deny", f"Control-plane path should be protected: {target}")
+
+    def test_14_missing_and_empty_permitted_contract_fail_closed(self):
+        missing = self.tmp / "does_not_exist.json"
+        c_miss, err_miss = load_objective_contract(str(missing))
+        self.assertIsNone(c_miss)
+        self.assertIsNotNone(err_miss)
+
+        out_miss = _run_hook(
+            {"cwd": str(self.allowed), "toolCall": {"name": "write_file", "args": {"file_path": str(self.allowed / "a.py")}}},
+            {"AGY_OBJECTIVE_CONTRACT": str(missing)},
+        )
+        self.assertEqual(out_miss["decision"], "deny")
+
+        empty_perm = self.tmp / "empty_perm.json"
+        empty_perm.write_text(json.dumps({"objective_id": "t", "permitted_targets": []}))
+        c_emp, err_emp = load_objective_contract(str(empty_perm))
+        self.assertIsNone(c_emp)
+        self.assertIsNotNone(err_emp)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
 """Deterministic Objective Supervisor for outer-loop progress evaluation."""
 from dataclasses import dataclass
 from enum import Enum
+import fcntl
 import hashlib
 import json
 import os
+import tempfile
+import time
 from pathlib import Path
 import re
 from typing import Any
@@ -25,6 +28,10 @@ class SupervisorDecision:
     redirect_count: int = 0
 
 
+class CorruptRedirectStateError(Exception):
+    """Raised when authoritative redirect_state.json is unreadable, corrupt, or invalid."""
+
+
 class ObservationStore:
     """Per-workspace incremental observation and redirect-counter store under <workspace>/.agy/supervisor/."""
 
@@ -42,6 +49,11 @@ class ObservationStore:
     def _ensure_dir(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.auth_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.state_dir, 0o700)
+            os.chmod(self.auth_dir, 0o700)
+        except OSError:
+            pass
 
     def _read_all_observations(self) -> list[dict[str, Any]]:
         if not self.obs_file.exists():
@@ -74,6 +86,12 @@ class ObservationStore:
                 return False
         with self.obs_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(obs) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(self.obs_file, 0o600)
+        except OSError:
+            pass
         return True
 
     def load(self, *, objective_id: str | None = None, session_id: str | None = None) -> list[dict[str, Any]]:
@@ -93,10 +111,19 @@ class ObservationStore:
         if not self.redirect_file.exists():
             return {}
         try:
-            data = json.loads(self.redirect_file.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+            raw = self.redirect_file.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except Exception as exc:
+            raise CorruptRedirectStateError(f"Unreadable or corrupt redirect_state.json: {exc}") from exc
+        if not isinstance(data, dict):
+            raise CorruptRedirectStateError("redirect_state.json root must be a JSON object")
+        for k, v in data.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                raise CorruptRedirectStateError(f"Invalid redirect_state entry for {k!r}")
+            rc = v.get("redirect_count")
+            if isinstance(rc, bool) or not isinstance(rc, int) or rc < 0:
+                raise CorruptRedirectStateError(f"Invalid redirect_count for {k!r}")
+        return data
 
     def get_redirect_state(self, objective_id: str, session_id: str) -> dict[str, Any]:
         key = f"{objective_id}::{session_id}"
@@ -104,13 +131,31 @@ class ObservationStore:
 
     def record_redirect(self, objective_id: str, session_id: str, guidance: str) -> int:
         self._ensure_dir()
-        data = self._load_redirect_map()
-        key = f"{objective_id}::{session_id}"
-        cur = data.get(key, {"redirect_count": 0, "last_guidance": ""})
-        new_count = int(cur.get("redirect_count", 0)) + 1
-        data[key] = {"redirect_count": new_count, "last_guidance": guidance}
-        self.redirect_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        return new_count
+        lock_path = self.auth_dir / "redirect_state.lock"
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                data = self._load_redirect_map()
+                key = f"{objective_id}::{session_id}"
+                cur = data.get(key, {"redirect_count": 0, "last_guidance": ""})
+                new_count = int(cur.get("redirect_count", 0)) + 1
+                data[key] = {"redirect_count": new_count, "last_guidance": guidance}
+                payload = json.dumps(data, indent=2)
+                fd, tmp_name = tempfile.mkstemp(dir=str(self.auth_dir), prefix=".redirect_state_", suffix=".tmp")
+                try:
+                    os.chmod(tmp_name, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as tfh:
+                        tfh.write(payload)
+                        tfh.flush()
+                        os.fsync(tfh.fileno())
+                    os.replace(tmp_name, self.redirect_file)
+                except Exception:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                    raise
+                return new_count
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _build_guidance(redirect_count: int, reason: str, last_guidance: str) -> str:
@@ -207,9 +252,22 @@ def evaluate_objective_progress(
             reason="No active objective contract; pausing for clarification.",
         )
 
+    expires_at = contract.get("expires_at")
+    if expires_at is not None:
+        if isinstance(expires_at, bool):
+            return SupervisorDecision(state=SupervisorState.PAUSE, reason="Invalid contract expires_at")
+        try:
+            if time.time() > float(expires_at):
+                return SupervisorDecision(state=SupervisorState.PAUSE, reason="Objective contract expired")
+        except (TypeError, ValueError):
+            return SupervisorDecision(state=SupervisorState.PAUSE, reason="Invalid contract expires_at")
+
     objective_id = str(contract.get("objective_id", "default"))
     max_redirects = int(contract.get("max_redirects", 2))
-    rstate = store.get_redirect_state(objective_id, session_id) if store else {"redirect_count": 0, "last_guidance": ""}
+    try:
+        rstate = store.get_redirect_state(objective_id, session_id) if store else {"redirect_count": 0, "last_guidance": ""}
+    except CorruptRedirectStateError as exc:
+        return SupervisorDecision(state=SupervisorState.PAUSE, reason=f"Corrupt authoritative redirect state: {exc}")
     redirect_count = int(rstate.get("redirect_count", 0))
     last_guidance = str(rstate.get("last_guidance", ""))
 
@@ -225,6 +283,18 @@ def evaluate_objective_progress(
         return SupervisorDecision(
             state=SupervisorState.COMPLETED,
             reason="Approved objective success criteria satisfied.",
+            redirect_count=redirect_count,
+        )
+
+    # Transition policy:
+    # - 'running' indicates active work: wait (CONTINUE) without erasing prior failures.
+    # - 'incomplete' / 'unknown' are neutral: they do not resolve prior failures.
+    # - 'recovered' / 'succeeded' resolve trailing failures.
+    latest_outcome = str(observations[-1].get("outcome", "unknown"))
+    if latest_outcome == "running":
+        return SupervisorDecision(
+            state=SupervisorState.CONTINUE,
+            reason="Active operation running; preserving failure history until terminal outcome.",
             redirect_count=redirect_count,
         )
 
