@@ -123,6 +123,34 @@ def main():
         )
 
 
+MAX_EVIDENCE_WINDOW = 200
+MAX_SUMMARY_EVIDENCE = 200
+
+
+def _bound_evidence_list(evidence: list[dict]) -> list[dict]:
+    """Keep recent window plus deduplicated earlier command/exit summaries."""
+    if len(evidence) <= MAX_EVIDENCE_WINDOW:
+        return evidence
+    head = evidence[:-MAX_EVIDENCE_WINDOW]
+    tail = evidence[-MAX_EVIDENCE_WINDOW:]
+    seen = {
+        (e.get("tool_name"), e.get("command"), e.get("exit_code"), e.get("outcome"))
+        for e in tail
+        if isinstance(e, dict)
+    }
+    summaries: list[dict] = []
+    for e in head:
+        if not isinstance(e, dict):
+            continue
+        key = (e.get("tool_name"), e.get("command"), e.get("exit_code"), e.get("outcome"))
+        if key not in seen:
+            seen.add(key)
+            summaries.append(e)
+            if len(summaries) >= MAX_SUMMARY_EVIDENCE:
+                break
+    return summaries + tail
+
+
 def extract_trusted_evidence_from_transcript(
     tp_path: str,
     allowed_root: str | None = None,
@@ -130,15 +158,13 @@ def extract_trusted_evidence_from_transcript(
     stats_out: dict | None = None,
 ) -> list[dict]:
     """Parse host-generated Antigravity transcript records incrementally into trusted supervisor evidence."""
+    from agy_toolkit.miner_core import validate_transcript_path
+
     if stats_out is not None:
         stats_out["records_read"] = 0
-    tp_str = str(tp_path or "").strip()
-    if not tp_str or not os.path.exists(tp_str):
-        return []
     root = allowed_root or os.environ.get("AGY_CLI_HOME", "").strip() or os.path.expanduser("~/.gemini/antigravity-cli")
-    root_real = os.path.realpath(root)
-    tp_real = os.path.realpath(tp_str)
-    if tp_real != root_real and not tp_real.startswith(root_real + os.sep):
+    tp_real = validate_transcript_path(tp_path, root)
+    if not tp_real:
         return []
 
     from agy_toolkit.env_memory import _EXIT_CODE_RE, _pair_invocations_with_results
@@ -207,14 +233,28 @@ def extract_trusted_evidence_from_transcript(
             "exit_code": code,
         })
 
-    combined = cached_evidence + new_evidence
+    combined = _bound_evidence_list(cached_evidence + new_evidence)
     if checkpoint_path:
+        import tempfile
+
+        tmp_path = None
         try:
-            os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
-            with open(checkpoint_path, "w", encoding="utf-8") as cfh:
+            cp_dir = os.path.dirname(os.path.abspath(checkpoint_path))
+            os.makedirs(cp_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".cp_", dir=cp_dir, text=True)
+            with os.fdopen(fd, "w", encoding="utf-8") as cfh:
                 json.dump({"tp_real": tp_real, "offset": new_offset, "evidence": combined}, cfh)
+                cfh.flush()
+                os.fsync(cfh.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, checkpoint_path)
+            tmp_path = None
         except Exception:
-            pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
     return combined
 
 

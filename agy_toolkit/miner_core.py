@@ -483,6 +483,25 @@ def transcript_references_private_dir(transcript_path, workspace_uri="", private
     return False
 
 
+def validate_transcript_path(tp_path, allowed_roots=None):
+    """Return realpath of tp_path if it exists and is inside allowed_roots, else None."""
+    tp_str = str(tp_path or "").strip()
+    if not tp_str or not os.path.exists(tp_str):
+        return None
+    if allowed_roots is None:
+        roots = [config.get_cli_home()]
+    elif isinstance(allowed_roots, str):
+        roots = [allowed_roots]
+    else:
+        roots = [r for r in allowed_roots if r]
+    tp_real = os.path.realpath(tp_str)
+    for r in roots:
+        r_real = os.path.realpath(r)
+        if tp_real == r_real or tp_real.startswith(r_real + os.sep):
+            return tp_real
+    return None
+
+
 def extract_from_transcript_with_stats(
     transcript_path,
     last_processed_step=-1,
@@ -495,6 +514,7 @@ def extract_from_transcript_with_stats(
     prior_agent_hint=None,
     budget_seconds=None,
     env_steps_out=None,
+    allowed_root=None,
 ):
     """
     Incrementally scan transcript_path from start_offset for step_index > last_processed_step.
@@ -513,6 +533,10 @@ def extract_from_transcript_with_stats(
     }
     if not transcript_path or not os.path.exists(transcript_path):
         return [], last_processed_step, 0, -1, stats
+    if allowed_root is not None or os.environ.get("AGY_CLI_HOME", "").strip():
+        roots = allowed_root if allowed_root is not None else config.get_cli_home()
+        if validate_transcript_path(transcript_path, roots) is None:
+            return [], last_processed_step, 0, -1, stats
 
     t_start = time.monotonic()
     active_patterns = patterns if patterns is not None else TUNED_V2_CORRECTION_PATTERNS
@@ -779,6 +803,8 @@ def run_stop_mine_with_stats(payload, workspace_override=None, budget_seconds=0.
     }
     if not transcript_path:
         return 0, stop_stats
+    if validate_transcript_path(transcript_path, [config.get_cli_home(), target_workspace]) is None:
+        return 0, stop_stats
 
     cid = infer_conversation_id(transcript_path, payload)
     state = load_miner_state(target_workspace)
@@ -799,6 +825,7 @@ def run_stop_mine_with_stats(payload, workspace_override=None, budget_seconds=0.
         prior_agent_hint=prior_hint,
         budget_seconds=budget_seconds,
         env_steps_out=delta_steps,
+        allowed_root=[config.get_cli_home(), target_workspace],
     )
     staged_count = append_deduped_candidates(target_workspace, candidates)
     env_staged = 0
