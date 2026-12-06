@@ -32,6 +32,11 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from agy_toolkit.auto_approve_command import evaluate_command_with_rule  # noqa: E402
+from agy_toolkit.quota_guard import (  # noqa: E402
+    capture_quota_snapshot as _qg_capture_quota_snapshot,
+    check_quota_preflight,
+    extract_quota_buckets as _qg_extract_quota_buckets,
+)
 from benchmarks.fixtures import (  # noqa: E402
     apply_workspace_files,
     cleanup_workspace,
@@ -898,6 +903,7 @@ def evaluate_single_attempt(
     isolation: str | None = None,
     env_passthrough: tuple[str, ...] | list[str] | None = None,
     native: bool = False,
+    check_quota: bool = False,
 ) -> dict[str, Any]:
     """Run one `(model, task)` attempt inside a fresh isolated temp workspace."""
     runner = agy_runner or _default_agy_runner
@@ -950,30 +956,18 @@ def evaluate_single_attempt(
                 exit_code = 0
         else:
             t0 = time.perf_counter()
-            try:
-                exit_code, out, err, wall_ms, timed_out = _invoke_runner(
-                    runner,
-                    model,
-                    task,
-                    ws_dir,
-                    timeout,
-                    use_sandbox=use_sandbox,
-                    allow_unsandboxed_fallback=allow_unsandboxed_fallback,
-                    isolation=isolation,
-                    env_passthrough=env_passthrough,
-                    native=native,
-                )
-                if iso_mode in {"agy-sandbox", "unshare-net"} and exit_code != 0 and _is_sandbox_error(f"{out}\n{err}"):
-                    sandbox_failed = True
-                metrics = _extract_agy_metrics(out or err, caller_cwd=ws_dir)
-            except OPERATIONAL_ATTEMPT_EXCEPTIONS as exc:
-                exit_code = 124 if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)) else 1
-                timed_out = isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
-                error_type = type(exc).__name__
-                error_message = str(exc)
+            quota_denied_reason = ""
+            if check_quota:
+                q_res = check_quota_preflight(model=model)
+                if not q_res.get("allowed"):
+                    quota_denied_reason = str(q_res.get("reason") or "quota_denied")
+            if quota_denied_reason:
+                exit_code = 1
+                error_type = "quota_denied"
+                error_message = quota_denied_reason
                 wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 metrics = {
-                    "response_text": str(exc),
+                    "response_text": "",
                     "tool_calls_count": 0,
                     "readonly_run_command_count": 0,
                     "tool_calls_by_type": {},
@@ -981,6 +975,38 @@ def evaluate_single_attempt(
                     "output_tokens": None,
                     "estimated_cost_usd": None,
                 }
+            else:
+                try:
+                    exit_code, out, err, wall_ms, timed_out = _invoke_runner(
+                        runner,
+                        model,
+                        task,
+                        ws_dir,
+                        timeout,
+                        use_sandbox=use_sandbox,
+                        allow_unsandboxed_fallback=allow_unsandboxed_fallback,
+                        isolation=isolation,
+                        env_passthrough=env_passthrough,
+                        native=native,
+                    )
+                    if iso_mode in {"agy-sandbox", "unshare-net"} and exit_code != 0 and _is_sandbox_error(f"{out}\n{err}"):
+                        sandbox_failed = True
+                    metrics = _extract_agy_metrics(out or err, caller_cwd=ws_dir)
+                except OPERATIONAL_ATTEMPT_EXCEPTIONS as exc:
+                    exit_code = 124 if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)) else 1
+                    timed_out = isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+                    error_type = type(exc).__name__
+                    error_message = str(exc)
+                    wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    metrics = {
+                        "response_text": str(exc),
+                        "tool_calls_count": 0,
+                        "readonly_run_command_count": 0,
+                        "tool_calls_by_type": {},
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "estimated_cost_usd": None,
+                    }
 
         after_snap = snapshot_workspace(ws_dir)
         ws_diff = diff_snapshots(before_snap, after_snap)
@@ -1143,6 +1169,7 @@ def run_benchmark(
     isolation: str | None = None,
     env_passthrough: tuple[str, ...] | list[str] | None = None,
     native: bool = False,
+    check_quota: bool = False,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
 
@@ -1358,38 +1385,7 @@ def resolve_tasks_path(tasks_file: str | None, suite: str | None) -> str:
 
 def _extract_quota_buckets(snapshot: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     """Extract normalized quota buckets from an `agy usage --json` snapshot."""
-    if not isinstance(snapshot, dict):
-        return {}
-    cmd_obj = snapshot.get("command")
-    if not isinstance(cmd_obj, dict):
-        return {}
-    data_obj = cmd_obj.get("data")
-    if not isinstance(data_obj, dict):
-        return {}
-    groups = data_obj.get("groups")
-    if not isinstance(groups, list):
-        return {}
-
-    buckets_out: dict[str, dict[str, Any]] = {}
-    for grp in groups:
-        if not isinstance(grp, dict):
-            continue
-        raw_buckets = grp.get("buckets")
-        if not isinstance(raw_buckets, list):
-            continue
-        for b in raw_buckets:
-            if not isinstance(b, dict):
-                continue
-            bid = str(b.get("id") or "").strip()
-            rem = b.get("remaining_fraction")
-            if not bid or not isinstance(rem, (int, float)):
-                continue
-            buckets_out[bid] = {
-                "remaining_fraction": float(rem),
-                "reset_time": str(b.get("reset_time") or ""),
-                "window": str(b.get("window") or ""),
-            }
-    return buckets_out
+    return _qg_extract_quota_buckets(snapshot)
 
 
 def _compute_quota_deltas(
@@ -1509,6 +1505,12 @@ def main() -> None:
             models = resolve_models(args.models, dry_run=args.dry_run)
             if not models:
                 parser.error("No models specified and capability_cache.json has 0 available_models. Pass --models or --dry-run.")
+        if not args.dry_run:
+            for _m in models:
+                _q = check_quota_preflight(model=_m)
+                if not _q.get("allowed"):
+                    print(f"Quota preflight denied for {_m}: {_q.get('reason')}", file=sys.stderr)
+                    sys.exit(2)
         quota_before = _capture_quota_snapshot() if args.track_quota else None
         report = run_benchmark(
             models=models,

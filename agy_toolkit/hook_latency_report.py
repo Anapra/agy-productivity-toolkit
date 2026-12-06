@@ -175,11 +175,15 @@ def format_human_report(report: dict[str, Any], path: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Read-Only Hook Latency & Decision Reporter", allow_abbrev=False)
     parser.add_argument("--path", default=None, help="Path to telemetry hooks.jsonl")
+    parser.add_argument("--since", default=None, help="Filter events with ts >= ISO-8601 timestamp/date")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     args = parser.parse_args()
 
     target = args.path or os.environ.get("AGENT_TELEMETRY_PATH", "").strip() or DEFAULT_TELEMETRY_PATH
     events = load_events(target)
+    if args.since:
+        since_str = args.since.strip()
+        events = [ev for ev in events if str(ev.get("ts") or "") >= since_str]
     report = build_report(events)
 
     if args.json:

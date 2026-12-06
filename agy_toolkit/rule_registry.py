@@ -262,6 +262,20 @@ def has_always_on_frontmatter(workspace_dir: str) -> bool:
         return False
 
 
+def _is_session_start_command(cmd: str) -> bool:
+    import shlex
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+    for i, tok in enumerate(tokens):
+        if os.path.basename(tok) == "universal_session_start.py":
+            return True
+        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "agy_toolkit.universal_session_start":
+            return True
+    return False
+
+
 def has_session_start_hook(workspace_dir: str) -> bool:
     candidate_paths = [
         os.path.join(os.path.realpath(workspace_dir), ".agents", "hooks.json"),
@@ -276,8 +290,13 @@ def has_session_start_hook(workspace_dir: str) -> bool:
             for group in data.values():
                 if isinstance(group, dict) and "SessionStart" in group:
                     for entry in group["SessionStart"]:
-                        if "universal_session_start.py" in str(entry.get("command", "")):
+                        if not isinstance(entry, dict):
+                            continue
+                        if _is_session_start_command(str(entry.get("command", ""))):
                             return True
+                        for sub in entry.get("hooks", []) if isinstance(entry.get("hooks"), list) else []:
+                            if isinstance(sub, dict) and _is_session_start_command(str(sub.get("command", ""))):
+                                return True
         except Exception:
             pass
     return False
@@ -369,3 +388,46 @@ def find_redundant_matches(
                 })
     conflicts.sort(key=lambda c: c["similarity"], reverse=True)
     return conflicts
+
+
+def validate_basm_boundary(
+    entry: dict[str, Any],
+    *,
+    target_scope: str | None = None,
+    expected_revision: str | None = None,
+) -> tuple[bool, str]:
+    """Validate BASM positive/negative boundaries, provenance, and approval for executable capabilities."""
+    if not isinstance(entry, dict):
+        return False, "BASM error: capability entry must be an object"
+
+    neg = entry.get("negative_boundary")
+    if not isinstance(neg, str) or not neg.strip():
+        return False, "BASM error: missing or empty negative_boundary"
+
+    pos = entry.get("positive_boundary") or entry.get("precondition") or entry.get("scope")
+    if not isinstance(pos, str) or not pos.strip():
+        return False, "BASM error: missing positive_boundary/precondition"
+
+    # Detect obvious positive/negative contradiction on identical token phrases
+    if neg.strip().lower() == pos.strip().lower():
+        return False, "BASM error: conflicting positive_boundary and negative_boundary"
+
+    # Provenance check (source/detector_id/tip_key and optional revision match)
+    src = entry.get("source") or entry.get("detector_id") or entry.get("tip_key")
+    if not isinstance(src, str) or not src.strip():
+        return False, "BASM error: missing provenance (source/detector_id)"
+
+    rev = entry.get("revision")
+    if expected_revision is not None and rev is not None and str(rev) != str(expected_revision):
+        return False, f"BASM error: revision mismatch ({rev} != {expected_revision})"
+
+    # Prevent workspace-to-global scope escape
+    entry_scope = str(entry.get("scope") or "").strip().lower()
+    if entry_scope == "workspace" and str(target_scope or "").strip().lower() == "global":
+        return False, "BASM error: workspace-scoped capability cannot be promoted to global"
+
+    if entry.get("approval") in ("revoked", "rejected", "retired"):
+        return False, f"BASM error: capability approval is {entry.get('approval')}"
+
+    return True, "ok"
+

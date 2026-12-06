@@ -1,6 +1,6 @@
 """AGY Engineering Productivity & Continuous Improvement Toolkit (Stdlib-Only)."""
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 from agy_toolkit.config import (
     BENCHMARKS_DIR,

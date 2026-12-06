@@ -46,7 +46,11 @@ from agy_toolkit.rule_registry import (  # noqa: E402
     parse_mined_rules,
     parse_retired_rules,
     retired_rules_path,
+    validate_basm_boundary,
 )
+
+PROMOTABLE_CANDIDATE_TYPES = frozenset({None, "", "env_procedure", "efficiency_tip"})
+EXPERIMENT_STATUSES = ("deferred", "experiment_approved", "experiment_verified")
 
 VALID_REJECTION_REASONS: tuple[str, ...] = (
     "false_positive",
@@ -218,6 +222,18 @@ def promote(
             if 1 <= idx <= len(pending):
                 target = pending[idx - 1]
                 ctype = target.get("candidate_type")
+                if ctype not in PROMOTABLE_CANDIDATE_TYPES:
+                    print(f"Refused candidate [{idx}]: candidate_type '{ctype}' cannot be promoted into mined_rules.md.")
+                    return False
+                if ctype == "env_procedure" or any(k in target for k in ("positive_boundary", "negative_boundary")):
+                    basm_ok, basm_err = validate_basm_boundary(
+                        target,
+                        target_scope=target.get("target_scope"),
+                        expected_revision=target.get("expected_revision"),
+                    )
+                    if not basm_ok:
+                        print(f"Refused candidate [{idx}]: {basm_err}")
+                        return False
                 if ctype == "env_procedure":
                     default_rule = str(target.get("procedure") or target.get("proposed_rule") or "").strip()
                 elif ctype == "efficiency_tip":
@@ -426,6 +442,31 @@ def reject(
     else:
         with file_lock(staging_file):
             _run_locked()
+
+
+def transition_candidate_status(
+    items: list[dict[str, Any]],
+    indices: list[int],
+    staging_file: str,
+    new_status: str,
+) -> int:
+    """Transition pending/experiment candidates to deferred, experiment_approved, or experiment_verified."""
+    if new_status not in EXPERIMENT_STATUSES:
+        raise ValueError(f"Unsupported status '{new_status}'. Expected one of {EXPERIMENT_STATUSES}")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    updated: list[dict[str, Any]] = []
+    with file_lock(staging_file):
+        eligible = [c for c in items if c.get("status") in ("pending_human_review", "deferred", "experiment_approved")]
+        for idx in list(dict.fromkeys(indices)):
+            if 1 <= idx <= len(eligible):
+                target = eligible[idx - 1]
+                target["status"] = new_status
+                target[f"{new_status}_at"] = now_iso
+                updated.append(target)
+        if updated:
+            merged = _merge_fresh_items(staging_file, items, updated)
+            save_candidates(staging_file, merged, locked=True)
+    return len(updated)
 
 
 def retire_rule(workspace_dir: str, rule_id: str, reason: str) -> bool:
