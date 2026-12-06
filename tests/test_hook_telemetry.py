@@ -121,7 +121,7 @@ class TestHookTelemetryAndReporter(unittest.TestCase):
             os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
             os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
 
-            tp = os.path.join(tmp, "transcript.jsonl")
+            tp = os.path.join(ws, "transcript.jsonl")
             steps = [
                 {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "Leaked sk-SecretToken1234567890 here"},
                 {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\nnever print that again, remember this\n</USER_REQUEST>"},

@@ -623,7 +623,7 @@ class TestSubprocessHookContract(unittest.TestCase):
             os.makedirs(priv, exist_ok=True)
 
             # Session 1 via Stop
-            tp1 = os.path.join(tmp, "s1.jsonl")
+            tp1 = os.path.join(ws, "s1.jsonl")
             _s1 = [
                 {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 s1.py"}}]},
                 {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nModuleNotFoundError: No module named 'httpx'"},
@@ -634,7 +634,7 @@ class TestSubprocessHookContract(unittest.TestCase):
                 for row in _s1:
                     f.write(json.dumps(row) + "\n")
 
-            tp2 = os.path.join(tmp, "s2.jsonl")
+            tp2 = os.path.join(ws, "s2.jsonl")
             with open(tp2, "w", encoding="utf-8") as f:
                 for row in _s1:
                     f.write(json.dumps(row) + "\n")

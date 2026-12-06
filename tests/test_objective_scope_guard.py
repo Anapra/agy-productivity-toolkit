@@ -276,6 +276,7 @@ class TestObjectiveScopeGuard(unittest.TestCase):
             self.assertEqual(out["decision"], "deny", f"Expected deny for: {cmd}")
 
         # Quoted literal '>' is not redirection; 2>&1 is not a file path; read-only stays allow
+        self._write_contract({"objective_id": "test-12", "permitted_targets": [str(self.allowed)], "on_ask": "ask"})
         for cmd in [
             "echo 'a > b'",
             "pytest -q 2>&1",

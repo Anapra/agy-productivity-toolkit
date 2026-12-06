@@ -121,7 +121,7 @@ class TestObjectiveSupervisor(unittest.TestCase):
         self.assertEqual(res.state, SupervisorState.REDIRECT)
         hook_out = to_stop_hook_response(res)
         self.assertEqual(hook_out.get("decision"), "continue")
-        self.assertTrue(hook_out.get("systemMessage"))
+        self.assertTrue(hook_out.get("reason"))
 
     def test_5_successful_recovery_resets_to_continue(self):
         contract = {"objective_id": "obj-1", "success_criteria": ["tests_pass"], "max_redirects": 2}
@@ -303,10 +303,10 @@ class TestObjectiveSupervisor(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             return json.loads(p.stdout)
 
-        # 1st call -> Redirect (decision: continue + systemMessage)
+        # 1st call -> Redirect (decision: continue + reason)
         out1 = _call_stop()
         self.assertEqual(out1.get("decision"), "continue")
-        self.assertTrue(out1.get("systemMessage"))
+        self.assertTrue(out1.get("reason"))
 
         # 2nd call -> max_redirects=1 reached -> Escalate -> normal stop ({})
         out2 = _call_stop()
