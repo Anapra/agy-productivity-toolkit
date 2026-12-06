@@ -388,3 +388,46 @@ def find_redundant_matches(
                 })
     conflicts.sort(key=lambda c: c["similarity"], reverse=True)
     return conflicts
+
+
+def validate_basm_boundary(
+    entry: dict[str, Any],
+    *,
+    target_scope: str | None = None,
+    expected_revision: str | None = None,
+) -> tuple[bool, str]:
+    """Validate BASM positive/negative boundaries, provenance, and approval for executable capabilities."""
+    if not isinstance(entry, dict):
+        return False, "BASM error: capability entry must be an object"
+
+    neg = entry.get("negative_boundary")
+    if not isinstance(neg, str) or not neg.strip():
+        return False, "BASM error: missing or empty negative_boundary"
+
+    pos = entry.get("positive_boundary") or entry.get("precondition") or entry.get("scope")
+    if not isinstance(pos, str) or not pos.strip():
+        return False, "BASM error: missing positive_boundary/precondition"
+
+    # Detect obvious positive/negative contradiction on identical token phrases
+    if neg.strip().lower() == pos.strip().lower():
+        return False, "BASM error: conflicting positive_boundary and negative_boundary"
+
+    # Provenance check (source/detector_id/tip_key and optional revision match)
+    src = entry.get("source") or entry.get("detector_id") or entry.get("tip_key")
+    if not isinstance(src, str) or not src.strip():
+        return False, "BASM error: missing provenance (source/detector_id)"
+
+    rev = entry.get("revision")
+    if expected_revision is not None and rev is not None and str(rev) != str(expected_revision):
+        return False, f"BASM error: revision mismatch ({rev} != {expected_revision})"
+
+    # Prevent workspace-to-global scope escape
+    entry_scope = str(entry.get("scope") or "").strip().lower()
+    if entry_scope == "workspace" and str(target_scope or "").strip().lower() == "global":
+        return False, "BASM error: workspace-scoped capability cannot be promoted to global"
+
+    if entry.get("approval") in ("revoked", "rejected", "retired"):
+        return False, f"BASM error: capability approval is {entry.get('approval')}"
+
+    return True, "ok"
+

@@ -231,7 +231,9 @@ def build_briefing_with_telemetry(ws):
     t_stage = time.perf_counter_ns()
     root_canon = os.path.realpath(ROOT_DIR)
     pending_candidates, personal_pending_count = get_staged_candidates(ws_real)
-    pending_rules = [c for c in pending_candidates if c.get("candidate_type") != "efficiency_tip"]
+    _promotable_types = {None, "", "env_procedure", "efficiency_tip"}
+    pending_rules = [c for c in pending_candidates if c.get("candidate_type") in {None, "", "env_procedure"}]
+    non_promotable_proposals = [c for c in pending_candidates if c.get("candidate_type") not in _promotable_types]
     dismissed_cache: dict[str, dict] = {}
     active_tips = []
     for c in pending_candidates:
@@ -378,6 +380,12 @@ def build_briefing_with_telemetry(ws):
     else:
         lines.append("• Incremental Learning Status: Up to date (0 pending candidate rules in staging).")
         lines.append("\n[MANDATORY OPENING ACKNOWLEDGMENT]: In your opening response of any session or status briefing, you MUST explicitly display the Incremental Learning Status line to the user: '• Incremental Learning: Up to date (0 pending candidate rules in staging)' so the user has immediate visual confirmation that the startup scan completed.")
+
+    if non_promotable_proposals:
+        lines.append(
+            f"• Pending discovery/other proposal(s): {len(non_promotable_proposals)} item(s) in staging "
+            "(review with agy-promote --list)."
+        )
 
     lines.append("[Session initialized with automated state injection. You do not need to ask for a memory refresh.]")
 
