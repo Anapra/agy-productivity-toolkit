@@ -1,0 +1,181 @@
+"""Deterministic, fail-closed quota circuit breaker for AGY-owned model calls."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import time
+from typing import Any
+
+DEFAULT_5H_THRESHOLD = 0.80
+DEFAULT_WEEKLY_THRESHOLD = 0.25
+DEFAULT_MAX_AGE_SECONDS = 300.0
+
+BUCKET_THRESHOLDS: dict[str, float] = {
+    "gemini-5h": DEFAULT_5H_THRESHOLD,
+    "claude-5h": DEFAULT_5H_THRESHOLD,
+    "gemini-weekly": DEFAULT_WEEKLY_THRESHOLD,
+    "claude-weekly": DEFAULT_WEEKLY_THRESHOLD,
+}
+
+_SAFE_ENV_KEYS = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "AGY_CLI_HOME")
+
+
+def extract_quota_buckets(snapshot: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Extract normalized quota buckets from an `agy usage --json` snapshot."""
+    if not isinstance(snapshot, dict):
+        return {}
+    cmd_obj = snapshot.get("command")
+    if not isinstance(cmd_obj, dict):
+        return {}
+    data_obj = cmd_obj.get("data")
+    if not isinstance(data_obj, dict):
+        return {}
+    groups = data_obj.get("groups")
+    if not isinstance(groups, list):
+        return {}
+
+    buckets_out: dict[str, dict[str, Any]] = {}
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        raw_buckets = grp.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            bid = str(b.get("id") or "").strip()
+            rem = b.get("remaining_fraction")
+            if not bid or isinstance(rem, bool) or not isinstance(rem, (int, float)):
+                continue
+            rem_f = float(rem)
+            if not math.isfinite(rem_f) or rem_f < 0.0 or rem_f > 1.0:
+                continue
+            buckets_out[bid] = {
+                "remaining_fraction": rem_f,
+                "reset_time": str(b.get("reset_time") or ""),
+                "window": str(b.get("window") or ""),
+            }
+    return buckets_out
+
+
+def infer_bucket_id(model: str = "", bucket_id: str | None = None) -> str:
+    """Resolve the quota bucket ID for a requested model or explicit bucket."""
+    if bucket_id and str(bucket_id).strip():
+        return str(bucket_id).strip()
+    m = (model or "").lower()
+    if "claude" in m:
+        return "claude-5h"
+    return "gemini-5h"
+
+
+def get_bucket_threshold(bucket_id: str, thresholds: dict[str, float] | None = None) -> float:
+    """Return the minimum required remaining fraction for `bucket_id`."""
+    if thresholds and bucket_id in thresholds:
+        return float(thresholds[bucket_id])
+    if bucket_id in BUCKET_THRESHOLDS:
+        return BUCKET_THRESHOLDS[bucket_id]
+    if bucket_id.endswith("-weekly"):
+        return DEFAULT_WEEKLY_THRESHOLD
+    return DEFAULT_5H_THRESHOLD
+
+
+def capture_quota_snapshot(timeout: float = 15.0) -> dict[str, Any] | None:
+    """Capture account quota usage via `agy usage --json` without leaking secrets."""
+    env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
+    env["AGY_DISABLE_HOOKS"] = "1"
+    try:
+        proc = subprocess.run(
+            ["agy", "usage", "--json"],
+            shell=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            return {"error": f"agy_usage_exit_{proc.returncode}"}
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return {"error": "empty_quota_output"}
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {"error": "invalid_quota_root"}
+        parsed.setdefault("captured_at", time.time())
+        return parsed
+    except subprocess.TimeoutExpired:
+        return {"error": "quota_command_timeout"}
+    except json.JSONDecodeError:
+        return {"error": "malformed_quota_json"}
+    except Exception:
+        return {"error": "quota_command_unavailable"}
+
+
+def evaluate_quota_snapshot(
+    snapshot: dict[str, Any] | None,
+    *,
+    model: str = "",
+    bucket_id: str | None = None,
+    thresholds: dict[str, float] | None = None,
+    max_age_seconds: float | None = DEFAULT_MAX_AGE_SECONDS,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Deterministically evaluate a quota snapshot; fail closed on any missing/stale/low bucket."""
+    target_bucket = infer_bucket_id(model, bucket_id)
+    req_threshold = get_bucket_threshold(target_bucket, thresholds)
+
+    if not isinstance(snapshot, dict) or not snapshot:
+        return {"allowed": False, "reason": "quota_unavailable", "bucket_id": target_bucket, "threshold": req_threshold}
+    if snapshot.get("error"):
+        return {"allowed": False, "reason": f"quota_error:{snapshot.get('error')}", "bucket_id": target_bucket, "threshold": req_threshold}
+
+    captured_at = snapshot.get("captured_at")
+    if captured_at is not None and max_age_seconds is not None:
+        try:
+            age = (now_ts if now_ts is not None else time.time()) - float(captured_at)
+            if age > float(max_age_seconds) or age < -60.0:
+                return {"allowed": False, "reason": "stale_quota_snapshot", "bucket_id": target_bucket, "threshold": req_threshold}
+        except (TypeError, ValueError):
+            return {"allowed": False, "reason": "invalid_quota_timestamp", "bucket_id": target_bucket, "threshold": req_threshold}
+
+    buckets = extract_quota_buckets(snapshot)
+    if target_bucket not in buckets:
+        return {"allowed": False, "reason": f"missing_quota_bucket:{target_bucket}", "bucket_id": target_bucket, "threshold": req_threshold}
+
+    rem = buckets[target_bucket]["remaining_fraction"]
+    if rem < req_threshold:
+        return {
+            "allowed": False,
+            "reason": f"quota_below_threshold:{target_bucket} ({rem:.4f} < {req_threshold:.2f})",
+            "bucket_id": target_bucket,
+            "remaining_fraction": rem,
+            "threshold": req_threshold,
+        }
+
+    return {
+        "allowed": True,
+        "reason": "quota_ok",
+        "bucket_id": target_bucket,
+        "remaining_fraction": rem,
+        "threshold": req_threshold,
+    }
+
+
+def check_quota_preflight(
+    *,
+    model: str = "",
+    bucket_id: str | None = None,
+    thresholds: dict[str, float] | None = None,
+    max_age_seconds: float | None = DEFAULT_MAX_AGE_SECONDS,
+) -> dict[str, Any]:
+    """Capture live quota and evaluate circuit-breaker policy."""
+    snap = capture_quota_snapshot()
+    return evaluate_quota_snapshot(
+        snap,
+        model=model,
+        bucket_id=bucket_id,
+        thresholds=thresholds,
+        max_age_seconds=max_age_seconds,
+    )
