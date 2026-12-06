@@ -89,6 +89,38 @@ class TestQuotaGuard(unittest.TestCase):
             res = check_quota_preflight(model="gemini-3-flash")
             self.assertFalse(res["allowed"])
 
+    def test_fallback_usage_enforces_zero_turns_and_epoch_sentinel(self):
+        from agy_toolkit.quota_guard import check_quota_preflight, evaluate_quota_snapshot
+
+        snap_untouched = _snapshot([
+            {"id": "gemini-5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z", "window": "5h"}
+        ])
+        self.assertTrue(evaluate_quota_snapshot(snap_untouched, bucket_id="gemini-5h")["allowed"])
+
+        # Fallback succeeds when num_turns == 0
+        def _fake_subproc_ok(cmd, **kwargs):
+            if cmd[:2] == ["agy", "usage"]:
+                return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="unknown subcommand")
+            fb_payload = dict(snap_untouched)
+            fb_payload["num_turns"] = 0
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout=json.dumps(fb_payload), stderr="")
+
+        with patch("agy_toolkit.quota_guard.subprocess.run", side_effect=_fake_subproc_ok):
+            self.assertTrue(check_quota_preflight(model="gemini-3-flash")["allowed"])
+
+        # Fallback fails closed when num_turns != 0 (anti-billing guard)
+        def _fake_subproc_billed(cmd, **kwargs):
+            if cmd[:2] == ["agy", "usage"]:
+                return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="unknown")
+            fb_payload = dict(snap_untouched)
+            fb_payload["num_turns"] = 1
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout=json.dumps(fb_payload), stderr="")
+
+        with patch("agy_toolkit.quota_guard.subprocess.run", side_effect=_fake_subproc_billed):
+            res = check_quota_preflight(model="gemini-3-flash")
+            self.assertFalse(res["allowed"])
+            self.assertIn("nonzero_turns", res["reason"])
+
     def test_eval_models_denial_blocks_primary_and_fallback_attempts(self):
         from agy_toolkit import eval_models
 

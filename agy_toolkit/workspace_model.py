@@ -39,6 +39,41 @@ def _get_git_head(ws_real: str) -> str:
         return ""
 
 
+def _shallow_agents_walk_sig(ws_real: str, max_depth: int = 3, max_entries: int = 200) -> list[int]:
+    """Bounded shallow os.lstat walk of .agents/ so nested rule/skill edits invalidate cache."""
+    agents_dir = os.path.join(ws_real, ".agents")
+    if not os.path.isdir(agents_dir):
+        return [0, 0]
+    count = 0
+    max_mtime_ns = 0
+    stack: list[tuple[str, int]] = [(agents_dir, 0)]
+    while stack and count < max_entries:
+        cur_dir, depth = stack.pop()
+        try:
+            st_dir = os.lstat(cur_dir)
+            max_mtime_ns = max(max_mtime_ns, int(st_dir.st_mtime_ns))
+        except OSError:
+            continue
+        if depth >= max_depth:
+            continue
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    if count >= max_entries:
+                        break
+                    count += 1
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        max_mtime_ns = max(max_mtime_ns, int(st.st_mtime_ns))
+                        if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                            stack.append((entry.path, depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return [count, max_mtime_ns]
+
+
 def _compute_invalidation_key(ws_real: str) -> dict[str, Any]:
     def _mtime(rel: str) -> float | None:
         p = os.path.join(ws_real, rel)
@@ -51,7 +86,7 @@ def _compute_invalidation_key(ws_real: str) -> dict[str, Any]:
         "git_head": _get_git_head(ws_real),
         "pyproject_mtime": _mtime("pyproject.toml"),
         "package_json_mtime": _mtime("package.json"),
-        "agents_dir_mtime": _mtime(".agents"),
+        "agents_walk_sig": _shallow_agents_walk_sig(ws_real),
     }
 
 

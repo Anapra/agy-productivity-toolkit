@@ -64,9 +64,11 @@ def _is_secret_path(target_real: str) -> bool:
 
 
 def _is_supervisor_state_path(target_real: str, cwd: str) -> bool:
-    sup_dir = os.path.realpath(os.path.join(os.path.realpath(cwd), ".agy", "supervisor"))
-    if target_real == sup_dir or target_real.startswith(sup_dir + os.sep):
-        return True
+    ws_real = os.path.realpath(cwd)
+    for rel in (os.path.join(".agy", "supervisor"), ".antigravitycli"):
+        prot_dir = os.path.realpath(os.path.join(ws_real, rel))
+        if target_real == prot_dir or target_real.startswith(prot_dir + os.sep):
+            return True
     ext_sup = os.environ.get("AGY_SUPERVISOR_STATE_DIR", "").strip()
     if ext_sup:
         ext_real = os.path.realpath(ext_sup)

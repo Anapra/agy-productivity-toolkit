@@ -5,6 +5,8 @@ import json
 import os
 from typing import Any
 
+from agy_toolkit import config
+from agy_toolkit.miner_core import validate_transcript_path
 from agy_toolkit.objective_guard import load_objective_contract
 from agy_toolkit.rule_registry import parse_mined_rules
 
@@ -30,6 +32,7 @@ def build_goal_context(
     contract_path: str | None = None,
     contract: dict[str, Any] | None = None,
     immediate_task: str = "",
+    artifact_dir: str | None = None,
 ) -> dict[str, Any]:
     """Assemble compact Project Goal -> Active Objective -> Immediate Task hierarchy from explicit artifacts."""
     ws_real = os.path.realpath(workspace_dir)
@@ -51,6 +54,13 @@ def build_goal_context(
     goal_data, goal_file = _load_explicit_goal_file(ws_real)
     if goal_file and goal_data is not None:
         sources.append(goal_file)
+
+    # Bind brain artifact directory strictly via hook-supplied artifactDirectoryPath inside AGY_CLI_HOME/brain
+    if artifact_dir:
+        brain_root = os.path.join(config.get_cli_home(), "brain")
+        art_real = validate_transcript_path(artifact_dir, brain_root)
+        if art_real and os.path.isdir(art_real):
+            sources.append(art_real)
 
     project_goal = None
     if goal_data and isinstance(goal_data.get("project_goal"), str) and goal_data["project_goal"].strip():

@@ -82,8 +82,21 @@ def get_bucket_threshold(bucket_id: str, thresholds: dict[str, float] | None = N
     return DEFAULT_5H_THRESHOLD
 
 
+def _parse_fallback_usage_output(raw: str) -> dict[str, Any] | None:
+    """Parse `agy -p /usage --output-format json` only when strict anti-billing `num_turns == 0` holds."""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if parsed.get("num_turns") != 0:
+        return {"error": "quota_fallback_nonzero_turns"}
+    return parsed
+
+
 def capture_quota_snapshot(timeout: float = 15.0) -> dict[str, Any] | None:
-    """Capture account quota usage via `agy usage --json` without leaking secrets."""
+    """Capture account quota usage via `agy usage --json` with anti-billing `/usage` fallback."""
     env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
     env["AGY_DISABLE_HOOKS"] = "1"
     try:
@@ -95,20 +108,40 @@ def capture_quota_snapshot(timeout: float = 15.0) -> dict[str, Any] | None:
             text=True,
             timeout=timeout,
         )
-        if proc.returncode != 0:
-            return {"error": f"agy_usage_exit_{proc.returncode}"}
-        raw = (proc.stdout or "").strip()
-        if not raw:
-            return {"error": "empty_quota_output"}
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            return {"error": "invalid_quota_root"}
-        parsed.setdefault("captured_at", time.time())
-        return parsed
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            parsed = json.loads((proc.stdout or "").strip())
+            if isinstance(parsed, dict) and extract_quota_buckets(parsed):
+                parsed.setdefault("captured_at", time.time())
+                return parsed
     except subprocess.TimeoutExpired:
         return {"error": "quota_command_timeout"}
-    except json.JSONDecodeError:
-        return {"error": "malformed_quota_json"}
+    except Exception:
+        pass
+
+    # Fallback for CLI < 1.5.22: zero-turn `-p /usage --output-format json --print-timeout 20s`
+    try:
+        fb = subprocess.run(
+            ["agy", "-p", "/usage", "--output-format", "json", "--print-timeout", "20s"],
+            shell=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=22.0,
+        )
+        if fb.returncode != 0:
+            return {"error": f"agy_usage_exit_{fb.returncode}"}
+        raw = (fb.stdout or "").strip()
+        if not raw:
+            return {"error": "empty_quota_output"}
+        parsed_fb = _parse_fallback_usage_output(raw)
+        if parsed_fb is None:
+            return {"error": "malformed_quota_json"}
+        if parsed_fb.get("error"):
+            return parsed_fb
+        parsed_fb.setdefault("captured_at", time.time())
+        return parsed_fb
+    except subprocess.TimeoutExpired:
+        return {"error": "quota_command_timeout"}
     except Exception:
         return {"error": "quota_command_unavailable"}
 

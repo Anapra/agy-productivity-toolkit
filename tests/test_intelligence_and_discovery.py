@@ -120,6 +120,43 @@ class TestIntelligenceAndDiscovery(unittest.TestCase):
             m3 = get_workspace_model(str(ws), cli_home=str(cli_home))
             self.assertNotEqual(m1["invalidation_key"], m3["invalidation_key"])
 
+            # Nested .agents/rules/r.md edit DOES invalidate via shallow lstat walk
+            (ws / ".agents" / "rules").mkdir(parents=True)
+            (ws / ".agents" / "rules" / "r.md").write_text("rule 1", encoding="utf-8")
+            m4 = get_workspace_model(str(ws), cli_home=str(cli_home))
+            self.assertNotEqual(m3["invalidation_key"], m4["invalidation_key"])
+
+    def test_fully_idle_false_and_antigravitycli_protection(self):
+        import io
+        from contextlib import redirect_stdout
+        from agy_toolkit import universal_stop_miner
+        from agy_toolkit.objective_guard import evaluate_objective_scope
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            contract = Path(tmp) / "c.json"
+            contract.write_text(json.dumps({"objective_id": "idle-test", "permitted_targets": [str(ws)]}), encoding="utf-8")
+
+            # .antigravitycli/ is protected even inside permitted_targets
+            res = evaluate_objective_scope(
+                {"name": "write_file", "args": {"TargetFile": str(ws / ".antigravitycli" / "x.json")}},
+                str(ws),
+                {"objective_id": "idle-test", "permitted_targets": [str(ws)]},
+            )
+            self.assertEqual(res["decision"], "deny")
+
+            # fullyIdle=false skips supervisor redirect
+            payload = json.dumps({"cwd": str(ws), "conversationId": "s-idle", "fullyIdle": False})
+            with patch.dict(os.environ, {"AGY_OBJECTIVE_CONTRACT": str(contract)}), \
+                 patch("agy_toolkit.universal_stop_miner.run_stop_mine_with_stats", return_value=(0, {"workspace": str(ws)})), \
+                 patch("agy_toolkit.universal_stop_miner.emit_hook_event"), \
+                 patch("sys.stdin", io.StringIO(payload)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    universal_stop_miner.main()
+                self.assertEqual(json.loads(buf.getvalue().strip()).get("decision"), "stop")
+
     def test_pending_trigger_dedup_and_discover_workflow(self):
         from agy_toolkit.discover import load_pending_trigger, pending_trigger_path, record_pending_discovery_trigger, run_discovery
         from agy_toolkit.promote_candidate import load_candidates
