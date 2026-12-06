@@ -96,9 +96,33 @@ def main():
                     )
                     sup_resp = to_stop_hook_response(sup_decision)
                     stop_out = sup_resp if sup_resp.get("decision") == "continue" else {}
+                    if sup_decision.state.value in ("redirect", "escalate"):
+                        try:
+                            from agy_toolkit.discover import record_pending_discovery_trigger
+
+                            record_pending_discovery_trigger(
+                                stats["workspace"],
+                                trigger_type=f"supervisor_{sup_decision.state.value}",
+                                objective_ref=obj_id,
+                                evidence_ref=sup_decision.reason,
+                            )
+                        except Exception:
+                            pass
             except Exception as sup_exc:
                 err = sup_exc
                 stop_out = {"decision": "stop"}
+        if advisor_staged > 0 or miner_staged > 0:
+            try:
+                from agy_toolkit.discover import record_pending_discovery_trigger
+
+                t_type = "advisor_friction" if advisor_staged > 0 else "env_recovery_pattern"
+                record_pending_discovery_trigger(
+                    stats["workspace"],
+                    trigger_type=t_type,
+                    evidence_ref=f"miner={miner_staged},advisor={advisor_staged}",
+                )
+            except Exception:
+                pass
         print(json.dumps(stop_out))
     except Exception as exc:
         ok = False

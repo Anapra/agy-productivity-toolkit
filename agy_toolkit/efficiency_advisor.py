@@ -113,8 +113,10 @@ def _scan_builtin_skills(skills_dir: str = BUILTIN_SKILLS_DIR) -> tuple[list[dic
             sig_parts.append(f"{entry}:{int(st.st_mtime)}:{st.st_size}")
             name = entry
             desc = ""
-            with open(skill_md, "r", encoding="utf-8") as f:
-                head = f.read(2048)
+            with open(skill_md, "rb") as f:
+                raw_bytes = f.read()
+            head = raw_bytes[:2048].decode("utf-8", errors="replace")
+            rev = hashlib.sha256(raw_bytes).hexdigest()[:12]
             fm = re.match(r"\A---\s*\n(.*?)\n---", head, re.DOTALL)
             if fm:
                 fm_text = fm.group(1)
@@ -124,7 +126,15 @@ def _scan_builtin_skills(skills_dir: str = BUILTIN_SKILLS_DIR) -> tuple[list[dic
                     name = nm.group(1).strip().strip("\"'")
                 if dm:
                     desc = dm.group(1).strip().strip("\"'")
-            entries.append({"dir": entry, "name": name, "description": desc[:160]})
+            entries.append({
+                "dir": entry,
+                "name": name,
+                "description": desc[:160],
+                "scope": "global",
+                "source": "builtin",
+                "revision": rev,
+                "approval": "builtin",
+            })
         except Exception:
             continue
     return entries, "|".join(sig_parts)
@@ -168,13 +178,33 @@ def _parse_models_output(models_text: str) -> list[str]:
     return sorted(set(models))
 
 
+def migrate_capability_cache(data: dict[str, Any]) -> dict[str, Any]:
+    """Ensure capability entries carry scope/source/revision/approval without manufacturing provenance."""
+    if not isinstance(data, dict):
+        return {}
+    skills = data.get("builtin_skills")
+    if isinstance(skills, list):
+        migrated_skills = []
+        for sk in skills:
+            if not isinstance(sk, dict):
+                continue
+            item = dict(sk)
+            item.setdefault("scope", "unknown")
+            item.setdefault("source", "unknown")
+            item.setdefault("revision", "unknown")
+            item.setdefault("approval", "unknown")
+            migrated_skills.append(item)
+        data["builtin_skills"] = migrated_skills
+    return data
+
+
 def load_capability_cache(cache_path: str = CAPABILITY_CACHE_PATH) -> dict[str, Any]:
     if not cache_path or not os.path.exists(cache_path):
         return {}
     try:
         with open(cache_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            return migrate_capability_cache(data) if isinstance(data, dict) else {}
     except Exception:
         return {}
 

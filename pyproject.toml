@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-productivity-toolkit"
-version = "2.0.0"
+version = "2.1.0"
 description = "AGY Engineering Productivity & Human-Supervised Continuous Improvement Toolkit (Python 3.11+ stdlib-only)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -56,6 +56,7 @@ agy-quality-report = "agy_toolkit.learning_quality_report:main"
 agy-eval-models = "agy_toolkit.eval_models:main"
 agy-routed = "agy_toolkit.agy_routed:main"
 agy-latency = "agy_toolkit.hook_latency_report:main"
+agy-discover = "agy_toolkit.discover:main"
 
 [tool.setuptools.packages.find]
 include = ["agy_toolkit*", "benchmarks*"]
