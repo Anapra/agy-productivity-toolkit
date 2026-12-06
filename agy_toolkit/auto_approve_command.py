@@ -684,6 +684,9 @@ def main():
         if contract_err:
             decision_dict = {"decision": "deny", "reason": contract_err}
             rule_id = "deny_malformed_contract"
+        elif contract_path and contract is None:
+            decision_dict = {"decision": "deny", "reason": "Objective contract unavailable or invalid"}
+            rule_id = "deny_missing_contract"
         else:
             guard_decision = evaluate_objective_scope(
                 tool_call if isinstance(tool_call, dict) else {},
@@ -696,15 +699,32 @@ def main():
                 rule_id = "objective_scope_allow" if guard_decision.get("decision") == "allow" else "deny_objective_scope"
             elif tool_name == "run_command":
                 decision_dict, rule_id = evaluate_command_with_rule(command, payload)
+                if contract is not None and decision_dict.get("decision") in ("ask", "force_ask") and contract.get("on_ask", "deny") != "ask":
+                    orig_reason = decision_dict.get("reason") or rule_id
+                    decision_dict = {
+                        "decision": "deny",
+                        "reason": f"Denied under active objective contract (on_ask=deny): {orig_reason}",
+                    }
+                    rule_id = "deny_objective_on_ask"
             else:
                 rule_id = "default_ask"
+                if contract is not None and contract.get("on_ask", "deny") != "ask":
+                    decision_dict = {
+                        "decision": "deny",
+                        "reason": f"Denied under active objective contract (on_ask=deny): {tool_name or 'unknown'}",
+                    }
+                    rule_id = "deny_objective_on_ask"
 
         print(json.dumps(decision_dict))
     except Exception as exc:
         ok = False
         err = exc
-        rule_id = "invalid_payload"
-        decision_dict = {"decision": "ask"}
+        if os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip():
+            rule_id = "deny_guard_exception"
+            decision_dict = {"decision": "deny", "reason": f"Objective guard error: {exc}"}
+        else:
+            rule_id = "invalid_payload"
+            decision_dict = {"decision": "ask"}
         print(json.dumps(decision_dict))
     finally:
         emit_hook_event(

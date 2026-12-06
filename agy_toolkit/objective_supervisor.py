@@ -346,6 +346,6 @@ def to_stop_hook_response(decision: SupervisorDecision) -> dict[str, Any]:
     if decision.state == SupervisorState.REDIRECT:
         return {
             "decision": "continue",
-            "systemMessage": decision.guidance,
+            "reason": decision.guidance,
         }
     return {}

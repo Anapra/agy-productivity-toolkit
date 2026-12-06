@@ -45,6 +45,9 @@ def load_objective_contract(contract_path: str | None) -> tuple[dict[str, Any] |
     expires_at = data.get("expires_at")
     if expires_at is not None and (isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))):
         return None, "Malformed objective contract: expires_at must be a number"
+    on_ask = data.get("on_ask")
+    if on_ask is not None and on_ask not in ("deny", "ask"):
+        return None, "Malformed objective contract: on_ask must be 'deny' or 'ask'"
     return data, None
 
 
