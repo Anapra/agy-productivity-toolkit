@@ -39,21 +39,40 @@ class TestQuotaGuard(unittest.TestCase):
         self.assertTrue(res["allowed"])
         self.assertEqual(res["bucket_id"], "gemini-5h")
 
-    def test_historical_5h_and_weekly_thresholds(self):
+    def test_split_5h_and_weekly_thresholds(self):
         from agy_toolkit.quota_guard import evaluate_quota_snapshot
 
-        # Historical regression: gemini-5h at 0.0896 < 0.80 is DENIED
-        snap_low_5h = _snapshot([
-            {"id": "gemini-5h", "remaining_fraction": 0.0896, "window": "5h"},
-            {"id": "gemini-weekly", "remaining_fraction": 0.484, "window": "weekly"},
+        # 5h = 0.7130, weekly = 0.60 -> ALLOW
+        s_ok = _snapshot([
+            {"id": "gemini-5h", "remaining_fraction": 0.7130, "window": "5h"},
+            {"id": "gemini-weekly", "remaining_fraction": 0.60, "window": "weekly"},
         ])
-        res_5h = evaluate_quota_snapshot(snap_low_5h, bucket_id="gemini-5h")
-        self.assertFalse(res_5h["allowed"])
-        self.assertIn("below_threshold", res_5h["reason"])
+        self.assertTrue(evaluate_quota_snapshot(s_ok, model="gemini-4-hydrogen-low")["allowed"])
 
-        # Historical regression: gemini-weekly at 0.484 passes weekly threshold (0.25)
-        res_wk = evaluate_quota_snapshot(snap_low_5h, bucket_id="gemini-weekly")
-        self.assertTrue(res_wk["allowed"])
+        # 5h = 0.10, weekly = 0.50 -> ALLOW (exact boundary)
+        s_edge = _snapshot([
+            {"id": "gemini-5h", "remaining_fraction": 0.10, "window": "5h"},
+            {"id": "gemini-weekly", "remaining_fraction": 0.50, "window": "weekly"},
+        ])
+        self.assertTrue(evaluate_quota_snapshot(s_edge, model="gemini-4-hydrogen-low")["allowed"])
+
+        # 5h = 0.099, weekly = 0.80 -> DENY (5h below 0.10)
+        s_low_5h = _snapshot([
+            {"id": "gemini-5h", "remaining_fraction": 0.099, "window": "5h"},
+            {"id": "gemini-weekly", "remaining_fraction": 0.80, "window": "weekly"},
+        ])
+        r_5h = evaluate_quota_snapshot(s_low_5h, model="gemini-4-hydrogen-low")
+        self.assertFalse(r_5h["allowed"])
+        self.assertIn("gemini-5h", r_5h["reason"])
+
+        # 5h = 0.90, weekly = 0.499 -> DENY (weekly below 0.50)
+        s_low_wk = _snapshot([
+            {"id": "gemini-5h", "remaining_fraction": 0.90, "window": "5h"},
+            {"id": "gemini-weekly", "remaining_fraction": 0.499, "window": "weekly"},
+        ])
+        r_wk = evaluate_quota_snapshot(s_low_wk, model="gemini-4-hydrogen-low")
+        self.assertFalse(r_wk["allowed"])
+        self.assertIn("gemini-weekly", r_wk["reason"])
 
     def test_fail_closed_on_missing_malformed_stale_or_error_snapshot(self):
         from agy_toolkit.quota_guard import evaluate_quota_snapshot

@@ -8,8 +8,8 @@ import subprocess
 import time
 from typing import Any
 
-DEFAULT_5H_THRESHOLD = 0.80
-DEFAULT_WEEKLY_THRESHOLD = 0.25
+DEFAULT_5H_THRESHOLD = 0.10
+DEFAULT_WEEKLY_THRESHOLD = 0.50
 DEFAULT_MAX_AGE_SECONDS = 300.0
 
 BUCKET_THRESHOLDS: dict[str, float] = {
@@ -174,25 +174,35 @@ def evaluate_quota_snapshot(
             return {"allowed": False, "reason": "invalid_quota_timestamp", "bucket_id": target_bucket, "threshold": req_threshold}
 
     buckets = extract_quota_buckets(snapshot)
-    if target_bucket not in buckets:
-        return {"allowed": False, "reason": f"missing_quota_bucket:{target_bucket}", "bucket_id": target_bucket, "threshold": req_threshold}
+    check_buckets = [target_bucket]
+    if not bucket_id:
+        family = "claude" if "claude" in (model or "").lower() else "gemini"
+        weekly_b = f"{family}-weekly"
+        if weekly_b not in check_buckets and weekly_b in buckets:
+            check_buckets.append(weekly_b)
 
-    rem = buckets[target_bucket]["remaining_fraction"]
-    if rem < req_threshold:
-        return {
-            "allowed": False,
-            "reason": f"quota_below_threshold:{target_bucket} ({rem:.4f} < {req_threshold:.2f})",
-            "bucket_id": target_bucket,
-            "remaining_fraction": rem,
-            "threshold": req_threshold,
-        }
+    for b_id in check_buckets:
+        b_thresh = get_bucket_threshold(b_id, thresholds)
+        if b_id not in buckets:
+            return {"allowed": False, "reason": f"missing_quota_bucket:{b_id}", "bucket_id": b_id, "threshold": b_thresh}
+        rem = buckets[b_id]["remaining_fraction"]
+        if rem < b_thresh:
+            return {
+                "allowed": False,
+                "reason": f"quota_below_threshold:{b_id} ({rem:.4f} < {b_thresh:.2f})",
+                "bucket_id": b_id,
+                "remaining_fraction": rem,
+                "threshold": b_thresh,
+            }
 
+    rem_primary = buckets[target_bucket]["remaining_fraction"]
     return {
         "allowed": True,
         "reason": "quota_ok",
         "bucket_id": target_bucket,
-        "remaining_fraction": rem,
+        "remaining_fraction": rem_primary,
         "threshold": req_threshold,
+        "buckets": {b: buckets[b]["remaining_fraction"] for b in check_buckets},
     }
 
 
