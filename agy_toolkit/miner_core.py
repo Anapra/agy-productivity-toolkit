@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -680,8 +681,38 @@ def extract_from_transcript(
     return cands, max_step, total_steps, last_user_idx
 
 
+def _normalize_identity_text(value):
+    return re.sub(r"\s+", " ", str(value or "").strip())
+
+
+def compute_procedure_fingerprint(item):
+    """Return a deterministic semantic fingerprint without raw transcript or secrets."""
+    ctype = str(item.get("candidate_type") or "").strip()
+    tip_key = str(item.get("tip_key") or "").strip()
+    proc_text = _normalize_identity_text(
+        item.get("procedure") or item.get("proposed_rule") or item.get("matchedRule") or ""
+    )
+    pos_boundary = _normalize_identity_text(item.get("positive_boundary") or "")
+    neg_boundary = _normalize_identity_text(item.get("negative_boundary") or "")
+    payload = json.dumps(
+        {
+            "candidate_type": ctype,
+            "tip_key": tip_key,
+            "procedure": proc_text,
+            "positive_boundary": pos_boundary,
+            "negative_boundary": neg_boundary,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def _dedup_key(item):
-    if item.get("candidate_type") in ("efficiency_tip", "env_procedure") and item.get("tip_key"):
+    ctype = item.get("candidate_type")
+    if ctype == "env_procedure" and item.get("tip_key"):
+        return ("env_procedure", str(item.get("tip_key")).strip(), compute_procedure_fingerprint(item))
+    if ctype == "efficiency_tip" and item.get("tip_key"):
         return ("efficiency_tip", str(item.get("tip_key")).strip())
     cid = str(item.get("conversation_id") or "").strip()
     step_idx = item.get("stepIndex")
@@ -690,8 +721,57 @@ def _dedup_key(item):
     return ("legacy_raw", str(item.get("raw", "")).strip().lower(), step_idx)
 
 
+def _merge_bounded_list(existing, incoming, *, limit=20):
+    merged = list(existing or [])
+    seen = set()
+    deduped = []
+    for item in merged + list(incoming or []):
+        marker = json.dumps(item, sort_keys=True) if isinstance(item, dict) else str(item)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        deduped.append(item)
+    return deduped[-limit:]
+
+
+def merge_pending_candidate(existing, incoming):
+    """Merge bounded provenance and hit counts from an incoming pending duplicate."""
+    merged = dict(existing)
+    if incoming.get("procedure_fingerprint") and not merged.get("procedure_fingerprint"):
+        merged["procedure_fingerprint"] = incoming["procedure_fingerprint"]
+    ex_prov = existing.get("provenance")
+    in_prov = incoming.get("provenance")
+    if isinstance(ex_prov, dict) or isinstance(in_prov, dict):
+        ex_p = dict(ex_prov) if isinstance(ex_prov, dict) else {}
+        in_p = dict(in_prov) if isinstance(in_prov, dict) else {}
+        ex_p["conversation_ids"] = _merge_bounded_list(
+            ex_p.get("conversation_ids"), in_p.get("conversation_ids"), limit=20
+        )
+        ex_p["recovery_sessions"] = _merge_bounded_list(
+            ex_p.get("recovery_sessions"), in_p.get("recovery_sessions"), limit=20
+        )
+        ex_p["sample_steps"] = _merge_bounded_list(
+            ex_p.get("sample_steps"), in_p.get("sample_steps"), limit=5
+        )
+        first_vals = [v for v in (ex_p.get("first_seen"), in_p.get("first_seen")) if v]
+        last_vals = [v for v in (ex_p.get("last_seen"), in_p.get("last_seen")) if v]
+        if first_vals:
+            ex_p["first_seen"] = min(first_vals)
+        if last_vals:
+            ex_p["last_seen"] = max(last_vals)
+        merged["provenance"] = ex_p
+    if "pre_promotion_hits" in existing or "pre_promotion_hits" in incoming:
+        merged["pre_promotion_hits"] = max(
+            int(existing.get("pre_promotion_hits", 0) or 0),
+            int(incoming.get("pre_promotion_hits", 0) or 0),
+        )
+    if incoming.get("timestamp") and (not merged.get("timestamp") or incoming["timestamp"] > merged["timestamp"]):
+        merged["timestamp"] = incoming["timestamp"]
+    return merged
+
+
 def append_deduped_candidates(workspace_dir, candidates):
-    """Append candidates deduped by (conversation_id, stepIndex) or tip_key atomically under flock."""
+    """Append candidates deduped by canonical semantic identity atomically under flock."""
     if not candidates:
         return 0
     staging_dir = os.path.join(workspace_dir, ".agents", "staging")
@@ -711,6 +791,7 @@ def append_deduped_candidates(workspace_dir, candidates):
     with file_lock(staging_file):
         existing_items = []
         existing_keys = set(promoted_tip_keys)
+        existing_by_key = {}
         if os.path.exists(staging_file):
             try:
                 with open(staging_file, "r", encoding="utf-8") as f:
@@ -718,26 +799,44 @@ def append_deduped_candidates(workspace_dir, candidates):
                         if line.strip():
                             try:
                                 parsed = json.loads(line)
+                                idx = len(existing_items)
                                 existing_items.append(parsed)
-                                if parsed.get("candidate_type") in ("efficiency_tip", "env_procedure") and parsed.get("status") not in (
+                                if parsed.get("candidate_type") == "efficiency_tip" and parsed.get("status") not in (
                                     "pending_human_review",
                                     "promoted",
                                 ):
                                     continue
-                                existing_keys.add(_dedup_key(parsed))
+                                k = _dedup_key(parsed)
+                                existing_keys.add(k)
+                                if k not in existing_by_key or parsed.get("status") in ("promoted", "rejected"):
+                                    existing_by_key[k] = idx
                             except Exception:
                                 pass
             except Exception:
                 pass
 
         new_items = []
+        modified = False
         for c in candidates:
+            if c.get("candidate_type") == "env_procedure" and not c.get("procedure_fingerprint"):
+                c = dict(c)
+                c["procedure_fingerprint"] = compute_procedure_fingerprint(c)
             k = _dedup_key(c)
+            if k in existing_by_key:
+                ex_idx = existing_by_key[k]
+                ex_row = existing_items[ex_idx]
+                if ex_row.get("status") == "pending_human_review" and c.get("status", "pending_human_review") == "pending_human_review":
+                    merged_row = merge_pending_candidate(ex_row, c)
+                    if merged_row != ex_row:
+                        existing_items[ex_idx] = merged_row
+                        modified = True
+                continue
             if k not in existing_keys:
                 existing_keys.add(k)
+                existing_by_key[k] = len(existing_items) + len(new_items)
                 new_items.append(c)
 
-        if new_items:
+        if new_items or modified:
             all_items = existing_items + new_items
             content = "".join(json.dumps(it) + "\n" for it in all_items)
             atomic_write_text(staging_file, content)
