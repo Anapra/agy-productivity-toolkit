@@ -329,6 +329,68 @@ class TestPhase3Activation(unittest.TestCase):
         self.assertEqual(c2["objective_id"], c1["objective_id"])
         self.assertEqual(c2["permitted_targets"], [os.path.realpath(self.ws)])
 
+    def test_followup_headings_stack_trace_and_config_preserve_contract(self):
+        p1 = {
+            "conversationId": "conv-trace-1",
+            "cwd": self.ws,
+            "workspacePaths": [self.ws],
+            "lastUserInput": "# Fix BigQuery ETL pipeline",
+        }
+        c1, _, _ = objective_guard.resolve_or_create_session_contract(p1, self.ws)
+
+        followups = [
+            "## Notes on the failing test\nLook at line 42.",
+            "# Error log from pytest\nAssertionError: 1 != 2",
+            "Traceback (most recent call last):\n  File \"etl.py\", line 88, in run\n    raise ValueError(\"bad partition date format in config.yaml\")\n{\"project_id\": \"demo\", \"dataset\": \"raw\", \"table\": \"events\"}",
+        ]
+        for msg in followups:
+            c_next, _, _ = objective_guard.resolve_or_create_session_contract(
+                dict(p1, lastUserInput=msg), self.ws
+            )
+            self.assertEqual(c_next["objective_id"], c1["objective_id"])
+
+    def test_unsupported_host_identifiers_ignored(self):
+        p1 = {
+            "conversationId": "conv-ids-1",
+            "cwd": self.ws,
+            "workspacePaths": [self.ws],
+            "lastUserInput": "# Fix ETL",
+            "taskId": "t-1",
+            "requestId": "req-1",
+            "turnId": "turn-1",
+        }
+        c1, _, _ = objective_guard.resolve_or_create_session_contract(p1, self.ws)
+        self.assertNotIn("host_task_id", c1)
+        self.assertTrue(c1["objective_id"].startswith("task_"))
+
+        # Changing turnId/requestId/taskId on follow-up does NOT reset contract
+        p2 = dict(p1, lastUserInput="approved", taskId="t-2", requestId="req-2", turnId="turn-2")
+        c2, _, _ = objective_guard.resolve_or_create_session_contract(p2, self.ws)
+        self.assertEqual(c2["objective_id"], c1["objective_id"])
+
+    def test_repeated_task_wording_gets_unique_objective_id_and_isolated_state(self):
+        p_a1 = {
+            "conversationId": "conv-rep-1",
+            "cwd": self.ws,
+            "workspacePaths": [self.ws],
+            "lastUserInput": "# Run pytest suite",
+        }
+        c_a1, _, _ = objective_guard.resolve_or_create_session_contract(p_a1, self.ws)
+        store = objective_supervisor.ObservationStore(self.ws)
+        store.record_redirect(c_a1["objective_id"], "conv-rep-1", "retry")
+
+        p_b = dict(p_a1, lastUserInput="New task: Audit schema")
+        c_b, _, _ = objective_guard.resolve_or_create_session_contract(p_b, self.ws)
+        self.assertNotEqual(c_b["objective_id"], c_a1["objective_id"])
+
+        # Repeating Task A wording via explicit new task gets a NEW unique objective_id
+        p_a2 = dict(p_a1, lastUserInput="New task: # Run pytest suite")
+        c_a2, _, _ = objective_guard.resolve_or_create_session_contract(p_a2, self.ws)
+        self.assertNotEqual(c_a2["objective_id"], c_a1["objective_id"])
+        self.assertNotEqual(c_a2["objective_id"], c_b["objective_id"])
+        self.assertEqual(store.get_redirect_state(c_a2["objective_id"], "conv-rep-1")["redirect_count"], 0)
+        self.assertEqual(store.get_redirect_state(c_a1["objective_id"], "conv-rep-1")["redirect_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
