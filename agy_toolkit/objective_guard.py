@@ -135,6 +135,56 @@ def _resolve_trusted_workspace_targets(
     return targets
 
 
+_NEW_TASK_HEADING_RE = re.compile(r"^#{1,3}\s+\S")
+_NEW_TASK_PREFIX_RE = re.compile(
+    r"^(?:new task|next task|switch to|now work on|separate task|unrelated task|start over|forget the previous)\b[:\s-]?",
+    re.IGNORECASE,
+)
+_NEW_TASK_SLASH_RE = re.compile(r"^/(?:spec|plan|goal|teamwork)\b", re.IGNORECASE)
+_CONTINUATION_PREFIX_RE = re.compile(
+    r"^(?:also|and|now|please|can you|could you|why|what about|check|fix|run|re-?run|update|try|approved|yes|ok|okay|continue|proceed)\b",
+    re.IGNORECASE,
+)
+
+
+def _token_set(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9_]{4,}", text.lower())}
+
+
+def _is_explicit_new_task(new_text: str, existing_contract: dict[str, Any]) -> bool:
+    """Distinguish an explicit new user task from ordinary follow-ups or ambiguous prompts."""
+    text = new_text.strip()
+    if not text:
+        return False
+    prev_summary = str(existing_contract.get("objective_summary") or "").strip()
+    if not prev_summary or text[:200] == prev_summary:
+        return False
+
+    if _NEW_TASK_HEADING_RE.match(text) or _NEW_TASK_PREFIX_RE.match(text) or _NEW_TASK_SLASH_RE.match(text):
+        return True
+
+    # Short follow-ups or continuation-phrased turns stay bound to the current task
+    if len(text) < 120 or _CONTINUATION_PREFIX_RE.match(text):
+        return False
+
+    new_tokens = _token_set(text[:400])
+    prev_tokens = _token_set(prev_summary)
+    if not new_tokens or not prev_tokens:
+        return False
+    overlap = len(new_tokens & prev_tokens) / max(1, len(new_tokens | prev_tokens))
+    return overlap < 0.15
+
+
+def _build_task_objective_id(safe_sess: str, user_obj: str, host_task_id: str = "", refresh_nonce: str = "") -> str:
+    import hashlib
+
+    if host_task_id:
+        return f"req_{_safe_session_id(host_task_id)[:24]}"
+    digest_src = f"{user_obj}\n{refresh_nonce}" if refresh_nonce else user_obj
+    task_hash = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:10]
+    return f"task_{safe_sess[:8]}_{task_hash}"
+
+
 def resolve_or_create_session_contract(
     payload: dict[str, Any],
     workspace_dir: str,
@@ -142,10 +192,10 @@ def resolve_or_create_session_contract(
     private_dir: str | None = None,
     create: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Resolve explicit AGY_OBJECTIVE_CONTRACT or a session-scoped contract from trusted host context.
+    """Resolve explicit AGY_OBJECTIVE_CONTRACT or a task-scoped contract from trusted host context.
 
     Returns (contract_dict, error_message, contract_path).
-    Remains inert (None, None, None) if no explicit contract and no reliable session context exist.
+    Remains inert (None, None, None) if no explicit contract and no reliable trusted context exist.
     """
     explicit_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
     if explicit_path:
@@ -165,19 +215,31 @@ def resolve_or_create_session_contract(
     auth_dir = _supervisor_auth_dir(workspace_dir)
     sess_contract_path = os.path.join(auth_dir, f"session_contract_{safe_sess}.json")
 
+    host_task_id = str(payload.get("taskId") or payload.get("requestId") or payload.get("turnId") or "").strip()
+    user_obj = _extract_trusted_user_objective(payload, workspace_dir)
+    now_ts = time.time()
+
+    existing: dict[str, Any] | None = None
+    existing_expired = False
     if os.path.exists(sess_contract_path):
-        contract, err = load_objective_contract(sess_contract_path)
-        if err or not contract:
-            return None, None, None
-        exp = contract.get("expires_at")
-        if exp is not None and exp <= time.time():
-            return None, None, None
-        return contract, None, sess_contract_path
+        loaded, err = load_objective_contract(sess_contract_path)
+        if not err and loaded:
+            exp = loaded.get("expires_at")
+            if exp is not None and exp <= now_ts:
+                existing_expired = True
+            else:
+                existing = loaded
+
+    if existing is not None:
+        # Preserve existing task contract on follow-ups or ambiguous boundaries
+        same_host_task = bool(host_task_id and existing.get("host_task_id") == host_task_id)
+        new_host_task = bool(host_task_id and existing.get("host_task_id") and existing.get("host_task_id") != host_task_id)
+        if same_host_task or (not new_host_task and not _is_explicit_new_task(user_obj, existing)):
+            return existing, None, sess_contract_path
 
     if not create:
-        return None, None, None
+        return (existing, None, sess_contract_path) if existing is not None else (None, None, None)
 
-    user_obj = _extract_trusted_user_objective(payload, workspace_dir)
     if not user_obj:
         return None, None, None
 
@@ -185,11 +247,12 @@ def resolve_or_create_session_contract(
     if not targets:
         return None, None, None
 
-    now_ts = time.time()
-    contract = {
+    refresh_nonce = f"{now_ts:.6f}" if existing_expired else ""
+    obj_id = _build_task_objective_id(safe_sess, user_obj, host_task_id=host_task_id, refresh_nonce=refresh_nonce)
+    contract: dict[str, Any] = {
         "schema_version": 1,
         "source": "host_session_context",
-        "objective_id": f"session_{safe_sess[:16]}",
+        "objective_id": obj_id,
         "objective_summary": user_obj[:200],
         "permitted_targets": targets,
         "on_ask": "ask",
@@ -198,6 +261,8 @@ def resolve_or_create_session_contract(
         "created_at": now_ts,
         "expires_at": now_ts + 12 * 3600,
     }
+    if host_task_id:
+        contract["host_task_id"] = host_task_id
 
     try:
         import tempfile
@@ -205,12 +270,6 @@ def resolve_or_create_session_contract(
 
         os.makedirs(auth_dir, exist_ok=True)
         with file_lock(sess_contract_path):
-            if os.path.exists(sess_contract_path):
-                existing, err = load_objective_contract(sess_contract_path)
-                if existing and not err:
-                    exp = existing.get("expires_at")
-                    if exp is None or exp > time.time():
-                        return existing, None, sess_contract_path
             fd, tmp_path = tempfile.mkstemp(prefix=".sc_", dir=auth_dir, text=True)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:

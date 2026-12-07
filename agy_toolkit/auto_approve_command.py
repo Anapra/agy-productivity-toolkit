@@ -713,8 +713,10 @@ def main():
                         sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
                         ObservationStore(ws_for_log).append(
                             {
+                                "workspace": os.path.realpath(ws_for_log),
                                 "objective_id": str(contract.get("objective_id", "default")),
                                 "session_id": sess_id,
+                                "step_id": payload.get("stepIdx") or int(time.time() * 1000),
                                 "tool_name": tool_name or "unknown",
                                 "outcome": "denied",
                                 "reason": str(guard_decision.get("reason", ""))[:200],

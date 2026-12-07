@@ -370,7 +370,8 @@ class TestReleaseGate(unittest.TestCase):
 
     def test_G6_pretooluse_comparative_latency(self):
         """G6: PreToolUse median with contract <= median without contract + 15 ms over 30 runs."""
-        with tempfile.TemporaryDirectory() as ws:
+        with tempfile.TemporaryDirectory() as ws, \
+             patch.dict(os.environ, {"AGY_SUPERVISOR_STATE_DIR": os.path.join(ws, "sup_state")}):
             contract = Path(ws) / "contract.json"
             contract.write_text(
                 json.dumps({"objective_id": "g6", "permitted_targets": [ws]}),
@@ -414,7 +415,8 @@ class TestReleaseGate(unittest.TestCase):
         """G7: normal SessionStart -> PreToolUse -> Stop makes zero network calls and zero subprocess calls."""
         from agy_toolkit import auto_approve_command, universal_session_start, universal_stop_miner
 
-        with tempfile.TemporaryDirectory() as ws:
+        with tempfile.TemporaryDirectory() as ws, \
+             patch.dict(os.environ, {"AGY_SUPERVISOR_STATE_DIR": os.path.join(ws, "sup_state")}):
             with patch.object(socket, "socket", side_effect=AssertionError("network call forbidden")), \
                  patch.object(socket, "create_connection", side_effect=AssertionError("network call forbidden")), \
                  patch.object(subprocess, "run", side_effect=AssertionError("subprocess.run forbidden")), \
