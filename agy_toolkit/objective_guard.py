@@ -51,6 +51,184 @@ def load_objective_contract(contract_path: str | None) -> tuple[dict[str, Any] |
     return data, None
 
 
+def _safe_session_id(raw_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw_id or "").strip())
+    return cleaned[:64]
+
+
+def _supervisor_auth_dir(workspace_dir: str) -> str:
+    import hashlib
+
+    ws_real = os.path.realpath(workspace_dir)
+    ws_hash = hashlib.sha256(ws_real.encode("utf-8")).hexdigest()[:16]
+    base_dir = os.environ.get("AGY_SUPERVISOR_STATE_DIR", "").strip() or os.path.expanduser(
+        "~/.local/share/agy-toolkit/supervisor"
+    )
+    return os.path.join(base_dir, ws_hash)
+
+
+def _extract_trusted_user_objective(payload: dict[str, Any], workspace_dir: str) -> str:
+    """Extract user-originated objective text from host payload or host user transcript records only."""
+    direct = str(payload.get("lastUserInput") or "").strip()
+    if direct:
+        return direct
+
+    tp_path = str(payload.get("transcriptPath") or "").strip()
+    if not tp_path:
+        return ""
+    try:
+        from agy_toolkit import config
+        from agy_toolkit.miner_core import validate_transcript_path
+
+        tp_real = validate_transcript_path(tp_path, [config.get_cli_home(), os.path.realpath(workspace_dir)])
+        if not tp_real or not os.path.isfile(tp_real):
+            return ""
+        file_size = os.path.getsize(tp_real)
+        last_user = ""
+        with open(tp_real, "r", encoding="utf-8") as fh:
+            if file_size > 65536:
+                fh.seek(file_size - 65536)
+                fh.readline()
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") in ("USER_INPUT", "user"):
+                    txt = str(rec.get("content") or rec.get("text") or "").strip()
+                    if not txt and isinstance(rec.get("userInput"), dict):
+                        txt = str(rec["userInput"].get("userResponse") or "").strip()
+                    if txt:
+                        last_user = txt
+        return last_user
+    except Exception:
+        return ""
+
+
+def _resolve_trusted_workspace_targets(
+    payload: dict[str, Any], workspace_dir: str, private_dir: str | None = None
+) -> list[str]:
+    priv_real = os.path.realpath(os.path.expanduser(private_dir)) if private_dir else None
+    raw_paths = payload.get("workspacePaths")
+    candidates: list[str] = []
+    if isinstance(raw_paths, list) and raw_paths:
+        for p in raw_paths:
+            if isinstance(p, str) and p.strip():
+                candidates.append(p.strip())
+    elif isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
+        candidates.append(payload["cwd"].strip())
+    elif workspace_dir:
+        candidates.append(workspace_dir)
+
+    targets: list[str] = []
+    for raw in candidates:
+        real = os.path.realpath(os.path.expanduser(raw))
+        if real == "/" or not os.path.isdir(real):
+            continue
+        if priv_real and (real == priv_real or real.startswith(priv_real + os.sep)):
+            continue
+        if real not in targets:
+            targets.append(real)
+    return targets
+
+
+def resolve_or_create_session_contract(
+    payload: dict[str, Any],
+    workspace_dir: str,
+    *,
+    private_dir: str | None = None,
+    create: bool = True,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Resolve explicit AGY_OBJECTIVE_CONTRACT or a session-scoped contract from trusted host context.
+
+    Returns (contract_dict, error_message, contract_path).
+    Remains inert (None, None, None) if no explicit contract and no reliable session context exist.
+    """
+    explicit_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
+    if explicit_path:
+        contract, err = load_objective_contract(explicit_path)
+        return contract, err, explicit_path
+
+    if not isinstance(payload, dict):
+        return None, None, None
+
+    raw_sess = str(payload.get("conversationId") or payload.get("sessionId") or "").strip()
+    if not raw_sess or raw_sess.lower() == "default":
+        return None, None, None
+    safe_sess = _safe_session_id(raw_sess)
+    if not safe_sess:
+        return None, None, None
+
+    auth_dir = _supervisor_auth_dir(workspace_dir)
+    sess_contract_path = os.path.join(auth_dir, f"session_contract_{safe_sess}.json")
+
+    if os.path.exists(sess_contract_path):
+        contract, err = load_objective_contract(sess_contract_path)
+        if err or not contract:
+            return None, None, None
+        exp = contract.get("expires_at")
+        if exp is not None and exp <= time.time():
+            return None, None, None
+        return contract, None, sess_contract_path
+
+    if not create:
+        return None, None, None
+
+    user_obj = _extract_trusted_user_objective(payload, workspace_dir)
+    if not user_obj:
+        return None, None, None
+
+    targets = _resolve_trusted_workspace_targets(payload, workspace_dir, private_dir=private_dir)
+    if not targets:
+        return None, None, None
+
+    now_ts = time.time()
+    contract = {
+        "schema_version": 1,
+        "source": "host_session_context",
+        "objective_id": f"session_{safe_sess[:16]}",
+        "objective_summary": user_obj[:200],
+        "permitted_targets": targets,
+        "on_ask": "ask",
+        "max_redirects": 2,
+        "success_criteria": [],
+        "created_at": now_ts,
+        "expires_at": now_ts + 12 * 3600,
+    }
+
+    try:
+        import tempfile
+        from agy_toolkit.miner_core import file_lock
+
+        os.makedirs(auth_dir, exist_ok=True)
+        with file_lock(sess_contract_path):
+            if os.path.exists(sess_contract_path):
+                existing, err = load_objective_contract(sess_contract_path)
+                if existing and not err:
+                    exp = existing.get("expires_at")
+                    if exp is None or exp > time.time():
+                        return existing, None, sess_contract_path
+            fd, tmp_path = tempfile.mkstemp(prefix=".sc_", dir=auth_dir, text=True)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(contract, fh, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, sess_contract_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise
+    except Exception:
+        return None, None, None
+
+    return contract, None, sess_contract_path
+
+
 def _resolve_path(raw_path: str, cwd: str) -> str:
     p = os.path.expanduser(raw_path)
     if not os.path.isabs(p):
@@ -70,10 +248,9 @@ def _is_supervisor_state_path(target_real: str, cwd: str) -> bool:
         if target_real == prot_dir or target_real.startswith(prot_dir + os.sep):
             return True
     ext_sup = os.environ.get("AGY_SUPERVISOR_STATE_DIR", "").strip()
-    if ext_sup:
-        ext_real = os.path.realpath(ext_sup)
-        if target_real == ext_real or target_real.startswith(ext_real + os.sep):
-            return True
+    sup_root = os.path.realpath(ext_sup) if ext_sup else os.path.realpath(os.path.expanduser("~/.local/share/agy-toolkit/supervisor"))
+    if target_real == sup_root or target_real.startswith(sup_root + os.sep):
+        return True
     contract_env = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
     if contract_env:
         contract_real = os.path.realpath(contract_env)

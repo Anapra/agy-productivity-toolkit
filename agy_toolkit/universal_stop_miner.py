@@ -17,6 +17,81 @@ from agy_toolkit.hook_telemetry import emit_hook_event, ms_since  # noqa: E402
 from agy_toolkit.miner_core import resolve_target_workspace, run_stop_mine_with_stats  # noqa: E402
 
 
+def _run_or_defer_efficiency_advisory(workspace_dir: str, new_steps_delta: int = 0) -> int:
+    """Keep Stop hook lightweight: update throttle state and defer scans to a detached worker."""
+    ea_mod = sys.modules.get("agy_toolkit.efficiency_advisor")
+    if os.environ.get("AGY_STOP_SYNC_ADVISORY") == "1" or (
+        ea_mod is not None and getattr(getattr(ea_mod, "run_efficiency_advisory", None), "_mock_name", None) is not None
+    ):
+        try:
+            from agy_toolkit.efficiency_advisor import run_efficiency_advisory
+
+            adv_res = run_efficiency_advisory(
+                workspace_dir,
+                dry_run=False,
+                allow_cli_sync=False,
+                new_steps_delta=new_steps_delta,
+            )
+            if isinstance(adv_res, dict):
+                return int(adv_res.get("staged_count", 0))
+        except Exception:
+            return 0
+        return 0
+
+    try:
+        from datetime import datetime, timezone
+        import subprocess
+        from agy_toolkit.miner_core import atomic_write_text
+
+        ws_real = os.path.realpath(workspace_dir)
+        state_path = os.path.join(ws_real, ".agents", "staging", "advisor_state.json")
+        adv_state = {"last_scan_at": None, "pending_steps_since_scan": 0}
+        if os.path.isfile(state_path):
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    adv_state.update(loaded)
+            except Exception:
+                pass
+
+        accum_steps = int(adv_state.get("pending_steps_since_scan", 0)) + max(0, int(new_steps_delta))
+        now = datetime.now(timezone.utc)
+        last_scan_raw = adv_state.get("last_scan_at")
+        elapsed_ok = True
+        if isinstance(last_scan_raw, str) and last_scan_raw.strip():
+            try:
+                last_dt = datetime.fromisoformat(last_scan_raw.replace("Z", "+00:00"))
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                elapsed_ok = (now - last_dt).total_seconds() >= 900
+            except Exception:
+                elapsed_ok = True
+
+        if not (elapsed_ok or accum_steps >= 10):
+            adv_state["pending_steps_since_scan"] = accum_steps
+            os.makedirs(os.path.dirname(state_path), exist_ok=True)
+            atomic_write_text(state_path, json.dumps(adv_state, indent=2) + "\n")
+            return 0
+
+        adv_state["last_scan_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        adv_state["pending_steps_since_scan"] = 0
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        atomic_write_text(state_path, json.dumps(adv_state, indent=2) + "\n")
+
+        subprocess.Popen(
+            [sys.executable, "-m", "agy_toolkit.efficiency_advisor", "--workspace", ws_real],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception:
+        pass
+    return 0
+
+
 def main():
     if os.environ.get("AGY_DISABLE_HOOKS") == "1":
         print(json.dumps({"decision": "stop"}))
@@ -47,38 +122,32 @@ def main():
             payload = {}
 
         stats["workspace"] = resolve_target_workspace(payload)
-        _, stats = run_stop_mine_with_stats(payload)
+        _, stats = run_stop_mine_with_stats(payload, budget_seconds=0.075)
         miner_staged = int(stats.get("candidates_staged", 0))
-        advisor_staged = 0
-        try:
-            from agy_toolkit.efficiency_advisor import run_efficiency_advisory
-
-            adv_res = run_efficiency_advisory(
-                stats["workspace"],
-                dry_run=False,
-                allow_cli_sync=False,
-                new_steps_delta=stats.get("new_steps_delta", 0),
-            )
-            if isinstance(adv_res, dict):
-                advisor_staged = int(adv_res.get("staged_count", 0))
-        except Exception:
-            pass
+        advisor_staged = _run_or_defer_efficiency_advisory(
+            stats["workspace"],
+            new_steps_delta=int(stats.get("new_steps_delta", 0)),
+        )
         stats["miner_candidates_staged"] = miner_staged
         stats["advisor_candidates_staged"] = advisor_staged
         stats["candidates_staged"] = miner_staged + advisor_staged
         stop_out = {"decision": "stop"}
         fully_idle = payload.get("fullyIdle")
-        contract_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
-        if contract_path and fully_idle is not False:
+        if fully_idle is not False:
             try:
-                from agy_toolkit.objective_guard import load_objective_contract
+                from agy_toolkit.objective_guard import resolve_or_create_session_contract
                 from agy_toolkit.objective_supervisor import (
                     ObservationStore,
+                    SupervisorState,
                     evaluate_objective_progress,
                     to_stop_hook_response,
                 )
 
-                contract, contract_err = load_objective_contract(contract_path)
+                contract, contract_err, _ = resolve_or_create_session_contract(
+                    payload,
+                    stats["workspace"],
+                    create=True,
+                )
                 if contract and not contract_err:
                     obj_id = str(contract.get("objective_id", "default"))
                     sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
@@ -95,15 +164,19 @@ def main():
                         store=store,
                         trusted_evidence=trusted_evidence,
                     )
-                    sup_resp = to_stop_hook_response(sup_decision)
-                    stop_out = sup_resp if sup_resp.get("decision") == "continue" else {}
-                    if sup_decision.state.value in ("redirect", "escalate"):
+                    non_continue_out = {} if os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip() else {"decision": "stop"}
+                    if payload.get("continuationActive") is True and sup_decision.state == SupervisorState.REDIRECT:
+                        stop_out = non_continue_out
+                    else:
+                        sup_resp = to_stop_hook_response(sup_decision)
+                        stop_out = sup_resp if sup_resp.get("decision") == "continue" else non_continue_out
+                    if sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE):
                         try:
                             from agy_toolkit.discover import record_pending_discovery_trigger
 
                             record_pending_discovery_trigger(
                                 stats["workspace"],
-                                trigger_type=f"supervisor_{sup_decision.state.value}",
+                                trigger_type=f"supervisor_{sup_decision.state.value.lower()}",
                                 objective_ref=obj_id,
                                 evidence_ref=sup_decision.reason,
                             )

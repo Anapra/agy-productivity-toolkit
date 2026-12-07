@@ -440,6 +440,12 @@ def main():
             payload = {}
 
         target_workspace = resolve_target_workspace(payload)
+        try:
+            from agy_toolkit.objective_guard import resolve_or_create_session_contract
+
+            resolve_or_create_session_contract(payload, target_workspace, create=True)
+        except Exception:
+            pass
         briefing, telemetry_fields = build_briefing_with_telemetry(target_workspace)
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": briefing}}]}))
     except Exception as exc:

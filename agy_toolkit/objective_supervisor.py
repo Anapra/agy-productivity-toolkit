@@ -271,7 +271,8 @@ def evaluate_objective_progress(
     redirect_count = int(rstate.get("redirect_count", 0))
     last_guidance = str(rstate.get("last_guidance", ""))
 
-    if not observations:
+    eval_obs = observations or (trusted_evidence or [])
+    if not eval_obs:
         return SupervisorDecision(
             state=SupervisorState.CONTINUE,
             reason="No new observations yet; awaiting verifiable progress.",
@@ -279,7 +280,7 @@ def evaluate_objective_progress(
         )
 
     # Check explicit deterministic success criteria first (terminal)
-    if _all_success_criteria_satisfied(observations, contract, workspace, trusted_evidence):
+    if _all_success_criteria_satisfied(eval_obs, contract, workspace, trusted_evidence):
         return SupervisorDecision(
             state=SupervisorState.COMPLETED,
             reason="Approved objective success criteria satisfied.",
@@ -290,7 +291,7 @@ def evaluate_objective_progress(
     # - 'running' indicates active work: wait (CONTINUE) without erasing prior failures.
     # - 'incomplete' / 'unknown' are neutral: they do not resolve prior failures.
     # - 'recovered' / 'succeeded' resolve trailing failures.
-    latest_outcome = str(observations[-1].get("outcome", "unknown"))
+    latest_outcome = str(eval_obs[-1].get("outcome", "unknown"))
     if latest_outcome == "running":
         return SupervisorDecision(
             state=SupervisorState.CONTINUE,
@@ -301,7 +302,7 @@ def evaluate_objective_progress(
     # Count trailing unrecovered failures or scope denials
     trailing_failures = 0
     trailing_denies = 0
-    for o in reversed(observations):
+    for o in reversed(eval_obs):
         outcome = str(o.get("outcome", "unknown"))
         if outcome == "failed":
             trailing_failures += 1

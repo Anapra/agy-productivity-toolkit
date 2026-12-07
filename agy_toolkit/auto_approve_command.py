@@ -25,7 +25,11 @@ if _REPO_ROOT not in sys.path:
 
 from agy_toolkit import config  # noqa: E402
 from agy_toolkit.hook_telemetry import emit_hook_event, ms_since  # noqa: E402
-from agy_toolkit.objective_guard import evaluate_objective_scope, load_objective_contract  # noqa: E402
+from agy_toolkit.objective_guard import (
+    evaluate_objective_scope,
+    load_objective_contract,
+    resolve_or_create_session_contract,
+)  # noqa: E402
 
 PERSONAL_DIR = os.path.realpath(config.get_private_dir())
 ROOT_DIR = os.path.realpath(config.get_workspace_root())
@@ -680,7 +684,12 @@ def main():
             command = ""
 
         contract_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
-        contract, contract_err = load_objective_contract(contract_path)
+        contract, contract_err, _ = resolve_or_create_session_contract(
+            payload,
+            ws_for_log,
+            private_dir=PERSONAL_DIR,
+            create=True,
+        )
         if contract_err:
             decision_dict = {"decision": "deny", "reason": contract_err}
             rule_id = "deny_malformed_contract"
@@ -697,6 +706,22 @@ def main():
             if guard_decision is not None:
                 decision_dict = guard_decision
                 rule_id = "objective_scope_allow" if guard_decision.get("decision") == "allow" else "deny_objective_scope"
+                if rule_id == "deny_objective_scope" and contract is not None:
+                    try:
+                        from agy_toolkit.objective_supervisor import ObservationStore
+
+                        sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
+                        ObservationStore(ws_for_log).append(
+                            {
+                                "objective_id": str(contract.get("objective_id", "default")),
+                                "session_id": sess_id,
+                                "tool_name": tool_name or "unknown",
+                                "outcome": "denied",
+                                "reason": str(guard_decision.get("reason", ""))[:200],
+                            }
+                        )
+                    except Exception:
+                        pass
             elif tool_name == "run_command":
                 decision_dict, rule_id = evaluate_command_with_rule(command, payload)
                 if contract is not None and decision_dict.get("decision") in ("ask", "force_ask") and contract.get("on_ask", "deny") != "ask":
