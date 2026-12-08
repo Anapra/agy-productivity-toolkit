@@ -1,0 +1,812 @@
+#!/usr/bin/env bash
+# Read-only, zero-network, fast AGY status dashboard.
+set -u
+
+VENV_DIR="${AGY_VENV_DIR:-$HOME/.local/share/agy-toolkit/venv}"
+DEV_CHECKOUT="$HOME/agy-productivity-toolkit"
+CLI_HOME="${AGY_CLI_HOME:-$HOME/.gemini/antigravity-cli}"
+TELEMETRY_FILE="$CLI_HOME/telemetry/hooks.jsonl"
+CAP_CACHE_FILE="$CLI_HOME/telemetry/capability_cache.json"
+GLOBAL_HOOKS_JSON="${AGY_GLOBAL_HOOKS_JSON:-$HOME/.gemini/config/hooks.json}"
+WS_HOOKS_JSON="$PWD/.agents/hooks.json"
+USER_HOOKS_JSON="$HOME/.agents/hooks.json"
+CANDIDATES_FILE="$HOME/.agents/staging/candidates.jsonl"
+MINED_RULES_FILE="$HOME/.agents/rules/mined_rules.md"
+SKILLS_DIR="$HOME/.agents/skills"
+GEMINI_MD="$HOME/GEMINI.md"
+
+# ── Colour & Terminal Width ──────────────────────────────────────────────────
+if [[ -z "${NO_COLOR:-}" ]] && [[ -t 1 || -n "${FORCE_COLOR:-}" ]]; then
+  CYAN=$'\033[0;36m'
+  BLUE=$'\033[1;34m'
+  GREEN=$'\033[0;32m'
+  YELLOW=$'\033[1;33m'
+  RED=$'\033[0;31m'
+  MAGENTA=$'\033[0;35m'
+  DIM=$'\033[2m'
+  BOLD=$'\033[1m'
+  NC=$'\033[0m'
+else
+  CYAN='' BLUE='' GREEN='' YELLOW='' RED='' MAGENTA='' DIM='' BOLD='' NC=''
+fi
+
+term_cols="${COLUMNS:-0}"
+if ! [[ "$term_cols" -gt 0 ]] 2>/dev/null; then
+  if [[ -t 1 ]] && read -r _ term_cols < <(stty size 2>/dev/null); then
+    :
+  else
+    term_cols=76
+  fi
+fi
+box_w=$(( term_cols - 2 ))
+(( box_w > 72 )) && box_w=72
+(( box_w < 44 )) && box_w=44
+
+hr_line() {
+  local count="$1"
+  local s=""
+  printf -v s '%*s' "$count" ''
+  _hr="${s// /─}"
+}
+
+section_top() {
+  local title="$1"
+  local pad=$(( box_w - ${#title} - 4 ))
+  (( pad < 2 )) && pad=2
+  hr_line "$pad"
+  printf '%s┌ %s%s %s%s\n' "$CYAN" "$BOLD" "$title" "${NC}${CYAN}${_hr}" "$NC"
+}
+
+section_bot() {
+  hr_line "$(( box_w - 1 ))"
+  printf '%s└%s%s\n' "$CYAN" "$_hr" "$NC"
+}
+
+shorten_home() {
+  local p="$1"
+  if [[ "$p" == "$HOME"* ]]; then
+    _short="~${p#"$HOME"}"
+  else
+    _short="$p"
+  fi
+}
+
+short_ts() {
+  local ts="$1"
+  if [[ "$ts" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}) ]]; then
+    _ts="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}Z"
+  else
+    _ts="$ts"
+  fi
+}
+
+# ── 1. Runtime Metadata (pure bash) ──────────────────────────────────────────
+pkg_version="UNKNOWN"
+for meta in "$VENV_DIR"/lib/python*/site-packages/agy_productivity_toolkit-*.dist-info/METADATA; do
+  if [[ -f "$meta" ]]; then
+    while IFS= read -r line; do
+      if [[ "$line" == Version:\ * ]]; then
+        pkg_version="${line#Version: }"
+        break 2
+      fi
+    done < "$meta"
+  fi
+done
+
+shorten_home "$VENV_DIR"
+venv_short="$_short"
+if [[ -x "$VENV_DIR/bin/python" ]]; then
+  runtime_ok=1
+  if [[ -d "$DEV_CHECKOUT" && "$VENV_DIR" != "$DEV_CHECKOUT"* ]]; then
+    runtime_line="${GREEN}✓${NC} ${BOLD}v${pkg_version}${NC} ${DIM}· ${venv_short} (installed, distinct from checkout)${NC}"
+  else
+    runtime_line="${GREEN}✓${NC} ${BOLD}v${pkg_version}${NC} ${DIM}· ${venv_short}${NC}"
+  fi
+else
+  runtime_ok=0
+  runtime_line="${RED}✗ MISSING${NC} ${DIM}· ${venv_short}${NC}"
+fi
+
+# ── 2. System Guidelines (truthful: file presence != host-loaded proof) ──────
+if [[ -f "$GEMINI_MD" ]]; then
+  guidelines_line="${GREEN}● FOUND${NC} ${DIM}· ~/GEMINI.md (host load unverified)${NC}"
+else
+  guidelines_line="${YELLOW}! NOT FOUND${NC} ${DIM}· ~/GEMINI.md${NC}"
+fi
+
+# ── 3, 4 & 6. Parse global + workspace/user hooks, candidates, rules & full telemetry ─
+cand_total=0 cand_pending=0 cand_promoted=0 cand_rejected=0
+cand_cats="" cand_last_ts="" active_rules=0
+pre_last="" pre_dur="" pre_dec="" pre_ok=""
+ss_last="" ss_dur="" ss_ok=""
+stop_last="" stop_dur="" stop_ok=""
+last_any_ts=""
+
+declare -a pre_scopes=() pre_matchers=() pre_cmds=()
+declare -a ss_scopes=() ss_matchers=() ss_cmds=()
+declare -a stop_scopes=() stop_matchers=() stop_cmds=()
+
+awk_files=()
+hooks_scope_spec=""
+if [[ -f "$GLOBAL_HOOKS_JSON" ]]; then
+  awk_files+=("$GLOBAL_HOOKS_JSON")
+  hooks_scope_spec+="G=$GLOBAL_HOOKS_JSON|"
+fi
+if [[ -f "$WS_HOOKS_JSON" ]]; then
+  if [[ -f "$USER_HOOKS_JSON" && "$WS_HOOKS_JSON" -ef "$USER_HOOKS_JSON" ]]; then
+    awk_files+=("$USER_HOOKS_JSON")
+    hooks_scope_spec+="U=$USER_HOOKS_JSON|"
+  else
+    awk_files+=("$WS_HOOKS_JSON")
+    hooks_scope_spec+="W=$WS_HOOKS_JSON|"
+  fi
+elif [[ -f "$USER_HOOKS_JSON" ]]; then
+  awk_files+=("$USER_HOOKS_JSON")
+  hooks_scope_spec+="U=$USER_HOOKS_JSON|"
+fi
+[[ -f "$CANDIDATES_FILE" ]] && awk_files+=("$CANDIDATES_FILE")
+[[ -f "$MINED_RULES_FILE" ]] && awk_files+=("$MINED_RULES_FILE")
+[[ -f "$TELEMETRY_FILE" ]] && awk_files+=("$TELEMETRY_FILE")
+[[ "${#awk_files[@]}" -eq 0 ]] && awk_files+=("/dev/null")
+
+while IFS='=' read -r k v; do
+  case "$k" in
+    REG)
+      IFS=$'\x1f' read -r r_ev r_scope r_matcher r_cmd <<< "$v"
+      case "$r_ev" in
+        PRE) pre_scopes+=("$r_scope"); pre_matchers+=("$r_matcher"); pre_cmds+=("$r_cmd") ;;
+        SS) ss_scopes+=("$r_scope"); ss_matchers+=("$r_matcher"); ss_cmds+=("$r_cmd") ;;
+        STOP) stop_scopes+=("$r_scope"); stop_matchers+=("$r_matcher"); stop_cmds+=("$r_cmd") ;;
+      esac
+      ;;
+    TOTAL) cand_total="$v" ;;
+    PENDING) cand_pending="$v" ;;
+    PROMOTED) cand_promoted="$v" ;;
+    REJECTED) cand_rejected="$v" ;;
+    CATS) cand_cats="$v" ;;
+    LAST_TS) cand_last_ts="$v" ;;
+    RULES) active_rules="$v" ;;
+    PRE_TS) pre_last="$v" ;;
+    PRE_DUR) pre_dur="$v" ;;
+    PRE_DEC) pre_dec="$v" ;;
+    PRE_OK) pre_ok="$v" ;;
+    SS_TS) ss_last="$v" ;;
+    SS_DUR) ss_dur="$v" ;;
+    SS_OK) ss_ok="$v" ;;
+    STOP_TS) stop_last="$v" ;;
+    STOP_DUR) stop_dur="$v" ;;
+    STOP_OK) stop_ok="$v" ;;
+    ANY_TS) last_any_ts="$v" ;;
+  esac
+done < <(mawk -v scope_spec="$hooks_scope_spec" \
+              -v cands_f="$CANDIDATES_FILE" \
+              -v rules_f="$MINED_RULES_FILE" \
+              -v telem_f="$TELEMETRY_FILE" '
+  BEGIN {
+    n_sp = split(scope_spec, sp_parts, "|")
+    for (i = 1; i <= n_sp; i++) {
+      if (sp_parts[i] ~ /^G=/) scope_map[substr(sp_parts[i], 3)] = "global"
+      else if (sp_parts[i] ~ /^W=/) scope_map[substr(sp_parts[i], 3)] = "workspace"
+      else if (sp_parts[i] ~ /^U=/) scope_map[substr(sp_parts[i], 3)] = "user"
+    }
+    hooks_buf = ""
+    hooks_scope = ""
+  }
+  function get_str(key,   pat, s) {
+    pat = "\"" key "\"[ \t]*:[ \t]*\"[^\"]+\""
+    if (match($0, pat)) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(".*\"" key "\"[ \t]*:[ \t]*\"", "", s)
+      sub(/"$/, "", s)
+      return s
+    }
+    return ""
+  }
+  function get_num(key,   pat, s) {
+    pat = "\"" key "\"[ \t]*:[ \t]*[0-9]+(\\.[0-9]+)?"
+    if (match($0, pat)) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(".*:[ \t]*", "", s)
+      return s
+    }
+    return ""
+  }
+  function get_bool(key,   pat, s) {
+    pat = "\"" key "\"[ \t]*:[ \t]*(true|false)"
+    if (match($0, pat)) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(".*:[ \t]*", "", s)
+      return s
+    }
+    return ""
+  }
+  function flush_hooks_json(   n, i, ch, nx, tok, is_str, sp, stk, expect_key, expect_val, last_key, \
+                              h_enabled, h_cnt, h_ev, h_gid, h_cmd, cur_ev, g_seq, g_matcher, cur_gid, \
+                              ev_depth, grp_depth, s, esc, k, ev_code) {
+    if (hooks_buf == "" || hooks_scope == "") return
+    n = length(hooks_buf)
+    i = 1
+    sp = 0
+    expect_key = 0
+    expect_val = 0
+    last_key = ""
+    h_enabled = 1
+    h_cnt = 0
+    cur_ev = ""
+    cur_gid = 0
+    g_seq = 0
+    ev_depth = 0
+    grp_depth = 0
+
+    while (i <= n) {
+      ch = substr(hooks_buf, i, 1)
+      if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") {
+        i++
+        continue
+      }
+      if (ch == "{") {
+        sp++
+        stk[sp] = "{"
+        if (sp == 2) {
+          h_enabled = 1
+          h_cnt = 0
+          cur_ev = ""
+          cur_gid = 0
+          ev_depth = 0
+          grp_depth = 0
+        } else if (cur_ev != "" && grp_depth == 0) {
+          g_seq++
+          cur_gid = g_seq
+          g_matcher[cur_gid] = ""
+          grp_depth = sp
+        }
+        expect_key = 1
+        expect_val = 0
+        i++
+        continue
+      }
+      if (ch == "}") {
+        if (sp == 2 && h_enabled == 1) {
+          for (k = 1; k <= h_cnt; k++) {
+            ev_code = ""
+            if (h_ev[k] == "PreToolUse") ev_code = "PRE"
+            else if (h_ev[k] == "SessionStart") ev_code = "SS"
+            else if (h_ev[k] == "Stop") ev_code = "STOP"
+            if (ev_code != "") {
+              print "REG=" ev_code "\037" hooks_scope "\037" g_matcher[h_gid[k]] "\037" h_cmd[k]
+            }
+          }
+        }
+        if (sp == grp_depth) {
+          grp_depth = 0
+          cur_gid = 0
+        }
+        delete stk[sp]
+        sp--
+        expect_key = 0
+        expect_val = 0
+        i++
+        continue
+      }
+      if (ch == "[") {
+        sp++
+        stk[sp] = "["
+        if (sp == 3 && (last_key == "PreToolUse" || last_key == "SessionStart" || last_key == "Stop")) {
+          cur_ev = last_key
+          ev_depth = sp
+        }
+        expect_key = 0
+        expect_val = 0
+        i++
+        continue
+      }
+      if (ch == "]") {
+        if (sp == ev_depth) {
+          cur_ev = ""
+          ev_depth = 0
+        }
+        delete stk[sp]
+        sp--
+        expect_key = 0
+        expect_val = 0
+        i++
+        continue
+      }
+      if (ch == ":") {
+        expect_val = 1
+        expect_key = 0
+        i++
+        continue
+      }
+      if (ch == ",") {
+        if (stk[sp] == "{") expect_key = 1
+        expect_val = 0
+        i++
+        continue
+      }
+      if (ch == "\"") {
+        s = ""
+        i++
+        while (i <= n) {
+          ch = substr(hooks_buf, i, 1)
+          if (ch == "\\") {
+            nx = substr(hooks_buf, i + 1, 1)
+            if (nx == "n") s = s "\n"
+            else if (nx == "t") s = s "\t"
+            else if (nx == "r") s = s "\r"
+            else s = s nx
+            i += 2
+            continue
+          }
+          if (ch == "\"") {
+            i++
+            break
+          }
+          s = s ch
+          i++
+        }
+        if (expect_val) {
+          if (cur_ev != "" && cur_gid > 0) {
+            if (last_key == "matcher") {
+              g_matcher[cur_gid] = s
+            } else if (last_key == "command") {
+              h_cnt++
+              h_ev[h_cnt] = cur_ev
+              h_gid[h_cnt] = cur_gid
+              h_cmd[h_cnt] = s
+            }
+          }
+          expect_val = 0
+        } else if (expect_key) {
+          last_key = s
+          expect_key = 0
+        }
+        continue
+      }
+      # Bare token: true, false, null, numbers
+      tok = ""
+      while (i <= n) {
+        ch = substr(hooks_buf, i, 1)
+        if (ch ~ /[ \t\r\n,{}\[\]:]/) break
+        tok = tok ch
+        i++
+      }
+      if (expect_val) {
+        if (sp == 2 && last_key == "enabled" && tok == "false") {
+          h_enabled = 0
+        }
+        expect_val = 0
+      }
+    }
+    hooks_buf = ""
+    hooks_scope = ""
+  }
+  FNR == 1 {
+    flush_hooks_json()
+    if (FILENAME in scope_map) {
+      mode = "HOOKS"
+      hooks_scope = scope_map[FILENAME]
+      hooks_buf = ""
+    } else if (FILENAME == cands_f) {
+      mode = "CANDS"
+    } else if (FILENAME == rules_f) {
+      mode = "RULES"
+    } else if (FILENAME == telem_f) {
+      mode = "TELEM"
+    } else {
+      mode = ""
+    }
+  }
+  mode == "HOOKS" {
+    hooks_buf = hooks_buf $0 "\n"
+  }
+  mode == "CANDS" && NF > 0 {
+    total++
+    t = get_str("timestamp")
+    if (t != "") last_ts = t
+    if ($0 ~ /"status"[ \t]*:[ \t]*"pending_human_review"/) {
+      pending++
+      ctype = get_str("candidate_type")
+      if (ctype == "") ctype = "other"
+      cats[ctype]++
+    } else if ($0 ~ /"status"[ \t]*:[ \t]*"promoted"/) {
+      promoted++
+    } else if ($0 ~ /"status"[ \t]*:[ \t]*"rejected"/) {
+      rejected++
+    }
+  }
+  mode == "RULES" && $0 ~ /^- \*\*\[/ {
+    rules++
+  }
+  mode == "TELEM" && /"hook"[ \t]*:/ {
+    t = get_str("ts")
+    if (t != "") any_ts = t
+    if (/"hook"[ \t]*:[ \t]*"PreToolUse"/) {
+      pre_ts = t; pre_dur = get_num("duration_ms"); pre_dec = get_str("decision"); pre_ok = get_bool("ok")
+    } else if (/"hook"[ \t]*:[ \t]*"SessionStart"/) {
+      ss_ts = t; ss_dur = get_num("duration_ms"); ss_ok = get_bool("ok")
+    } else if (/"hook"[ \t]*:[ \t]*"Stop"/) {
+      stop_ts = t; stop_dur = get_num("duration_ms"); stop_ok = get_bool("ok")
+    }
+  }
+  END {
+    flush_hooks_json()
+    print "TOTAL=" total+0
+    print "PENDING=" pending+0
+    print "PROMOTED=" promoted+0
+    print "REJECTED=" rejected+0
+    print "RULES=" rules+0
+    if (last_ts != "") print "LAST_TS=" last_ts
+    s = ""
+    for (c in cats) s = (s == "" ? c ":" cats[c] : s ", " c ":" cats[c])
+    if (s != "") print "CATS=" s
+    if (pre_ts != "") print "PRE_TS=" pre_ts
+    if (pre_dur != "") print "PRE_DUR=" pre_dur
+    if (pre_dec != "") print "PRE_DEC=" pre_dec
+    if (pre_ok != "") print "PRE_OK=" pre_ok
+    if (ss_ts != "") print "SS_TS=" ss_ts
+    if (ss_dur != "") print "SS_DUR=" ss_dur
+    if (ss_ok != "") print "SS_OK=" ss_ok
+    if (stop_ts != "") print "STOP_TS=" stop_ts
+    if (stop_dur != "") print "STOP_DUR=" stop_dur
+    if (stop_ok != "") print "STOP_OK=" stop_ok
+    if (any_ts != "") print "ANY_TS=" any_ts
+  }
+' "${awk_files[@]}" )
+
+# Check executable validity for every registered command
+check_cmds_executable() {
+  local -n _cmds_ref="$1"
+  _bad_bins=0
+  _first_bad=""
+  local cmd bin
+  for cmd in "${_cmds_ref[@]}"; do
+    # Handle leading double/single quoted executable path or first whitespace token
+    if [[ "$cmd" =~ ^\"([^\"]+)\" ]]; then
+      bin="${BASH_REMATCH[1]}"
+    elif [[ "$cmd" =~ ^\'([^\']+)\' ]]; then
+      bin="${BASH_REMATCH[1]}"
+    else
+      bin="${cmd%% *}"
+    fi
+    if [[ -z "$bin" ]]; then
+      ((_bad_bins++))
+      [[ -z "$_first_bad" ]] && _first_bad="<empty>"
+    elif [[ "$bin" == */* ]]; then
+      if [[ ! -x "$bin" ]]; then
+        ((_bad_bins++))
+        [[ -z "$_first_bad" ]] && _first_bad="$bin"
+      fi
+    else
+      if ! command -v "$bin" >/dev/null 2>&1; then
+        ((_bad_bins++))
+        [[ -z "$_first_bad" ]] && _first_bad="$bin"
+      fi
+    fi
+  done
+}
+
+# Build deduplicated scope summary string (e.g., "global", "workspace", "global+user")
+build_scope_summary() {
+  local -n _sc_ref="$1"
+  local g=0 w=0 u=0 s
+  for s in "${_sc_ref[@]}"; do
+    case "$s" in
+      global) ((g++)) ;;
+      workspace) ((w++)) ;;
+      user) ((u++)) ;;
+    esac
+  done
+  local parts=()
+  (( g > 0 )) && parts+=("global")
+  (( w > 0 )) && parts+=("workspace")
+  (( u > 0 )) && parts+=("user")
+  local IFS="+"
+  _scope_summary="${parts[*]}"
+  _scope_counts=""
+  local cparts=()
+  (( g > 0 )) && cparts+=("global:${g}")
+  (( w > 0 )) && cparts+=("workspace:${w}")
+  (( u > 0 )) && cparts+=("user:${u}")
+  _scope_counts=""
+  local c
+  for c in "${cparts[@]}"; do
+    _scope_counts+="${_scope_counts:+, }${c}"
+  done
+}
+
+# Check whether two PreToolUse matchers overlap (avoids false positives on disjoint matchers)
+matchers_overlap() {
+  local m1="$1" m2="$2"
+  [[ "$m1" == "" || "$m1" == "*" || "$m2" == "" || "$m2" == "*" ]] && return 0
+  [[ "$m1" == "$m2" ]] && return 0
+
+  local lit_re='^[A-Za-z0-9_|]+$'
+  if [[ "$m1" =~ $lit_re && "$m2" =~ $lit_re ]]; then
+    local -a a1 a2
+    local x y
+    IFS='|' read -ra a1 <<< "$m1"
+    IFS='|' read -ra a2 <<< "$m2"
+    for x in "${a1[@]}"; do
+      [[ -z "$x" ]] && continue
+      for y in "${a2[@]}"; do
+        [[ "$x" == "$y" ]] && return 0
+      done
+    done
+    return 1
+  fi
+
+  # One side is literal tool names, the other is a regex: test regex against each literal tool name
+  if [[ "$m1" =~ $lit_re ]]; then
+    local -a a1
+    local x pat="^(${m2})$"
+    IFS='|' read -ra a1 <<< "$m1"
+    for x in "${a1[@]}"; do
+      [[ -n "$x" && "$x" =~ $pat ]] && return 0
+    done
+    return 1
+  fi
+  if [[ "$m2" =~ $lit_re ]]; then
+    local -a a2
+    local y pat="^(${m1})$"
+    IFS='|' read -ra a2 <<< "$m2"
+    for y in "${a2[@]}"; do
+      [[ -n "$y" && "$y" =~ $pat ]] && return 0
+    done
+    return 1
+  fi
+
+  # Both are general regexes: conservatively treat as potentially overlapping
+  return 0
+}
+
+# Evaluate hook state: missing | registered | observed | path_missing | duplicate | overlap | observed_unregistered
+evaluate_hook_state() {
+  local ev_name="$1"
+  local -n _ev_scopes="$2"
+  local -n _ev_matchers="$3"
+  local -n _ev_cmds="$4"
+  local has_matchers="$5"
+  local ts="$6"
+
+  local total="${#_ev_cmds[@]}"
+  _hk_state=""
+  _hk_scopes=""
+  _hk_counts=""
+  _hk_overlap="none"
+  _hk_total="$total"
+  _hk_bad_bin=""
+
+  if [[ "$total" -eq 0 ]]; then
+    if [[ -n "$ts" ]]; then
+      _hk_state="OBSERVED_UNREGISTERED"
+    else
+      _hk_state="MISSING"
+    fi
+    return
+  fi
+
+  build_scope_summary _ev_scopes
+  _hk_scopes="$_scope_summary"
+  _hk_counts="$_scope_counts"
+
+  check_cmds_executable _ev_cmds
+  if [[ "$_bad_bins" -gt 0 ]]; then
+    _hk_state="PATH_MISSING"
+    _hk_bad_bin="$_first_bad"
+    return
+  fi
+
+  if [[ "$total" -gt 1 ]]; then
+    if [[ "$has_matchers" -eq 0 ]]; then
+      _hk_overlap="duplicate"
+    else
+      local i j m_i m_j
+      for (( i = 0; i < total; i++ )); do
+        for (( j = i + 1; j < total; j++ )); do
+          m_i="${_ev_matchers[$i]}"
+          m_j="${_ev_matchers[$j]}"
+          if matchers_overlap "$m_i" "$m_j"; then
+            if [[ "$m_i" == "$m_j" ]] || [[ ( "$m_i" == "" || "$m_i" == "*" ) && ( "$m_j" == "" || "$m_j" == "*" ) ]]; then
+              _hk_overlap="duplicate"
+              break 2
+            else
+              _hk_overlap="overlap"
+            fi
+          fi
+        done
+      done
+    fi
+  fi
+
+  if [[ -n "$ts" ]]; then
+    _hk_state="OBSERVED"
+  else
+    _hk_state="REGISTERED_UNVERIFIED"
+  fi
+}
+
+format_hook_line() {
+  local state="$1" scopes="$2" total="$3" overlap="$4" ts="$5" dur="$6" extra="$7" ok_flag="$8" is_pre="$9"
+  local ts_disp="" meta=""
+  if [[ -n "$ts" ]]; then
+    short_ts "$ts"
+    ts_disp="$_ts"
+  fi
+  if [[ -n "$dur" ]]; then
+    printf -v meta '%.1fms' "$dur" 2>/dev/null || meta="${dur}ms"
+    [[ -n "$extra" ]] && meta="${meta}, ${extra}"
+  elif [[ -n "$extra" ]]; then
+    meta="$extra"
+  fi
+  if [[ "$ok_flag" == "false" ]]; then
+    [[ -n "$meta" ]] && meta="${meta}, ok=false" || meta="ok=false"
+  fi
+
+  case "$state" in
+    PATH_MISSING)
+      _fmt="${RED}✗ PATH MISSING${NC} ${DIM}(${scopes})${NC}"
+      ;;
+    OBSERVED)
+      local label="OBSERVED"
+      [[ "$is_pre" -eq 1 ]] && label="HOST VERIFIED"
+      if [[ "$overlap" == "duplicate" ]]; then
+        _fmt="${YELLOW}▲ DUPLICATE${NC} ${DIM}(${scopes}, ×${total}) · ${ts_disp}${meta:+ ($meta)}${NC}"
+      elif [[ "$overlap" == "overlap" ]]; then
+        _fmt="${YELLOW}▲ OVERLAP${NC} ${DIM}(${scopes}, ×${total}) · ${ts_disp}${meta:+ ($meta)}${NC}"
+      elif [[ "$total" -gt 1 ]]; then
+        _fmt="${GREEN}✓ ${label}${NC} ${DIM}(${scopes}, ${total} disjoint) · ${ts_disp}${meta:+ ($meta)}${NC}"
+      else
+        _fmt="${GREEN}✓ ${label}${NC} ${DIM}(${scopes}) · ${ts_disp}${meta:+ ($meta)}${NC}"
+      fi
+      ;;
+    REGISTERED_UNVERIFIED)
+      if [[ "$overlap" == "duplicate" ]]; then
+        _fmt="${YELLOW}▲ REGISTERED${NC} ${DIM}(${scopes}, DUPLICATE ×${total}) · execution unverified${NC}"
+      elif [[ "$overlap" == "overlap" ]]; then
+        _fmt="${YELLOW}▲ REGISTERED${NC} ${DIM}(${scopes}, OVERLAP ×${total}) · execution unverified${NC}"
+      elif [[ "$total" -gt 1 ]]; then
+        _fmt="${YELLOW}● REGISTERED${NC} ${DIM}(${scopes}, ${total} disjoint) · execution unverified${NC}"
+      else
+        _fmt="${YELLOW}● REGISTERED${NC} ${DIM}(${scopes}) · execution unverified${NC}"
+      fi
+      ;;
+    OBSERVED_UNREGISTERED)
+      _fmt="${YELLOW}▲ OBSERVED${NC} ${DIM}(unregistered in checked configs) · ${ts_disp}${meta:+ ($meta)}${NC}"
+      ;;
+    MISSING|*)
+      _fmt="${YELLOW}○ MISSING${NC}"
+      ;;
+  esac
+}
+
+evaluate_hook_state "PreToolUse" pre_scopes pre_matchers pre_cmds 1 "$pre_last"
+pre_state="$_hk_state" pre_scopes_str="$_hk_scopes" pre_counts_str="$_hk_counts" pre_overlap="$_hk_overlap" pre_total="$_hk_total" pre_bad_bin="$_hk_bad_bin"
+format_hook_line "$pre_state" "$pre_scopes_str" "$pre_total" "$pre_overlap" "$pre_last" "$pre_dur" "$pre_dec" "$pre_ok" 1
+pre_line="$_fmt"
+
+evaluate_hook_state "SessionStart" ss_scopes ss_matchers ss_cmds 0 "$ss_last"
+ss_state="$_hk_state" ss_scopes_str="$_hk_scopes" ss_counts_str="$_hk_counts" ss_overlap="$_hk_overlap" ss_total="$_hk_total" ss_bad_bin="$_hk_bad_bin"
+format_hook_line "$ss_state" "$ss_scopes_str" "$ss_total" "$ss_overlap" "$ss_last" "$ss_dur" "" "$ss_ok" 0
+ss_line="$_fmt"
+
+evaluate_hook_state "Stop" stop_scopes stop_matchers stop_cmds 0 "$stop_last"
+stop_state="$_hk_state" stop_scopes_str="$_hk_scopes" stop_counts_str="$_hk_counts" stop_overlap="$_hk_overlap" stop_total="$_hk_total" stop_bad_bin="$_hk_bad_bin"
+format_hook_line "$stop_state" "$stop_scopes_str" "$stop_total" "$stop_overlap" "$stop_last" "$stop_dur" "" "$stop_ok" 0
+stop_line="$_fmt"
+
+# ── 5. Active Objective Contract (env-only, zero scan) ───────────────────────
+contract_env="${AGY_OBJECTIVE_CONTRACT:-}"
+contract_missing=0
+if [[ -n "$contract_env" ]]; then
+  c_base="${contract_env##*/}"
+  if [[ -f "$contract_env" ]]; then
+    contract_line="${GREEN}✓ ACTIVE${NC} ${DIM}· ${c_base}${NC}"
+  else
+    contract_missing=1
+    contract_line="${RED}✗ MISSING${NC} ${DIM}· ${c_base}${NC}"
+  fi
+else
+  contract_line="${DIM}○ NONE (unscoped)${NC}"
+fi
+
+# ── 7. Workspace Capabilities ────────────────────────────────────────────────
+skill_count=0
+if [[ -d "$SKILLS_DIR" ]]; then
+  for d in "$SKILLS_DIR"/*/; do
+    [[ -d "$d" ]] && ((skill_count++))
+  done
+fi
+
+if [[ -f "$CAP_CACHE_FILE" ]]; then
+  cap_cache_str="${GREEN}cache present${NC}"
+else
+  cap_cache_str="${DIM}cache not generated${NC}"
+fi
+
+# ── 8. Learning Activity Summary ─────────────────────────────────────────────
+if [[ -n "$last_any_ts" ]]; then
+  short_ts "$last_any_ts"
+  learn_line="${MAGENTA}◆ Active${NC} ${DIM}· last hook ${_ts}${NC}"
+elif [[ -n "$cand_last_ts" ]]; then
+  short_ts "$cand_last_ts"
+  learn_line="${MAGENTA}◆ Staged${NC} ${DIM}· last candidate ${_ts}${NC}"
+else
+  learn_line="${DIM}○ UNKNOWN · no telemetry or staging history${NC}"
+fi
+
+# ── 9. Actionable Attention Items (only real issues, zero noise) ─────────────
+attention_items=()
+if [[ "$runtime_ok" -eq 0 ]]; then
+  attention_items+=("${RED}✗${NC} Installed AGY venv missing at ${venv_short}")
+fi
+
+add_hook_attention() {
+  local hname="$1" hstate="$2" hscopes="$3" hcounts="$4" hoverlap="$5" htotal="$6" hbad="$7"
+  if [[ "$hstate" == "PATH_MISSING" ]]; then
+    attention_items+=("${RED}✗${NC} ${hname} executable missing (${hbad}) in ${hscopes} hook config")
+  elif [[ "$hstate" == "MISSING" ]]; then
+    attention_items+=("${RED}✗${NC} ${hname} hook is MISSING (checked ~/.gemini/config/hooks.json and .agents/hooks.json)")
+  elif [[ "$hstate" == "OBSERVED_UNREGISTERED" ]]; then
+    attention_items+=("${YELLOW}▲${NC} ${hname} observed in telemetry but not found in checked hook configs")
+  fi
+  if [[ "$hoverlap" == "duplicate" ]]; then
+    attention_items+=("${YELLOW}▲${NC} ${hname} has ${htotal} duplicate registrations (${hcounts})")
+  elif [[ "$hoverlap" == "overlap" ]]; then
+    attention_items+=("${YELLOW}▲${NC} ${hname} has ${htotal} potentially overlapping registrations (${hcounts})")
+  fi
+}
+
+add_hook_attention "PreToolUse" "$pre_state" "$pre_scopes_str" "$pre_counts_str" "$pre_overlap" "$pre_total" "$pre_bad_bin"
+add_hook_attention "SessionStart" "$ss_state" "$ss_scopes_str" "$ss_counts_str" "$ss_overlap" "$ss_total" "$ss_bad_bin"
+add_hook_attention "Stop" "$stop_state" "$stop_scopes_str" "$stop_counts_str" "$stop_overlap" "$stop_total" "$stop_bad_bin"
+
+if [[ "$contract_missing" -eq 1 ]]; then
+  attention_items+=("${RED}✗${NC} AGY_OBJECTIVE_CONTRACT points to missing file (${contract_env##*/})")
+fi
+if [[ "$cand_pending" -gt 0 ]]; then
+  cat_note=""
+  [[ -n "$cand_cats" ]] && cat_note=" (${cand_cats})"
+  attention_items+=("${YELLOW}▲${NC} ${cand_pending} candidate(s) awaiting human review${cat_note}")
+fi
+
+# ── Render Dashboard ─────────────────────────────────────────────────────────
+printf '\n%s%sAGY PRODUCTIVITY TOOLKIT%s  %sv%s%s\n' "$CYAN" "$BOLD" "$NC" "$BLUE" "$pkg_version" "$NC"
+printf '%sObserve → Learn → Evaluate → Approve → Improve%s\n\n' "$MAGENTA" "$NC"
+
+section_top "SYSTEM"
+printf '  %-13s %s\n' "Runtime" "$runtime_line"
+printf '  %-13s %s\n' "Guidelines" "$guidelines_line"
+printf '  %-13s %s\n' "PreToolUse" "$pre_line"
+printf '  %-13s %s\n' "SessionStart" "$ss_line"
+printf '  %-13s %s\n' "Stop" "$stop_line"
+printf '  %-13s %s\n' "Contract" "$contract_line"
+section_bot
+printf '\n'
+
+section_top "CONTINUOUS IMPROVEMENT"
+printf '  %-13s %s\n' "Learning" "$learn_line"
+if [[ "$cand_pending" -gt 0 ]]; then
+  printf '  %-13s %s▲ %d pending%s %s· %d staged (%s)%s\n' "Candidates" "$YELLOW" "$cand_pending" "$NC" "$DIM" "$cand_total" "${cand_cats:-review needed}" "$NC"
+else
+  printf '  %-13s %s✓ 0 pending%s %s· %d staged%s\n' "Candidates" "$GREEN" "$NC" "$DIM" "$cand_total" "$NC"
+fi
+printf '  %-13s %d active %s· %d promoted · %d rejected%s\n' "Rules" "$active_rules" "$DIM" "$cand_promoted" "$cand_rejected" "$NC"
+printf '  %-13s %d global skill(s) %s· scope ~ ·%s %s\n' "Capabilities" "$skill_count" "$DIM" "$NC" "$cap_cache_str"
+section_bot
+
+if [[ "${#attention_items[@]}" -gt 0 ]]; then
+  printf '\n'
+  section_top "ATTENTION"
+  for item in "${attention_items[@]}"; do
+    printf '  %s\n' "$item"
+  done
+  section_bot
+fi
+
+printf '\n%s%sQUICK ACTIONS%s\n' "$CYAN" "$BOLD" "$NC"
+printf '  %s[1]%s %-18s %s%s/bin/agy-promote --workspace ~ --list%s\n' "$CYAN" "$NC" "Review candidates" "$DIM" "$venv_short" "$NC"
+printf '  %s[2]%s %-18s %s%s/bin/agy-latency%s\n' "$CYAN" "$NC" "Hook latency" "$DIM" "$venv_short" "$NC"
+printf '  %s[3]%s %-18s %s%s/bin/agy-quality-report --workspace ~%s\n' "$CYAN" "$NC" "Learning quality" "$DIM" "$venv_short" "$NC"
+printf '  %s[4]%s %-18s %s%s/bin/agy-advisor --workspace ~ --sync-capabilities%s\n' "$CYAN" "$NC" "Sync capabilities" "$DIM" "$venv_short" "$NC"
+printf '  %s[5]%s %-18s %sagy%s\n\n' "$CYAN" "$NC" "Launch AGY" "$DIM" "$NC"
