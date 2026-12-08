@@ -456,5 +456,609 @@ class TestEnvMemory(unittest.TestCase):
             self.assertEqual(ext_search["episodes"][0]["recovered_command"], "grep_search")
 
 
+class TestSandboxNetworkIsolationRecovery(unittest.TestCase):
+    def test_failure_classifier_distinguishes_network_auth_repo_and_policy(self):
+        # 1. Standard-sandbox DNS failure -> sandbox_network_isolation
+        self.assertEqual(
+            env_memory.classify_command_failure(
+                "git -C /home/user/agy-productivity-toolkit ls-remote origin HEAD",
+                "Command exited with code 128.\nssh: Could not resolve hostname github.com: Temporary failure in name resolution",
+                exit_code=128,
+                bypass_sandbox=False,
+            ),
+            "sandbox_network_isolation",
+        )
+        # 2. SSH public-key failure -> authentication_failure (not network isolation)
+        self.assertEqual(
+            env_memory.classify_command_failure(
+                "git ls-remote origin HEAD",
+                "Command exited with code 128.\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+                exit_code=128,
+                bypass_sandbox=False,
+            ),
+            "authentication_failure",
+        )
+        # 3. Repository not found -> repo_or_config_failure (not network isolation)
+        self.assertEqual(
+            env_memory.classify_command_failure(
+                "git ls-remote origin HEAD",
+                "Command exited with code 128.\nERROR: Repository not found.\nfatal: Could not read from remote repository.",
+                exit_code=128,
+                bypass_sandbox=False,
+            ),
+            "repo_or_config_failure",
+        )
+        # 4. Explicit permission policy denial -> policy_or_execution_failure (not network isolation)
+        self.assertEqual(
+            env_memory.classify_command_failure(
+                "git push origin main",
+                "Command denied by policy (force_ask): explicit execution restriction.",
+                exit_code=1,
+                bypass_sandbox=False,
+            ),
+            "policy_or_execution_failure",
+        )
+
+    def test_sandbox_vs_host_approved_recovery_stages_and_promotes(self):
+        from agy_toolkit import rule_registry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-git")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+
+            # Standard sandbox DNS failure followed by identical retry in sandbox (must NOT recover),
+            # then mutating git push in BypassSandbox (must NOT recover),
+            # then identical read-only ls-remote in BypassSandbox=true (DOES recover & stage).
+            steps = [
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T22:13:00Z",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "git -C /home/user/agy-productivity-toolkit ls-remote origin HEAD"}}
+                    ],
+                },
+                {
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T22:13:01Z",
+                    "content": "Command exited with code 128.\n\nssh: Could not resolve hostname github.com: Temporary failure in name resolution\nfatal: Could not read from remote repository.",
+                },
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T22:13:05Z",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "git -C /home/user/agy-productivity-toolkit push origin main"}}
+                    ],
+                },
+                {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T22:13:06Z",
+                    "content": "Command exited with code 0.",
+                },
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T22:13:10Z",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "git -C /home/user/agy-productivity-toolkit ls-remote origin HEAD"}}
+                    ],
+                },
+                {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T22:13:11Z",
+                    "content": "Command exited with code 0.\n\n125ed010c2a073ab710e09236cdcb5cd31e6284e\tHEAD",
+                },
+            ]
+
+            res = env_memory.process_transcript_steps(
+                ws,
+                steps,
+                conversation_id="conv-net-iso-1",
+                root_dir=root,
+            )
+            self.assertEqual(res["episodes_recovered"], 1)
+            self.assertEqual(res["staged_count"], 1)
+
+            cand_file = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            with open(cand_file, "r", encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(len(rows), 1)
+            cand = rows[0]
+            self.assertEqual(cand["candidate_type"], "env_procedure")
+            self.assertEqual(cand["trigger_signature"], "sandbox_network_isolation:github.com")
+            self.assertEqual(cand["scope"], "workspace")
+            self.assertEqual(cand["status"], "pending_human_review")
+            self.assertEqual(cand["provenance"]["conversation_ids"], ["conv-net-iso-1"])
+            self.assertEqual(cand["provenance"]["recovery_sessions"], ["conv-net-iso-1"])
+            self.assertIn("NEVER disable sandboxing globally", cand["negative_boundary"])
+            self.assertIn("require explicit human approval for mutating operations", cand["procedure"])
+
+            # Existing promotion & retrieval workflow works in isolated root/workspace
+            with mock.patch.object(promote_candidate, "ROOT_DIR", root):
+                ok = promote_candidate.promote(ws, rows, [1], cand_file)
+                self.assertTrue(ok)
+                rules = rule_registry.parse_mined_rules(ws)
+                self.assertEqual(len(rules), 1)
+                self.assertIn("BypassSandbox: true", rules[0]["text"])
+
+                # A genuinely duplicate procedure remains blocked by redundancy check without --force
+                dup_cand = dict(cand)
+                dup_cand["status"] = "pending_human_review"
+                dup_cand["procedure_fingerprint"] = "dup_test_fp_0001"
+                dup_cand["tip_key"] = "env_proc:workspace:sandbox_network_isolation:github.com:dup"
+                dup_file = os.path.join(ws, ".agents", "staging", "dup_candidates.jsonl")
+                _write_jsonl(dup_file, [dup_cand])
+                dup_ok = promote_candidate.promote(ws, [dup_cand], [1], dup_file)
+                self.assertFalse(dup_ok)
+
+
+class TestCandidateLifecycleAndDeduplication(unittest.TestCase):
+    def _env_cand(
+        self,
+        *,
+        tip_key="env_proc:global:sandbox_hidden_path:~/.gemini/antigravity-cli",
+        procedure="Run `agy usage` directly with `BypassSandbox: true` only when read-only/diagnostic access to `~/.gemini/antigravity-cli` is required.",
+        negative_boundary="Use BypassSandbox: true ONLY for `~/.gemini/antigravity-cli`; NEVER bypass sandbox for secrets.",
+        status="pending_human_review",
+        cid="conv-1",
+        step=10,
+        include_fp=True,
+    ):
+        cand = {
+            "candidate_type": "env_procedure",
+            "tip_key": tip_key,
+            "detector_id": "env_sandbox_hidden_path_v1",
+            "timestamp": "2026-12-06T22:13:36Z",
+            "scope": "global",
+            "trigger_signature": tip_key.split(":", 2)[-1],
+            "precondition": f"Command fails on {tip_key}",
+            "procedure": procedure,
+            "verified_recovery": f"Verified via {procedure}",
+            "negative_boundary": negative_boundary,
+            "matchedRule": procedure,
+            "proposed_rule": procedure,
+            "raw": f"Raw error in {cid}",
+            "provenance": {
+                "conversation_ids": [cid],
+                "recovery_sessions": [cid],
+                "sample_steps": [{"cid": cid[:8], "failed_step": step, "recovered_step": step + 2}],
+                "first_seen": "2026-12-06T21:00:00Z",
+                "last_seen": "2026-12-06T21:10:00Z",
+            },
+            "pre_promotion_hits": 1,
+            "post_promotion_hits": 0,
+            "status": status,
+        }
+        if include_fp:
+            cand["procedure_fingerprint"] = miner_core.compute_procedure_fingerprint(cand)
+        return cand
+
+    def test_rejected_identical_procedure_does_not_reappear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            rejected = self._env_cand(
+                procedure="Run `chmod +x ~/.local/bin/agy-status` with `BypassSandbox: true`.",
+                status="rejected",
+            )
+            rejected["rejected_at"] = "2026-12-06T21:13:19Z"
+            rejected["rejection_reason"] = "episodic_only"
+            cand_file = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            miner_core.atomic_write_jsonl(cand_file, [rejected])
+
+            incoming = self._env_cand(
+                procedure="Run `chmod +x ~/.local/bin/agy-status` with `BypassSandbox: true`.",
+                status="pending_human_review",
+                cid="conv-2",
+            )
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [incoming]), 0)
+            rows = promote_candidate.load_candidates(cand_file)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], "rejected")
+
+    def test_rejected_broad_tip_key_allows_distinct_procedure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            rejected = self._env_cand(
+                procedure="Run `chmod +x ~/.local/bin/agy-status` with `BypassSandbox: true`.",
+                status="rejected",
+                include_fp=False,  # Legacy record without stored fingerprint
+            )
+            cand_file = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            miner_core.atomic_write_jsonl(cand_file, [rejected])
+
+            distinct = self._env_cand(
+                procedure="Run `agy usage` directly with `BypassSandbox: true` only when read-only/diagnostic access to `~/.gemini/antigravity-cli` is required.",
+                status="pending_human_review",
+                cid="8ed515b9-67d1-4ede-9ada-e78afc23d514",
+                step=97,
+            )
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [distinct]), 1)
+            rows = promote_candidate.load_candidates(cand_file)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r["status"] for r in rows], ["rejected", "pending_human_review"])
+
+    def test_promoted_identical_suppressed_while_distinct_permitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            promoted = self._env_cand(
+                procedure="Run `agy usage` directly with `BypassSandbox: true` only when read-only/diagnostic access to `~/.gemini/antigravity-cli` is required.",
+                status="promoted",
+            )
+            promoted["promoted_rule_id"] = "R-001"
+            cand_file = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            miner_core.atomic_write_jsonl(cand_file, [promoted])
+
+            same = self._env_cand(
+                procedure="Run `agy usage` directly with `BypassSandbox: true` only when read-only/diagnostic access to `~/.gemini/antigravity-cli` is required.",
+                cid="conv-dup",
+            )
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [same]), 0)
+
+            distinct = self._env_cand(
+                procedure="Use `agy status --json` instead of reading `~/.gemini/antigravity-cli` directly.",
+                cid="conv-new",
+            )
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [distinct]), 1)
+            rows = promote_candidate.load_candidates(cand_file)
+            self.assertEqual(len(rows), 2)
+
+    def test_pending_duplicates_merge_provenance_and_distinct_both_survive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            c1 = self._env_cand(cid="conv-a", step=10)
+            c1_dup = self._env_cand(cid="conv-b", step=20)
+            c1_dup["pre_promotion_hits"] = 2
+            c_distinct = self._env_cand(procedure="Use fallback tool instead.", cid="conv-c", step=30)
+
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [c1]), 1)
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [c1_dup]), 0)
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [c_distinct]), 1)
+
+            cand_file = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            rows = promote_candidate.load_candidates(cand_file)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["provenance"]["conversation_ids"], ["conv-a", "conv-b"])
+            self.assertEqual(rows[0]["pre_promotion_hits"], 2)
+
+    def test_promote_candidate_3_cannot_drop_candidate_2_with_rejected_tip_key_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+            cand_file = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+
+            rejected_chmod = self._env_cand(
+                procedure="Run `chmod +x ~/.local/bin/agy-status` with `BypassSandbox: true`.",
+                status="rejected",
+                include_fp=False,
+            )
+            pending_agy_usage = self._env_cand(
+                procedure="Run `agy usage` directly with `BypassSandbox: true` only when read-only/diagnostic access to `~/.gemini/antigravity-cli` is required.",
+                status="pending_human_review",
+                cid="8ed515b9-67d1-4ede-9ada-e78afc23d514",
+                step=97,
+            )
+            pending_net = self._env_cand(
+                tip_key="env_proc:global:sandbox_network_isolation:example.org",
+                procedure="Use BypassSandbox: true for read-only git ls-remote on example.org.",
+                negative_boundary="NEVER disable sandboxing globally.",
+                status="pending_human_review",
+                cid="conv-net",
+                step=8,
+            )
+            miner_core.atomic_write_jsonl(cand_file, [rejected_chmod, pending_agy_usage, pending_net])
+
+            items = promote_candidate.load_candidates(cand_file)
+            ok = promote_candidate.promote(ws, items, [2], cand_file, force=True)
+            self.assertTrue(ok)
+
+            after = promote_candidate.load_candidates(cand_file)
+            self.assertEqual(len(after), 3)
+            self.assertEqual(after[0]["status"], "rejected")
+            self.assertEqual(after[1]["status"], "pending_human_review")
+            self.assertIn("agy usage", after[1]["procedure"])
+            self.assertEqual(after[2]["status"], "promoted")
+
+    def test_merge_fresh_items_fails_closed_on_ambiguous_collision_and_fingerprint_excludes_secrets(self):
+        c_secret_a = self._env_cand(cid="conv-1")
+        c_secret_a["raw"] = "OPENAI_API_KEY=sk-secret-1234567890"
+        c_secret_b = self._env_cand(cid="conv-2")
+        c_secret_b["raw"] = "clean raw text"
+        self.assertEqual(
+            miner_core.compute_procedure_fingerprint(c_secret_a),
+            miner_core.compute_procedure_fingerprint(c_secret_b),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cand_file = os.path.join(tmp, "candidates.jsonl")
+            r_rej = self._env_cand(status="rejected", include_fp=False)
+            r_pend = self._env_cand(status="pending_human_review", include_fp=False)
+            miner_core.atomic_write_jsonl(cand_file, [r_rej, r_pend])
+            merged = promote_candidate._merge_fresh_items(cand_file, [r_rej, r_pend], [])
+            self.assertEqual(len(merged), 2)
+
+
+class TestEvidenceIntegrityAndCorrelation(unittest.TestCase):
+    def test_native_file_read_with_error_text_not_classified_as_failure(self):
+        steps = [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/home/u/repo/tests/test_env_memory.py"}}],
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": (
+                    "Showing lines 115-120 of 460\n"
+                    "119: Command exited with code 1.\n"
+                    "There were sandbox errors.\n"
+                    "open /home/u/.gemini/antigravity-cli/installation_id: read-only file system\n"
+                    "Permission denied\n"
+                    "ModuleNotFoundError: No module named 'fake_mod'\n"
+                    "Temporary failure in name resolution"
+                ),
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": (
+                            "python3 -c \"import json, sys; sys.path.insert(0, '/home/u/repo'); "
+                            "open('/home/u/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl')\""
+                        )
+                    },
+                }],
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 0.\n[]",
+            },
+        ]
+        ext = env_memory.extract_env_episodes_from_steps(steps, conversation_id="conv-doc-read")
+        self.assertEqual(ext["failure_events"], [])
+        self.assertEqual(ext["episodes"], [])
+
+    def test_unrelated_commands_do_not_pair_as_recovery(self):
+        steps = [
+            # Explicit read_file error on repo file -> later python3 -c reading transcript.jsonl must NOT recover
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/home/u/repo/tests/test_env_memory.py"}}],
+            },
+            {
+                "step_index": 1,
+                "type": "ERROR_MESSAGE",
+                "status": "ERROR",
+                "content": "Error: permission denied /home/u/.gemini/antigravity-cli/x",
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "python3 -c \"open('/home/u/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl')\""
+                    },
+                }],
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 0.\nok",
+            },
+            # agy plugin validate failure -> check_quota_preflight with BypassSandbox: true must NOT recover
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "agy plugin validate ~/.agents/hooks.json"}}],
+            },
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 1.\nThere were sandbox errors.\nopen /home/u/.gemini/antigravity-cli/installation_id: read-only file system",
+            },
+            {
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {"BypassSandbox": "true", "CommandLine": "python3 -c \"from agy_toolkit.quota_guard import check_quota_preflight\""}
+                }],
+            },
+            {
+                "step_index": 7,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 0.\nok",
+            },
+        ]
+        ext = env_memory.extract_env_episodes_from_steps(steps, conversation_id="conv-unrel")
+        self.assertEqual(ext["episodes"], [])
+
+    def test_distinct_procedures_under_same_signature_remain_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-iso")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+
+            agy_steps = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "agy usage"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nopen /home/u/.gemini/antigravity-cli/installation_id: read-only file system"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "agy usage"}}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nQuota: 89%"},
+            ]
+            chmod_steps = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "chmod +x ~/.local/bin/agy-status"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nThere were sandbox errors.\nchmod: changing permissions: Read-only file system"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "chmod +x ~/.local/bin/agy-status"}}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+            ]
+            env_memory.process_transcript_steps(ws, agy_steps, conversation_id="conv-agy-1", root_dir=root)
+            env_memory.process_transcript_steps(ws, chmod_steps, conversation_id="conv-chmod-1", root_dir=root)
+            state = env_memory.load_env_memory_state(ws)
+            sigs = state["signatures"]
+            self.assertEqual(len(sigs), 2)
+            procs = [v["procedure"] for v in sigs.values()]
+            self.assertTrue(any("agy usage" in p for p in procs))
+            self.assertTrue(any("chmod +x" in p for p in procs))
+            for rec in sigs.values():
+                self.assertEqual(len(rec["sample_steps"]), 1)
+
+    def test_inline_python_sanitization_never_rewrites_to_tilde(self):
+        long_py = (
+            "python3 -c \"import json, sys; sys.path.insert(0, '/home/user/agy-productivity-toolkit'); "
+            "from agy_toolkit import env_memory; "
+            "steps = [json.loads(l) for l in open('/home/user/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl')]; "
+            "print(len(steps))\""
+        )
+        sanitized = env_memory._sanitize_text(long_py, max_len=160)
+        self.assertNotIn("~/", sanitized)
+        self.assertEqual(sanitized, "python3 -c <inline-script>")
+
+    def test_cross_conversation_pending_failure_does_not_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-xconv")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            s1 = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "agy usage"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\nopen /home/u/.gemini/antigravity-cli/installation_id: read-only file system"},
+            ]
+            s2 = [
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "agy usage"}}]},
+                {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nQuota: 89%"},
+            ]
+            r1 = env_memory.process_transcript_steps(ws, s1, conversation_id="conv-a", root_dir=root)
+            r2 = env_memory.process_transcript_steps(ws, s2, conversation_id="conv-b", root_dir=root)
+            self.assertEqual(r1["episodes_recovered"], 0)
+            self.assertEqual(r2["episodes_recovered"], 0)
+            self.assertEqual(r2["staged_count"], 0)
+
+    def test_missing_binary_recovery_rejects_unrelated_commands(self):
+        steps = [
+            # 1. rg missing -> ls -la (unrelated, must NOT recover)
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "rg pattern src/"}}]},
+            {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: rg: command not found"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls -la"}}]},
+            {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+            # 2. pytest missing -> grep -n and unrelated python3 -c (must NOT recover)
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/"}}]},
+            {"step_index": 5, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+            {"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "grep -n foo bar.py"}}]},
+            {"step_index": 7, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n1:foo"},
+            {"step_index": 8, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 -c 'print(1)'"}}]},
+            {"step_index": 9, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n1"},
+            # 3. sqlite3 missing -> python3 -m unittest (unrelated, must NOT recover)
+            {"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "sqlite3 db.sqlite .tables"}}]},
+            {"step_index": 11, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: sqlite3: command not found"},
+            {"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}}]},
+            {"step_index": 13, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nOK"},
+        ]
+        ext = env_memory.extract_env_episodes_from_steps(steps, conversation_id="conv-bin-neg")
+        self.assertEqual(ext["episodes"], [])
+
+        # 4. pytest missing -> <venv>/bin/python -m pytest DOES recover
+        ok_steps = [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/"}}]},
+            {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "/opt/venv/bin/python -m pytest tests/"}}]},
+            {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n5 passed"},
+        ]
+        ext_ok = env_memory.extract_env_episodes_from_steps(ok_steps, conversation_id="conv-bin-ok")
+        self.assertEqual(len(ext_ok["episodes"]), 1)
+        self.assertEqual(ext_ok["episodes"][0]["trigger_signature"], "missing_binary_or_cmd:pytest")
+        self.assertIn("pytest", ext_ok["episodes"][0]["recovered_command"])
+
+    def test_fingerprint_specific_promotion_marking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-fp")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+
+            # Two distinct recovery procedures under the same missing_binary_or_cmd:pytest signature
+            for cid in ("conv-a1", "conv-a2"):
+                env_memory.process_transcript_steps(
+                    ws,
+                    [
+                        {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                        {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+                        {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": ".venv/bin/python -m pytest -q"}}]},
+                        {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+                    ],
+                    conversation_id=cid,
+                    root_dir=root,
+                )
+            for cid in ("conv-b1", "conv-b2"):
+                env_memory.process_transcript_steps(
+                    ws,
+                    [
+                        {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                        {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+                        {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "/usr/local/bin/pytest -q"}}]},
+                        {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+                    ],
+                    conversation_id=cid,
+                    root_dir=root,
+                )
+
+            cpath = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            cands = promote_candidate.load_candidates(cpath)
+            self.assertEqual(len(cands), 2)
+            fp_first = cands[0]["procedure_fingerprint"]
+            fp_second = cands[1]["procedure_fingerprint"]
+            self.assertNotEqual(fp_first, fp_second)
+
+            promote_candidate.promote(
+                ws,
+                cands,
+                [1],
+                cpath,
+                rule_overrides=["Prefer .venv/bin/python -m pytest over bare pytest."],
+                force=True,
+            )
+
+            state = env_memory.load_env_memory_state(ws)
+            sigs = state["signatures"]
+            rec_first = next(v for v in sigs.values() if v.get("procedure_fingerprint") == fp_first)
+            rec_second = next(v for v in sigs.values() if v.get("procedure_fingerprint") == fp_second)
+            self.assertTrue(rec_first["promoted"])
+            self.assertFalse(rec_second["promoted"])
+            self.assertEqual(rec_first.get("promoted_fingerprint"), fp_first)
+            self.assertFalse(rec_second.get("promoted_fingerprint"))
+
+
 if __name__ == "__main__":
     unittest.main()

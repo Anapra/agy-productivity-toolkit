@@ -76,23 +76,33 @@ class ObservationStore:
         obj = str(obs.get("objective_id", ""))
         sess = str(obs.get("session_id", ""))
         step = obs.get("step_id")
-        existing = self._read_all_observations()
-        for row in existing:
-            if (
-                str(row.get("objective_id", "")) == obj
-                and str(row.get("session_id", "")) == sess
-                and row.get("step_id") == step
-            ):
-                return False
-        with self.obs_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(obs) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        try:
-            os.chmod(self.obs_file, 0o600)
-        except OSError:
-            pass
-        return True
+        lock_path = self.obs_file.with_suffix(".lock")
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                existing = self._read_all_observations()
+                for row in existing:
+                    if (
+                        str(row.get("objective_id", "")) == obj
+                        and str(row.get("session_id", "")) == sess
+                        and row.get("step_id") == step
+                    ):
+                        return False
+                with self.obs_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(obs) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                try:
+                    os.chmod(self.obs_file, 0o600)
+                except OSError:
+                    pass
+                return True
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     def load(self, *, objective_id: str | None = None, session_id: str | None = None) -> list[dict[str, Any]]:
         rows = self._read_all_observations()
@@ -236,6 +246,70 @@ def _all_success_criteria_satisfied(
     return all(_verify_criterion(c, observations, contract, workspace, trusted_evidence) for c in required)
 
 
+def _obs_ts(obs: dict[str, Any]) -> float | None:
+    for key in ("ts", "timestamp"):
+        val = obs.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return None
+
+
+def _obs_dedup_key(obs: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        obs.get("source"),
+        obs.get("tool_name"),
+        obs.get("outcome"),
+        obs.get("command"),
+        obs.get("exit_code"),
+        obs.get("step_id"),
+        obs.get("step_index"),
+        obs.get("ts"),
+        obs.get("timestamp"),
+    )
+
+
+def _merge_observations(
+    observations: list[dict[str, Any]],
+    trusted_evidence: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Merge ObservationStore events with host-transcript evidence in chronological order."""
+    if not trusted_evidence:
+        return list(observations)
+    if not observations:
+        return list(trusted_evidence)
+
+    merged: list[tuple[int, int, float | None, dict[str, Any]]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for rank, bucket in ((0, observations), (1, trusted_evidence)):
+        for idx, item in enumerate(bucket):
+            if not isinstance(item, dict):
+                continue
+            dkey = _obs_dedup_key(item)
+            if dkey in seen_keys:
+                continue
+            seen_keys.add(dkey)
+            merged.append((rank, idx, _obs_ts(item), item))
+
+    obs_have_ts = any(r == 0 and ts is not None for r, _, ts, _ in merged)
+    ev_have_ts = any(r == 1 and ts is not None for r, _, ts, _ in merged)
+    if obs_have_ts and ev_have_ts:
+        max_obs_ts = max((ts for r, _, ts, _ in merged if r == 0 and ts is not None), default=0.0)
+        # Preserve relative order within each bucket when an entry lacks a timestamp
+        return [
+            item
+            for _, _, _, item in sorted(
+                merged,
+                key=lambda entry: (
+                    entry[2] if entry[2] is not None else (max_obs_ts + 1.0 if entry[0] == 1 else float(entry[1])),
+                    entry[0],
+                    entry[1],
+                ),
+            )
+        ]
+
+    return [item for _, _, _, item in merged]
+
+
 def evaluate_objective_progress(
     observations: list[dict[str, Any]],
     contract: dict[str, Any] | None,
@@ -271,7 +345,8 @@ def evaluate_objective_progress(
     redirect_count = int(rstate.get("redirect_count", 0))
     last_guidance = str(rstate.get("last_guidance", ""))
 
-    if not observations:
+    eval_obs = _merge_observations(observations, trusted_evidence)
+    if not eval_obs:
         return SupervisorDecision(
             state=SupervisorState.CONTINUE,
             reason="No new observations yet; awaiting verifiable progress.",
@@ -279,7 +354,7 @@ def evaluate_objective_progress(
         )
 
     # Check explicit deterministic success criteria first (terminal)
-    if _all_success_criteria_satisfied(observations, contract, workspace, trusted_evidence):
+    if _all_success_criteria_satisfied(eval_obs, contract, workspace, trusted_evidence):
         return SupervisorDecision(
             state=SupervisorState.COMPLETED,
             reason="Approved objective success criteria satisfied.",
@@ -290,7 +365,7 @@ def evaluate_objective_progress(
     # - 'running' indicates active work: wait (CONTINUE) without erasing prior failures.
     # - 'incomplete' / 'unknown' are neutral: they do not resolve prior failures.
     # - 'recovered' / 'succeeded' resolve trailing failures.
-    latest_outcome = str(observations[-1].get("outcome", "unknown"))
+    latest_outcome = str(eval_obs[-1].get("outcome", "unknown"))
     if latest_outcome == "running":
         return SupervisorDecision(
             state=SupervisorState.CONTINUE,
@@ -301,7 +376,7 @@ def evaluate_objective_progress(
     # Count trailing unrecovered failures or scope denials
     trailing_failures = 0
     trailing_denies = 0
-    for o in reversed(observations):
+    for o in reversed(eval_obs):
         outcome = str(o.get("outcome", "unknown"))
         if outcome == "failed":
             trailing_failures += 1

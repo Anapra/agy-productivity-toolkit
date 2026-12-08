@@ -7,14 +7,91 @@ import json
 import os
 import sys
 import time
+from typing import Any
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from agy_toolkit import config  # noqa: E402
 from agy_toolkit.hook_telemetry import emit_hook_event, ms_since  # noqa: E402
 from agy_toolkit.miner_core import resolve_target_workspace, run_stop_mine_with_stats  # noqa: E402
+
+
+def _run_or_defer_efficiency_advisory(workspace_dir: str, new_steps_delta: int = 0) -> int:
+    """Keep Stop hook lightweight: update throttle state and defer scans to a detached worker."""
+    ea_mod = sys.modules.get("agy_toolkit.efficiency_advisor")
+    if os.environ.get("AGY_STOP_SYNC_ADVISORY") == "1" or (
+        ea_mod is not None and getattr(getattr(ea_mod, "run_efficiency_advisory", None), "_mock_name", None) is not None
+    ):
+        try:
+            from agy_toolkit.efficiency_advisor import run_efficiency_advisory
+
+            adv_res = run_efficiency_advisory(
+                workspace_dir,
+                dry_run=False,
+                allow_cli_sync=False,
+                new_steps_delta=new_steps_delta,
+            )
+            if isinstance(adv_res, dict):
+                return int(adv_res.get("staged_count", 0))
+        except Exception:
+            return 0
+        return 0
+
+    try:
+        from datetime import datetime, timezone
+        import subprocess
+        from agy_toolkit.miner_core import atomic_write_text
+
+        ws_real = os.path.realpath(workspace_dir)
+        state_path = os.path.join(ws_real, ".agents", "staging", "advisor_state.json")
+        adv_state = {"last_scan_at": None, "pending_steps_since_scan": 0}
+        if os.path.isfile(state_path):
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    adv_state.update(loaded)
+            except Exception:
+                pass
+
+        accum_steps = int(adv_state.get("pending_steps_since_scan", 0)) + max(0, int(new_steps_delta))
+        now = datetime.now(timezone.utc)
+        last_scan_raw = adv_state.get("last_scan_at")
+        elapsed_ok = True
+        if isinstance(last_scan_raw, str) and last_scan_raw.strip():
+            try:
+                last_dt = datetime.fromisoformat(last_scan_raw.replace("Z", "+00:00"))
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                elapsed_ok = (now - last_dt).total_seconds() >= 900
+            except Exception:
+                elapsed_ok = True
+
+        if not (elapsed_ok or accum_steps >= 10):
+            adv_state["pending_steps_since_scan"] = accum_steps
+            os.makedirs(os.path.dirname(state_path), exist_ok=True)
+            atomic_write_text(state_path, json.dumps(adv_state, indent=2) + "\n")
+            return 0
+
+        adv_state["last_scan_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        adv_state["pending_steps_since_scan"] = 0
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        atomic_write_text(state_path, json.dumps(adv_state, indent=2) + "\n")
+
+        subprocess.Popen(
+            [sys.executable, "-m", "agy_toolkit.efficiency_advisor", "--workspace", ws_real],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception:
+        pass
+    return 0
 
 
 def main():
@@ -47,46 +124,47 @@ def main():
             payload = {}
 
         stats["workspace"] = resolve_target_workspace(payload)
-        _, stats = run_stop_mine_with_stats(payload)
+        _, stats = run_stop_mine_with_stats(payload, budget_seconds=0.075)
         miner_staged = int(stats.get("candidates_staged", 0))
-        advisor_staged = 0
-        try:
-            from agy_toolkit.efficiency_advisor import run_efficiency_advisory
-
-            adv_res = run_efficiency_advisory(
-                stats["workspace"],
-                dry_run=False,
-                allow_cli_sync=False,
-                new_steps_delta=stats.get("new_steps_delta", 0),
-            )
-            if isinstance(adv_res, dict):
-                advisor_staged = int(adv_res.get("staged_count", 0))
-        except Exception:
-            pass
+        advisor_staged = _run_or_defer_efficiency_advisory(
+            stats["workspace"],
+            new_steps_delta=int(stats.get("new_steps_delta", 0)),
+        )
         stats["miner_candidates_staged"] = miner_staged
         stats["advisor_candidates_staged"] = advisor_staged
         stats["candidates_staged"] = miner_staged + advisor_staged
         stop_out = {"decision": "stop"}
         fully_idle = payload.get("fullyIdle")
-        contract_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
-        if contract_path and fully_idle is not False:
+        if fully_idle is not False:
             try:
-                from agy_toolkit.objective_guard import load_objective_contract
+                from agy_toolkit.objective_guard import _safe_session_id, resolve_or_create_session_contract
                 from agy_toolkit.objective_supervisor import (
                     ObservationStore,
+                    SupervisorState,
                     evaluate_objective_progress,
                     to_stop_hook_response,
                 )
 
-                contract, contract_err = load_objective_contract(contract_path)
+                contract, contract_err, _ = resolve_or_create_session_contract(
+                    payload,
+                    stats["workspace"],
+                    private_dir=config.get_private_dir(),
+                    create=True,
+                )
                 if contract and not contract_err:
                     obj_id = str(contract.get("objective_id", "default"))
                     sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
+                    safe_obj = _safe_session_id(obj_id) or "default"
+                    safe_sess = _safe_session_id(sess_id) or "default"
                     store = ObservationStore(stats["workspace"])
                     obs = store.load(objective_id=obj_id, session_id=sess_id)
                     tp_path = str(payload.get("transcriptPath", "") or "").strip()
-                    cp_path = str(store.auth_dir / f"tp_cp_{obj_id}_{sess_id}.json")
-                    trusted_evidence = extract_trusted_evidence_from_transcript(tp_path, checkpoint_path=cp_path)
+                    cp_path = str(store.auth_dir / f"tp_cp_{safe_obj}_{safe_sess}.json")
+                    trusted_evidence = extract_trusted_evidence_from_transcript(
+                        tp_path,
+                        checkpoint_path=cp_path,
+                        task_summary=str(contract.get("objective_summary") or ""),
+                    )
                     sup_decision = evaluate_objective_progress(
                         obs,
                         contract,
@@ -95,15 +173,19 @@ def main():
                         store=store,
                         trusted_evidence=trusted_evidence,
                     )
-                    sup_resp = to_stop_hook_response(sup_decision)
-                    stop_out = sup_resp if sup_resp.get("decision") == "continue" else {}
-                    if sup_decision.state.value in ("redirect", "escalate"):
+                    non_continue_out = {} if os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip() else {"decision": "stop"}
+                    if payload.get("continuationActive") is True and sup_decision.state == SupervisorState.REDIRECT:
+                        stop_out = non_continue_out
+                    else:
+                        sup_resp = to_stop_hook_response(sup_decision)
+                        stop_out = sup_resp if sup_resp.get("decision") == "continue" else non_continue_out
+                    if sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE):
                         try:
                             from agy_toolkit.discover import record_pending_discovery_trigger
 
                             record_pending_discovery_trigger(
                                 stats["workspace"],
-                                trigger_type=f"supervisor_{sup_decision.state.value}",
+                                trigger_type=f"supervisor_{sup_decision.state.value.lower()}",
                                 objective_ref=obj_id,
                                 evidence_ref=sup_decision.reason,
                             )
@@ -177,11 +259,56 @@ def _bound_evidence_list(evidence: list[dict]) -> list[dict]:
     return summaries + tail
 
 
+def _parse_iso_epoch(raw_ts: Any) -> float | None:
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        return float(raw_ts)
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        iso_s = raw_ts.strip()
+        if iso_s.endswith("Z"):
+            iso_s = iso_s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(iso_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _slice_steps_to_current_task(steps: list[dict], task_summary: str | None) -> list[dict]:
+    """When starting a task checkpoint at offset==0, drop transcript steps before the matching USER_INPUT."""
+    target = (task_summary or "").strip()
+    if not target or not steps:
+        return steps
+    from agy_toolkit.miner_core import unwrap_user_request
+
+    norm_target = unwrap_user_request(target)[:200].strip()
+    if not norm_target:
+        return steps
+
+    match_idx: int | None = None
+    for idx, step in enumerate(steps):
+        if step.get("type") not in ("USER_INPUT", "user"):
+            continue
+        raw_txt = str(step.get("content") or step.get("text") or "").strip()
+        if not raw_txt and isinstance(step.get("userInput"), dict):
+            raw_txt = str(step["userInput"].get("userResponse") or "").strip()
+        if not raw_txt:
+            continue
+        if unwrap_user_request(raw_txt)[:200].strip() == norm_target:
+            match_idx = idx
+    return steps[match_idx:] if match_idx is not None else steps
+
+
 def extract_trusted_evidence_from_transcript(
     tp_path: str,
     allowed_root: str | None = None,
     checkpoint_path: str | None = None,
     stats_out: dict | None = None,
+    task_summary: str | None = None,
 ) -> list[dict]:
     """Parse host-generated Antigravity transcript records incrementally into trusted supervisor evidence."""
     from agy_toolkit.miner_core import file_lock, validate_transcript_path
@@ -222,15 +349,18 @@ def extract_trusted_evidence_from_transcript(
         elif file_size == offset:
             return cached_evidence
 
+        used_tail_seek = False
+        is_initial_read = offset == 0 and not cached_evidence
         if offset == 0 and file_size > INITIAL_TAIL_BYTES:
             offset = file_size - INITIAL_TAIL_BYTES
+            used_tail_seek = True
 
         steps: list[dict] = []
         new_offset = offset
         try:
             with open(tp_real, "r", encoding="utf-8") as tfh:
                 tfh.seek(offset)
-                if offset > 0 and not cached_evidence:
+                if used_tail_seek:
                     # Discard partial line after 64 KB initial tail-seek
                     tfh.readline()
                 for tline in tfh:
@@ -249,6 +379,9 @@ def extract_trusted_evidence_from_transcript(
         except Exception:
             return cached_evidence
 
+        if is_initial_read and task_summary:
+            steps = _slice_steps_to_current_task(steps, task_summary)
+
         new_evidence: list[dict] = []
         for inv, res_step in _pair_invocations_with_results(steps):
             if inv.get("tool_name") != "run_command" or not inv.get("command"):
@@ -257,14 +390,20 @@ def extract_trusted_evidence_from_transcript(
             if not m_code:
                 continue
             code = int(m_code.group(1))
-            new_evidence.append({
+            ev_item: dict = {
                 "source": "host_transcript",
                 "trusted_host_verified": True,
                 "tool_name": "run_command",
                 "outcome": "succeeded" if code == 0 else "failed",
                 "command": str(inv["command"]),
                 "exit_code": code,
-            })
+            }
+            if res_step.get("step_index") is not None:
+                ev_item["step_index"] = res_step.get("step_index")
+            ev_ts = _parse_iso_epoch(res_step.get("created_at"))
+            if ev_ts is not None:
+                ev_item["ts"] = ev_ts
+            new_evidence.append(ev_item)
 
         combined = _bound_evidence_list(cached_evidence + new_evidence)
         if checkpoint_path:

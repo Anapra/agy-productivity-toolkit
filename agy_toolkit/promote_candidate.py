@@ -33,6 +33,7 @@ from agy_toolkit.miner_core import (  # noqa: E402
     atomic_write_jsonl,
     atomic_write_text,
     file_lock,
+    merge_pending_candidate,
 )
 from agy_toolkit.rule_registry import (  # noqa: E402
     DEFAULT_TOKEN_BUDGET,
@@ -164,26 +165,53 @@ def _merge_fresh_items(
     caller_items: list[dict[str, Any]],
     updated_targets: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Re-load fresh candidates.jsonl and apply updated_targets by dedup key (or fallback identity)."""
+    """Re-load fresh candidates.jsonl and merge updated_targets by canonical semantic identity."""
     fresh = load_candidates(staging_file)
     if not fresh:
         return caller_items
     by_key = {_dedup_key(t): t for t in updated_targets}
     merged: list[dict[str, Any]] = []
-    seen_keys: set[tuple[Any, ...]] = set()
+    index_by_key: dict[tuple[Any, ...], int] = {}
+    applied_target_keys: set[tuple[Any, ...]] = set()
     for row in fresh:
         k = _dedup_key(row)
-        if k in seen_keys:
-            continue
-        seen_keys.add(k)
         if k in by_key:
-            merged.append(by_key[k])
+            if k not in applied_target_keys:
+                applied_target_keys.add(k)
+                index_by_key[k] = len(merged)
+                merged.append(by_key[k])
+            else:
+                print(f"[merge] Collapsed duplicate row for updated candidate key {k[0]}:{k[1]}", file=sys.stderr)
+            continue
+        if k not in index_by_key:
+            index_by_key[k] = len(merged)
+            merged.append(row)
+            continue
+        ex_idx = index_by_key[k]
+        ex_row = merged[ex_idx]
+        ex_status = ex_row.get("status")
+        cur_status = row.get("status")
+        if ex_status == "pending_human_review" and cur_status == "pending_human_review":
+            merged[ex_idx] = merge_pending_candidate(ex_row, row)
+            print(f"[merge] Merged duplicate pending candidate {k[0]}:{k[1]}", file=sys.stderr)
+        elif ex_status == "promoted" and cur_status == "pending_human_review":
+            print(f"[merge] Suppressed duplicate pending candidate already promoted ({k[0]}:{k[1]})", file=sys.stderr)
+        elif ex_status == "pending_human_review" and cur_status == "promoted":
+            merged[ex_idx] = row
+            print(f"[merge] Suppressed duplicate pending candidate already promoted ({k[0]}:{k[1]})", file=sys.stderr)
+        elif ex_status == cur_status and ex_status in ("promoted", "rejected"):
+            print(f"[merge] Collapsed duplicate terminal ({ex_status}) candidate {k[0]}:{k[1]}", file=sys.stderr)
         else:
+            # Fail closed on ambiguous collisions (e.g. rejected vs pending): preserve both for review.
+            print(
+                f"[merge] Ambiguous identity collision ({ex_status} vs {cur_status}) for {k[0]}:{k[1]}; preserving both.",
+                file=sys.stderr,
+            )
             merged.append(row)
     for t in updated_targets:
         k = _dedup_key(t)
-        if k not in seen_keys:
-            seen_keys.add(k)
+        if k not in applied_target_keys:
+            applied_target_keys.add(k)
             merged.append(t)
     return merged
 
@@ -299,12 +327,13 @@ def promote(
                         None,
                     )
                     if existing_by_tip is None:
+                        target_key = _dedup_key(target)
                         promoted_row = next(
                             (
                                 it
                                 for it in fresh_for_ids
                                 if it.get("status") == "promoted"
-                                and str(it.get("tip_key") or "").strip() == tip_key
+                                and _dedup_key(it) == target_key
                                 and it.get("promoted_rule_id") in active_rule_ids
                             ),
                             None,
@@ -354,8 +383,15 @@ def promote(
                 target["was_edited"] = cleaned_overrides is not None and final_rule != default_rule
                 if ctype == "env_procedure" and tip_key:
                     from agy_toolkit.env_memory import mark_env_procedure_promoted
+                    from agy_toolkit.miner_core import compute_procedure_fingerprint
 
-                    mark_env_procedure_promoted(workspace_dir, tip_key, promoted_at=now_iso)
+                    proc_fp = str(target.get("procedure_fingerprint") or compute_procedure_fingerprint(target))
+                    mark_env_procedure_promoted(
+                        workspace_dir,
+                        tip_key,
+                        promoted_at=now_iso,
+                        procedure_fingerprint=proc_fp,
+                    )
                 if scaffold_skill_flag and target.get("candidate_type") == "efficiency_tip" and target.get("skill_name"):
                     from agy_toolkit.efficiency_advisor import scaffold_skill
 

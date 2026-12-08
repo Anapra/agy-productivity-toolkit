@@ -2,7 +2,6 @@
 import json
 import os
 import re
-import shlex
 import time
 from typing import Any
 
@@ -51,6 +50,229 @@ def load_objective_contract(contract_path: str | None) -> tuple[dict[str, Any] |
     return data, None
 
 
+def _safe_session_id(raw_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw_id or "").strip())
+    return cleaned[:64]
+
+
+def _supervisor_auth_dir(workspace_dir: str) -> str:
+    import hashlib
+
+    ws_real = os.path.realpath(workspace_dir)
+    ws_hash = hashlib.sha256(ws_real.encode("utf-8")).hexdigest()[:16]
+    base_dir = os.environ.get("AGY_SUPERVISOR_STATE_DIR", "").strip() or os.path.expanduser(
+        "~/.local/share/agy-toolkit/supervisor"
+    )
+    return os.path.join(base_dir, ws_hash)
+
+
+def _extract_trusted_user_objective(payload: dict[str, Any], workspace_dir: str) -> str:
+    """Extract user-originated objective text from host payload or host user transcript records only."""
+    direct = str(payload.get("lastUserInput") or "").strip()
+    if direct:
+        return direct
+
+    tp_path = str(payload.get("transcriptPath") or "").strip()
+    if not tp_path:
+        return ""
+    try:
+        from agy_toolkit import config
+        from agy_toolkit.miner_core import validate_transcript_path
+
+        tp_real = validate_transcript_path(tp_path, [config.get_cli_home(), os.path.realpath(workspace_dir)])
+        if not tp_real or not os.path.isfile(tp_real):
+            return ""
+        file_size = os.path.getsize(tp_real)
+        last_user = ""
+        with open(tp_real, "r", encoding="utf-8") as fh:
+            if file_size > 65536:
+                fh.seek(file_size - 65536)
+                fh.readline()
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") in ("USER_INPUT", "user"):
+                    txt = str(rec.get("content") or rec.get("text") or "").strip()
+                    if not txt and isinstance(rec.get("userInput"), dict):
+                        txt = str(rec["userInput"].get("userResponse") or "").strip()
+                    if txt:
+                        last_user = txt
+        return last_user
+    except Exception:
+        return ""
+
+
+def _resolve_trusted_workspace_targets(
+    payload: dict[str, Any], workspace_dir: str, private_dir: str | None = None
+) -> list[str]:
+    priv_real = os.path.realpath(os.path.expanduser(private_dir)) if private_dir else None
+    raw_paths = payload.get("workspacePaths")
+    candidates: list[str] = []
+    if isinstance(raw_paths, list) and raw_paths:
+        for p in raw_paths:
+            if isinstance(p, str) and p.strip():
+                candidates.append(p.strip())
+    elif isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
+        candidates.append(payload["cwd"].strip())
+    elif workspace_dir:
+        candidates.append(workspace_dir)
+
+    targets: list[str] = []
+    for raw in candidates:
+        real = os.path.realpath(os.path.expanduser(raw))
+        if real == "/" or not os.path.isdir(real):
+            continue
+        if priv_real and (real == priv_real or real.startswith(priv_real + os.sep)):
+            continue
+        if real not in targets:
+            targets.append(real)
+    return targets
+
+
+_NEW_TASK_H1_RE = re.compile(r"^#\s+(?!#)\S")
+_FOLLOWUP_H1_RE = re.compile(
+    r"^#\s+(?:notes?|errors?|logs?|output|trace|stack\s*trace|config(?:uration)?|follow-?up|update|status|summary|results?|diff|context)\b",
+    re.IGNORECASE,
+)
+_NEW_TASK_PREFIX_RE = re.compile(
+    r"^(?:new task|next task|switch to|now work on|separate task|unrelated task|start over|forget the previous)\b[:\s-]?",
+    re.IGNORECASE,
+)
+_NEW_TASK_SLASH_RE = re.compile(r"^/(?:spec|plan|goal|teamwork)\b", re.IGNORECASE)
+
+
+def _unwrap_user_request_text(raw: str) -> str:
+    s = (raw or "").strip()
+    m = re.match(r"^<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>$", s, re.DOTALL)
+    return m.group(1).strip() if m else s
+
+
+def _is_explicit_new_task(new_text: str, existing_contract: dict[str, Any]) -> bool:
+    """Distinguish an explicit new user task from follow-ups, pasted logs, or ambiguous prompts."""
+    text = _unwrap_user_request_text(new_text)
+    if not text:
+        return False
+    prev_summary = _unwrap_user_request_text(str(existing_contract.get("objective_summary") or ""))
+    if not prev_summary:
+        return False
+
+    if _NEW_TASK_PREFIX_RE.match(text) or _NEW_TASK_SLASH_RE.match(text):
+        return text[:200] != prev_summary[:200]
+
+    if _NEW_TASK_H1_RE.match(text) and not _FOLLOWUP_H1_RE.match(text):
+        return text[:200] != prev_summary[:200]
+
+    return False
+
+
+def _build_task_objective_id(safe_sess: str, seq: int) -> str:
+    import uuid
+
+    return f"task_{safe_sess[:8]}_{seq:03d}_{uuid.uuid4().hex[:8]}"
+
+
+def resolve_or_create_session_contract(
+    payload: dict[str, Any],
+    workspace_dir: str,
+    *,
+    private_dir: str | None = None,
+    create: bool = True,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Resolve explicit AGY_OBJECTIVE_CONTRACT or a task-scoped contract from trusted host context.
+
+    Returns (contract_dict, error_message, contract_path).
+    Remains inert (None, None, None) if no explicit contract and no reliable trusted context exist.
+    """
+    explicit_path = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
+    if explicit_path:
+        contract, err = load_objective_contract(explicit_path)
+        return contract, err, explicit_path
+
+    if not isinstance(payload, dict):
+        return None, None, None
+
+    raw_sess = str(payload.get("conversationId") or payload.get("sessionId") or "").strip()
+    if not raw_sess or raw_sess.lower() == "default":
+        return None, None, None
+    safe_sess = _safe_session_id(raw_sess)
+    if not safe_sess:
+        return None, None, None
+
+    auth_dir = _supervisor_auth_dir(workspace_dir)
+    sess_contract_path = os.path.join(auth_dir, f"session_contract_{safe_sess}.json")
+
+    user_obj = _extract_trusted_user_objective(payload, workspace_dir)
+    now_ts = time.time()
+
+    existing: dict[str, Any] | None = None
+    prev_seq = 0
+    if os.path.exists(sess_contract_path):
+        loaded, err = load_objective_contract(sess_contract_path)
+        if not err and loaded:
+            prev_seq = int(loaded.get("task_seq") or 1)
+            exp = loaded.get("expires_at")
+            if exp is None or exp > now_ts:
+                existing = loaded
+
+    if existing is not None:
+        if not _is_explicit_new_task(user_obj, existing):
+            return existing, None, sess_contract_path
+
+    if not create:
+        return (existing, None, sess_contract_path) if existing is not None else (None, None, None)
+
+    if not user_obj:
+        return None, None, None
+
+    targets = _resolve_trusted_workspace_targets(payload, workspace_dir, private_dir=private_dir)
+    if not targets:
+        return None, None, None
+
+    next_seq = prev_seq + 1
+    obj_id = _build_task_objective_id(safe_sess, next_seq)
+    contract: dict[str, Any] = {
+        "schema_version": 1,
+        "source": "host_session_context",
+        "task_seq": next_seq,
+        "objective_id": obj_id,
+        "objective_summary": user_obj[:200],
+        "permitted_targets": targets,
+        "on_ask": "ask",
+        "max_redirects": 2,
+        "success_criteria": [],
+        "created_at": now_ts,
+        "expires_at": now_ts + 12 * 3600,
+    }
+
+    try:
+        import tempfile
+        from agy_toolkit.miner_core import file_lock
+
+        os.makedirs(auth_dir, exist_ok=True)
+        with file_lock(sess_contract_path):
+            fd, tmp_path = tempfile.mkstemp(prefix=".sc_", dir=auth_dir, text=True)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(contract, fh, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, sess_contract_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise
+    except Exception:
+        return None, None, None
+
+    return contract, None, sess_contract_path
+
+
 def _resolve_path(raw_path: str, cwd: str) -> str:
     p = os.path.expanduser(raw_path)
     if not os.path.isabs(p):
@@ -70,10 +292,9 @@ def _is_supervisor_state_path(target_real: str, cwd: str) -> bool:
         if target_real == prot_dir or target_real.startswith(prot_dir + os.sep):
             return True
     ext_sup = os.environ.get("AGY_SUPERVISOR_STATE_DIR", "").strip()
-    if ext_sup:
-        ext_real = os.path.realpath(ext_sup)
-        if target_real == ext_real or target_real.startswith(ext_real + os.sep):
-            return True
+    sup_root = os.path.realpath(ext_sup) if ext_sup else os.path.realpath(os.path.expanduser("~/.local/share/agy-toolkit/supervisor"))
+    if target_real == sup_root or target_real.startswith(sup_root + os.sep):
+        return True
     contract_env = os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip()
     if contract_env:
         contract_real = os.path.realpath(contract_env)
@@ -109,16 +330,109 @@ def _extract_write_tool_paths(args: dict[str, Any]) -> list[str] | None:
     return None
 
 
+def _tokenize_shell_command(command: str) -> list[tuple[str, bool, bool]]:
+    """Tokenize a POSIX shell command into (text, is_op, was_quoted) tuples.
+
+    Properly separates unquoted control/redirection operators (e.g. ``;``, ``&&``,
+    ``||``, ``2>``, ``&>``) from adjacent words such as ``2>/dev/null;`` while
+    preserving quoted strings and backslash-escaped characters.
+    Raises ValueError on unclosed quotes or trailing backslash.
+    """
+    tokens: list[tuple[str, bool, bool]] = []
+    cur: list[str] = []
+    cur_quoted = False
+    has_token = False
+    n = len(command)
+    i = 0
+
+    def flush_word() -> None:
+        nonlocal cur, cur_quoted, has_token
+        if has_token or cur:
+            tokens.append(("".join(cur), False, cur_quoted))
+            cur = []
+            cur_quoted = False
+            has_token = False
+
+    while i < n:
+        ch = command[i]
+        if ch in " \t\r":
+            flush_word()
+            i += 1
+        elif ch == "\n":
+            flush_word()
+            tokens.append(("\n", True, False))
+            i += 1
+        elif ch == "'":
+            cur_quoted = True
+            has_token = True
+            i += 1
+            end = command.find("'", i)
+            if end == -1:
+                raise ValueError("No closing quotation")
+            cur.append(command[i:end])
+            i = end + 1
+        elif ch == '"':
+            cur_quoted = True
+            has_token = True
+            i += 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\" and i + 1 < n:
+                    nxt = command[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        cur.append(nxt)
+                        i += 2
+                        continue
+                cur.append(command[i])
+                i += 1
+            if i >= n:
+                raise ValueError("No closing quotation")
+            i += 1
+        elif ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("No escaped character")
+            nxt = command[i + 1]
+            if nxt != "\n":
+                cur.append(nxt)
+                cur_quoted = True
+                has_token = True
+            i += 2
+        elif ch in ("|", "&", ";", "(", ")", ">", "<"):
+            # Handle multi-char operators in longest-match order
+            op = ""
+            for cand in ("&>>", "&&", "||", "|&", "&>", ">>", ">|", ">&", "<<", "<>", "<&", ";", "|", "&", "(", ")", ">", "<"):
+                if command.startswith(cand, i):
+                    op = cand
+                    break
+            # Attach numeric fd prefix (e.g. 2>/dev/null, 1>>out, 2>&1) when adjacent & unquoted
+            is_redir_op = op in (">", ">>", ">|", ">&", "<", "<<", "<>", "<&")
+            if is_redir_op and has_token and not cur_quoted and "".join(cur).isdigit():
+                fd_op = "".join(cur) + op
+                cur = []
+                has_token = False
+                tokens.append((fd_op, True, False))
+            else:
+                flush_word()
+                tokens.append((op, True, False))
+            i += len(op)
+        else:
+            cur.append(ch)
+            has_token = True
+            i += 1
+
+    flush_word()
+    return tokens
+
+
 def _extract_command_write_targets(command: str) -> list[str]:
     targets: list[str] = []
     try:
-        lexer = shlex.shlex(command, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        tokens = list(lexer)
+        tokens = _tokenize_shell_command(command)
     except ValueError:
-        # Fallback for unclosed quotes: conservative regex
-        for m in re.finditer(r"(?:>>?)\s*(\S+)", command):
+        # Fallback for unclosed quotes: conservative regex bounded at shell operators
+        for m in re.finditer(r"(?:&?>>?|>\||>&)\s*(\"[^\"]*\"|'[^']*'|[^\s;|&()<>]+)", command):
             t = m.group(1).strip("\"'")
             if t and t != "/dev/null" and not t.startswith("&"):
                 targets.append(t)
@@ -127,20 +441,24 @@ def _extract_command_write_targets(command: str) -> list[str]:
     if not tokens:
         return targets
 
-    # Split into segments on |, &&, ||, ;
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in ("|", "&&", "||", ";"):
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
+    _CTRL_OPS = {"|", "|&", "&&", "||", ";", "&", "(", ")", "\n"}
+    _WRITE_REDIR_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|>\||>&)$")
+    _INPUT_REDIR_RE = re.compile(r"^[0-9]*(?:<<?|<>|<&)$")
 
-    _REDIR_OPS = {">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>"}
+    # Split into command segments on unquoted control operators
+    segments: list[list[tuple[str, bool, bool]]] = []
+    cur_seg: list[tuple[str, bool, bool]] = []
+    for tok in tokens:
+        text, is_op, _quoted = tok
+        if is_op and text in _CTRL_OPS:
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+        else:
+            cur_seg.append(tok)
+    if cur_seg:
+        segments.append(cur_seg)
+
     _WRITE_CMDS_ALL = {"tee", "touch", "mkdir", "rm", "rmdir", "truncate"}
     _WRITE_CMDS_LAST = {"cp", "mv", "install", "ln"}
 
@@ -148,41 +466,90 @@ def _extract_command_write_targets(command: str) -> list[str]:
         clean_seg: list[str] = []
         i = 0
         while i < len(seg):
-            tok = seg[i]
-            if tok in _REDIR_OPS:
+            text, is_op, _quoted = seg[i]
+            if is_op and _WRITE_REDIR_RE.match(text):
                 if i + 1 < len(seg):
-                    t = seg[i + 1]
-                    if t != "/dev/null" and not t.startswith("&"):
-                        targets.append(t)
-                    i += 2
-                    continue
-            elif tok.startswith((">", ">>", "1>", "2>", "&>")) and not re.match(r"^[0-9&]*>&[0-9]+$", tok):
-                t = re.sub(r"^[0-9&]*>>?", "", tok)
-                if t and t != "/dev/null" and not t.startswith("&"):
-                    targets.append(t)
+                    nxt_text, nxt_is_op, _ = seg[i + 1]
+                    if not nxt_is_op:
+                        is_fd_dup = text.endswith(">&") and (nxt_text.isdigit() or nxt_text == "-")
+                        if nxt_text and nxt_text != "/dev/null" and not is_fd_dup:
+                            targets.append(nxt_text)
+                        i += 2
+                        continue
                 i += 1
                 continue
-            elif re.match(r"^[0-9&]*>&[0-9]+$", tok):
-                i += 1
+            if is_op and _INPUT_REDIR_RE.match(text):
+                # Consume input redirection operator and its filename/fd operand
+                i += 2 if (i + 1 < len(seg) and not seg[i + 1][1]) else 1
                 continue
-            clean_seg.append(tok)
+            clean_seg.append(text)
             i += 1
 
-        while clean_seg and os.path.basename(clean_seg[0]) in ("sudo", "env", "command"):
-            clean_seg = clean_seg[1:]
+        _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+        while clean_seg:
+            head_base = os.path.basename(clean_seg[0])
+            if head_base in ("sudo", "env", "command"):
+                clean_seg = clean_seg[1:]
+                while clean_seg and clean_seg[0].startswith("-") and clean_seg[0] != "--":
+                    clean_seg = clean_seg[1:]
+                continue
+            if _ENV_ASSIGN_RE.match(clean_seg[0]):
+                clean_seg = clean_seg[1:]
+                continue
+            break
         if not clean_seg:
             continue
 
         cmd = os.path.basename(clean_seg[0])
-        non_flags = [t for t in clean_seg[1:] if not t.startswith("-")]
+        args_list = clean_seg[1:]
+        non_flags = [t for t in args_list if not t.startswith("-")]
         if cmd in _WRITE_CMDS_ALL:
             targets.extend(non_flags)
-        elif cmd in _WRITE_CMDS_LAST and len(non_flags) >= 2:
-            targets.append(non_flags[-1])
-        elif cmd == "sed":
-            has_inplace = any(t == "-i" or t.startswith("-i") or t == "--in-place" for t in clean_seg[1:])
-            if has_inplace and len(non_flags) >= 2:
+        elif cmd in _WRITE_CMDS_LAST:
+            explicit_targets: list[str] = []
+            j = 0
+            while j < len(args_list):
+                tok = args_list[j]
+                if tok in ("-t", "--target-directory") and j + 1 < len(args_list):
+                    explicit_targets.append(args_list[j + 1])
+                    j += 2
+                    continue
+                if tok.startswith("--target-directory="):
+                    explicit_targets.append(tok.split("=", 1)[1])
+                elif tok.startswith("-t") and len(tok) > 2:
+                    explicit_targets.append(tok[2:])
+                j += 1
+            if explicit_targets:
+                targets.extend(t for t in explicit_targets if t)
+            elif len(non_flags) >= 2:
                 targets.append(non_flags[-1])
+        elif cmd == "sed":
+            has_inplace = any(
+                t == "-i" or t.startswith("-i") or t == "--in-place" or t.startswith("--in-place=")
+                for t in args_list
+            )
+            if has_inplace:
+                has_expr_flag = any(
+                    t in ("-e", "-f", "--expression", "--file")
+                    or t.startswith(("--expression=", "--file=", "-e", "-f"))
+                    for t in args_list
+                )
+                sed_files: list[str] = []
+                j = 0
+                while j < len(args_list):
+                    tok = args_list[j]
+                    if tok in ("-e", "-f", "--expression", "--file"):
+                        j += 2
+                        continue
+                    if tok.startswith("-"):
+                        j += 1
+                        continue
+                    sed_files.append(tok)
+                    j += 1
+                if has_expr_flag:
+                    targets.extend(sed_files)
+                elif len(sed_files) >= 2:
+                    targets.extend(sed_files[1:])
 
     return targets
 

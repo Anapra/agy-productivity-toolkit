@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import sqlite3
 import sys
 import time
@@ -31,9 +32,11 @@ from agy_toolkit.miner_core import (  # noqa: E402
     DB_PATH,
     PERSONAL_DIR,
     ROOT_DIR,
+    _dedup_key,
     append_deduped_candidates,
     atomic_write_json,
     atomic_write_text,
+    compute_procedure_fingerprint,
     file_lock,
     has_secret_content,
     infer_conversation_id,
@@ -45,6 +48,7 @@ from agy_toolkit.miner_core import (  # noqa: E402
 ALLOWED_FAILURE_CLASSES: tuple[str, ...] = (
     "missing_python_module",
     "sandbox_hidden_path",
+    "sandbox_network_isolation",
     "missing_binary_or_cmd",
     "permission_or_ro_fs",
 )
@@ -81,9 +85,32 @@ _RUNTIME_EXC_RE = re.compile(r"\b(?:ValueError|KeyError|TypeError|AttributeError
 _UNSAFE_RECOVERY_RE = re.compile(r"(?i)(?:dangerouslySkipPermissions|--dangerously-skip-permissions)")
 _SENSITIVE_CONFIG_RE = re.compile(r"(?i)(?:^|[/\\'\"\s])(?:settings|hooks)\.json\b")
 _FILE_INSPECT_TOOLS = frozenset({"read_file", "view_file", "list_dir"})
-_MUTATING_TOOLS = frozenset({"edit_file", "write_file", "replace_file_content", "multi_replace_file_content"})
+_MUTATING_TOOLS = frozenset({"edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"})
+_NATIVE_FILE_TOOLS = _FILE_INSPECT_TOOLS | _MUTATING_TOOLS | frozenset({"grep_search", "find_by_name"})
+_COMMAND_EXEC_TOOLS = frozenset({"run_command"})
+_INLINE_PYTHON_RE = re.compile(r"^\s*(?:\S*/)?python3?(?:\.\d+)?\s+-c\b")
 _LOCAL_REPO_MODULES = frozenset({"src", "app", "lib", "pkg", "tests", "scripts"})
 _WHICH_PROBE_RE = re.compile(r"^\s*which\b")
+_AUTH_FAILURE_RE = re.compile(
+    r"(?i)(?:Permission denied\s*\(publickey\)|Authentication failed|Invalid username or (?:password|token)|"
+    r"could not read Username|returned error:\s*(?:401|403)\b|publickey|bad credentials)"
+)
+_REPO_CONFIG_FAILURE_RE = re.compile(
+    r"(?i)(?:not a git repository|does not appear to be a git repository|Repository not found|"
+    r"No such remote\b|cannot change to ['\"][^'\"]+['\"]:\s*No such file or directory)"
+)
+_POLICY_EXEC_FAILURE_RE = re.compile(
+    r"(?i)(?:denied by policy|Policy denied|explicitly restricted|tool unavailable|\bforce_ask\b|\bdeny_shell_meta\b)"
+)
+_NET_ISOLATION_RE = re.compile(
+    r"(?i)(?:Temporary failure in name resolution|Could not resolve hostname\b|Could not resolve host:|"
+    r"Name or service not known|Network is unreachable|No route to host)"
+)
+_NET_HOST_RE = re.compile(r"(?i)Could not resolve host(?:name)?[:\s]+([A-Za-z0-9._-]+)")
+_MUTATING_REMOTE_CMD_RE = re.compile(
+    r"(?i)(?:\bgit\s+(?:-\S+\s+\S+\s+)*push\b|\bgh\s+release\s+(?:create|delete|edit|upload)\b|"
+    r"\bcurl\b[^\n]*-X\s*(?:POST|PUT|PATCH|DELETE)\b)"
+)
 
 
 def env_memory_state_path(workspace_dir: str) -> str:
@@ -136,11 +163,51 @@ def _unwrap_arg(val: Any) -> Any:
 
 
 def _sanitize_text(text: str, *, max_len: int = 200) -> str:
-    s = _HOME_PATH_RE.sub("~/", (text or "").strip())
-    s = re.sub(r"\s+", " ", s).strip()
+    raw = re.sub(r"\s+", " ", (text or "").strip())
+    if _INLINE_PYTHON_RE.match(raw):
+        # Never rewrite `/home/<user>/` to `~/` inside inline Python `-c` code (Python does not expand `~`),
+        # and avoid emitting broken truncated `-c` snippets.
+        if len(raw) > max_len:
+            exe = raw.split()[0]
+            return f"{exe} -c <inline-script>"
+        return raw
+    s = _HOME_PATH_RE.sub("~/", raw)
     if len(s) > max_len:
         s = s[: max_len - 3].rstrip() + "..."
     return s
+
+
+def _extract_cmd_head(cmd: str) -> tuple[str, list[str]]:
+    """Return `(executable_basename, non_flag_tokens)` for a shell command."""
+    s = (cmd or "").strip()
+    if not s:
+        return "", []
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        tokens = s.split()
+    if not tokens:
+        return "", []
+    exe = os.path.basename(tokens[0].strip("\"'"))
+    rest = [t for t in tokens[1:] if t and not t.startswith("-")]
+    return exe, rest
+
+
+def _extract_cmd_paths(cmd: str) -> set[str]:
+    """Return normalized path-like tokens from a shell command."""
+    s = (cmd or "").strip()
+    if not s:
+        return set()
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        tokens = s.split()
+    paths: set[str] = set()
+    for tok in tokens:
+        cleaned = tok.strip("\"'`.,);:]}")
+        if "/" in cleaned or cleaned.startswith("~"):
+            paths.add(_normalize_cli_target(cleaned))
+    return paths
 
 
 def _extract_invocation_meta(tc: dict[str, Any]) -> dict[str, Any]:
@@ -229,6 +296,28 @@ def _is_step_failed(step_type: str, status: str, exit_code: int | None, content:
     )
 
 
+def classify_command_failure(
+    command: str,
+    output: str,
+    *,
+    exit_code: int | None = None,
+    bypass_sandbox: bool = False,
+) -> str:
+    """Classify a failed command into a precise failure taxonomy."""
+    text = f"{command or ''}\n{output or ''}"
+    if _POLICY_EXEC_FAILURE_RE.search(output or ""):
+        return "policy_or_execution_failure"
+    if _AUTH_FAILURE_RE.search(output or ""):
+        return "authentication_failure"
+    if _REPO_CONFIG_FAILURE_RE.search(output or ""):
+        return "repo_or_config_failure"
+    if not bypass_sandbox and _NET_ISOLATION_RE.search(text):
+        return "sandbox_network_isolation"
+    if exit_code == 127 or _CMD_NOT_FOUND_RE.search(output or ""):
+        return "policy_or_execution_failure"
+    return "other"
+
+
 def _classify_failure(
     inv: dict[str, Any],
     step: dict[str, Any],
@@ -242,7 +331,10 @@ def _classify_failure(
     content = str(step.get("content") or "")
     status = str(step.get("status") or "").upper()
     step_type = str(step.get("type") or "")
-    exit_code = _parse_exit_code(content)
+    tool_name = str(inv.get("tool_name") or "")
+    is_native_file_tool = tool_name in _NATIVE_FILE_TOOLS
+    # Never parse shell exit codes from returned document contents of native file/search tools.
+    exit_code = None if is_native_file_tool else _parse_exit_code(content)
     if not _is_step_failed(step_type, status, exit_code, content):
         return None, None
 
@@ -257,6 +349,18 @@ def _classify_failure(
     ):
         return None, "private_rejected"
 
+    # Explicit non-sandbox taxonomies (check before generic _PERM_RO_RE)
+    cmd_tax = classify_command_failure(
+        cmd,
+        content,
+        exit_code=exit_code,
+        bypass_sandbox=bool(inv.get("bypass_sandbox")),
+    )
+    if cmd_tax in {"authentication_failure", "repo_or_config_failure"}:
+        return None, cmd_tax
+    if _POLICY_EXEC_FAILURE_RE.search(content):
+        return None, "policy_or_execution_failure"
+
     # 1. Sandbox-hidden / read-only CLI home path (check before TDD so sandbox errors still surface)
     if _SANDBOX_MARKERS_RE.search(content) or (
         _CLI_HIDDEN_PATH_RE.search(content) and _PERM_RO_RE.search(content)
@@ -269,8 +373,18 @@ def _classify_failure(
             "target": target,
         }, None
 
-    # 2. Missing Python module (environmental dependency gap)
-    mod_m = _MOD_NOT_FOUND_RE.search(content)
+    # 1b. Sandbox network / DNS isolation (command execution in standard sandbox only)
+    if not is_native_file_tool and cmd_tax == "sandbox_network_isolation":
+        host_m = _NET_HOST_RE.search(content)
+        target = host_m.group(1).lower() if host_m else "network"
+        return {
+            "failure_class": "sandbox_network_isolation",
+            "trigger_signature": f"sandbox_network_isolation:{target}",
+            "target": target,
+        }, None
+
+    # 2. Missing Python module (command execution only)
+    mod_m = None if is_native_file_tool else _MOD_NOT_FOUND_RE.search(content)
     if mod_m:
         mod_root = mod_m.group(1).split(".", 1)[0].strip()
         if mod_root:
@@ -282,9 +396,9 @@ def _classify_failure(
                 "target": mod_root,
             }, None
 
-    # 3. Missing CLI binary / command (exit 127 or `command not found`)
-    cmd_m = _CMD_NOT_FOUND_RE.search(content)
-    if exit_code == 127 or cmd_m:
+    # 3. Missing CLI binary / command (command execution only)
+    cmd_m = None if is_native_file_tool else _CMD_NOT_FOUND_RE.search(content)
+    if not is_native_file_tool and (exit_code == 127 or cmd_m):
         raw_bin = cmd_m.group(1) if cmd_m else (cmd.strip().split()[0] if cmd.strip() else "")
         bin_name = os.path.basename(raw_bin.strip("\"'"))
         if bin_name and bin_name not in {"line", "bash", "sh", "zsh"}:
@@ -343,10 +457,10 @@ def _matches_recovery(
     content = str(step.get("content") or "")
     status = str(step.get("status") or "").upper()
     step_type = str(step.get("type") or "")
-    exit_code = _parse_exit_code(content)
+    tool_name = inv.get("tool_name") or ""
+    exit_code = None if tool_name in _NATIVE_FILE_TOOLS else _parse_exit_code(content)
     if _is_step_failed(step_type, status, exit_code, content):
         return False, "", False
-    tool_name = inv.get("tool_name") or ""
     if tool_name in {"update_steps", "manage_task", "schedule", "ask_question"}:
         return False, "", False
 
@@ -364,15 +478,57 @@ def _matches_recovery(
     ):
         return False, "", False
 
+    if fclass == "sandbox_network_isolation":
+        if tool_name == "run_command" and cmd and inv.get("bypass_sandbox"):
+            if _MUTATING_REMOTE_CMD_RE.search(cmd):
+                return False, "", False
+            norm_cmd = _sanitize_text(cmd, max_len=160)
+            failed_cmd = pending_fail.get("failed_command") or ""
+            pending_target = (pending_fail.get("target") or "").lower()
+            if norm_cmd == failed_cmd or (pending_target and pending_target != "network" and pending_target in cmd.lower()):
+                return True, "bypass_sandbox_network", True
+            if failed_cmd and "git " in failed_cmd and "git " in norm_cmd:
+                return True, "bypass_sandbox_network", True
+        return False, "", False
+
     if fclass in {"sandbox_hidden_path", "permission_or_ro_fs"}:
-        if inv.get("bypass_sandbox"):
-            return True, "bypass_sandbox", True
         failed_tool = pending_fail.get("failed_tool") or ""
+        failed_cmd_raw = pending_fail.get("failed_command_raw") or pending_fail.get("failed_command") or ""
+        failed_path = pending_fail.get("failed_path") or ""
         pending_target = pending_fail.get("target") or ""
+
+        if inv.get("bypass_sandbox"):
+            if tool_name != "run_command" or failed_tool != "run_command" or not cmd:
+                return False, "", False
+            norm_cmd = _sanitize_text(cmd, max_len=160)
+            if norm_cmd == pending_fail.get("failed_command"):
+                return True, "bypass_sandbox", True
+            rec_exe, rec_rest = _extract_cmd_head(cmd)
+            fail_exe, fail_rest = _extract_cmd_head(failed_cmd_raw)
+            if not rec_exe or rec_exe != fail_exe:
+                return False, "", False
+            if fail_rest and rec_rest and fail_rest[0] != rec_rest[0]:
+                return False, "", False
+            if pending_target and pending_target != "filesystem":
+                cmd_paths = _extract_cmd_paths(cmd)
+                if pending_target in _normalize_cli_target(cmd) or any(pending_target in p for p in cmd_paths):
+                    return True, "bypass_sandbox", True
+                return False, "", False
+            return True, "bypass_sandbox", True
+
         if tool_name in _FILE_INSPECT_TOOLS | _MUTATING_TOOLS:
             if tool_name == failed_tool:
                 return False, "", False
+            if failed_tool in _FILE_INSPECT_TOOLS and tool_name not in _FILE_INSPECT_TOOLS:
+                return False, "", False
+            if failed_tool in _MUTATING_TOOLS and tool_name not in _MUTATING_TOOLS:
+                return False, "", False
             norm_path = _normalize_cli_target(path_arg) if path_arg else ""
+            norm_failed_path = _normalize_cli_target(failed_path) if failed_path else ""
+            if norm_failed_path and norm_failed_path != "filesystem":
+                if norm_path == norm_failed_path:
+                    return True, "alternate_tool_or_path", False
+                return False, "", False
             if fclass == "sandbox_hidden_path":
                 if pending_target and (pending_target == norm_path or pending_target in norm_path):
                     return True, "alternate_tool_or_path", False
@@ -380,16 +536,30 @@ def _matches_recovery(
             if pending_target == "filesystem" or not pending_target or pending_target in norm_path:
                 return True, "alternate_tool_or_path", False
             return False, "", False
-        if tool_name == "run_command" and cmd and cmd != pending_fail.get("failed_command"):
+
+        if tool_name == "run_command" and cmd and cmd != failed_cmd_raw:
             if _DIAG_CMD_RE.search(cmd) or "|| true" in cmd:
                 return False, "", False
+            norm_failed_path = _normalize_cli_target(failed_path) if failed_path else ""
+            cmd_paths = _extract_cmd_paths(cmd)
+            if failed_tool in _NATIVE_FILE_TOOLS:
+                # A command can recover a native file-tool failure only if it explicitly targets that exact file.
+                if norm_failed_path and norm_failed_path != "filesystem" and norm_failed_path in cmd_paths:
+                    return True, "alternate_tool_or_path", False
+                return False, "", False
+            rec_exe, _ = _extract_cmd_head(cmd)
+            fail_exe, _ = _extract_cmd_head(failed_cmd_raw)
             if fclass == "sandbox_hidden_path":
                 norm_cmd = _normalize_cli_target(cmd)
                 target_tail = os.path.basename(pending_target)
-                if (pending_target and pending_target in norm_cmd) or (target_tail and target_tail in cmd):
+                same_target = bool((pending_target and pending_target in norm_cmd) or (target_tail and target_tail in cmd))
+                same_op = bool(rec_exe and fail_exe and rec_exe == fail_exe)
+                if same_target and same_op:
                     return True, "alternate_tool_or_path", False
                 return False, "", False
-            return True, "alternate_tool_or_path", False
+            if rec_exe and fail_exe and rec_exe == fail_exe:
+                return True, "alternate_tool_or_path", False
+            return False, "", False
         return False, "", False
 
     if fclass == "missing_python_module":
@@ -409,11 +579,22 @@ def _matches_recovery(
         return False, "", False
 
     if fclass == "missing_binary_or_cmd":
+        target_bin = os.path.basename((pending_fail.get("target") or "").strip()).lower()
         if tool_name == "run_command" and cmd and cmd != pending_fail.get("failed_command"):
-            if _WHICH_PROBE_RE.search(cmd) or "|| true" in cmd:
+            if _DIAG_CMD_RE.search(cmd) or _WHICH_PROBE_RE.search(cmd) or "|| true" in cmd:
                 return False, "", False
-            return True, "alternate_tool_or_path", False
-        target_bin = (pending_fail.get("target") or "").lower()
+            rec_exe, _ = _extract_cmd_head(cmd)
+            rec_exe_l = rec_exe.lower()
+            if not rec_exe_l or not target_bin:
+                return False, "", False
+            if rec_exe_l == target_bin:
+                return True, "alternate_tool_or_path", False
+            if target_bin == "python" and rec_exe_l in {"python3", "python3.11", "python3.12", "python3.13"}:
+                return True, "alternate_tool_or_path", False
+            if rec_exe_l in {"python", "python3", "python3.11", "python3.12", "python3.13", "uv", "pipx", "npx"}:
+                if re.search(rf"(?:^|[\s/='-]){re.escape(target_bin)}(?:\b|$)", cmd.lower()):
+                    return True, "alternate_tool_or_path", False
+            return False, "", False
         if target_bin in {"rg", "grep", "ag", "ack"} and tool_name == "grep_search":
             return True, "alternate_tool_or_path", False
         if target_bin in {"fd", "find", "fdfind"} and tool_name == "find_by_name":
@@ -494,6 +675,9 @@ def extract_env_episodes_from_steps(
         "diagnostic_probe": 0,
         "runtime_exception": 0,
         "local_module_import": 0,
+        "authentication_failure": 0,
+        "repo_or_config_failure": 0,
+        "policy_or_execution_failure": 0,
         "secret_rejected": 0,
         "private_rejected": 0,
         "other": 0,
@@ -514,6 +698,8 @@ def extract_env_episodes_from_steps(
                 "target": classified["target"],
                 "failed_tool": inv.get("tool_name") or "",
                 "failed_command": _sanitize_text(inv.get("command") or inv.get("tool_name") or "", max_len=160),
+                "failed_command_raw": inv.get("command") or "",
+                "failed_path": inv.get("path") or "",
                 "step_index": step_idx,
                 "timestamp": ts,
             }
@@ -563,6 +749,30 @@ def _build_procedure_fields(
     used_bypass_sandbox: bool,
 ) -> tuple[str, str, str, str]:
     """Return `(precondition, procedure, verified_recovery, negative_boundary)`."""
+    if failure_class == "sandbox_network_isolation":
+        precondition = (
+            f"Remote command `{failed_command or target}` fails in standard sandbox with DNS/network isolation "
+            f"for `{target}`."
+        )
+        procedure = (
+            f"When a remote Git command fails in standard sandbox due to DNS/network isolation on `{target}`: "
+            f"(1) classify as network isolation and preserve the command/error; "
+            f"(2) do not modify Git credentials, remotes, SSH config, or repo state, and do not repeatedly retry in the isolated sandbox; "
+            f"(3) for read-only checks (e.g. `{recovered_command or failed_command}`), use the least-privileged host-approved network path "
+            f"(`BypassSandbox: true`) if authorized, or report clearly if unavailable; "
+            f"(4) require explicit human approval for mutating operations (push, release creation, remote deletion)."
+        )
+        verified_recovery = (
+            f"Verified host-approved network recovery (`BypassSandbox: true`) via `{recovered_command}` "
+            f"after standard-sandbox DNS/network failure."
+        )
+        negative_boundary = (
+            "NEVER disable sandboxing globally, auto-set BypassSandbox: true for arbitrary commands, "
+            "allow broad network access, alter SSH keys/credentials for DNS failures, "
+            "treat authentication/repo/policy errors as network isolation, or silently escalate mutating operations."
+        )
+        return precondition, procedure, verified_recovery, negative_boundary
+
     if used_bypass_sandbox:
         precondition = f"Command `{failed_command or target}` fails under terminal sandbox on hidden/read-only path `{target}`."
         procedure = (
@@ -602,9 +812,23 @@ def _build_procedure_fields(
     return precondition, procedure, verified_recovery, negative_boundary
 
 
+def _probe_candidate(tip_key: str, sig_rec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "candidate_type": "env_procedure",
+        "tip_key": tip_key,
+        "procedure": sig_rec.get("procedure", ""),
+        "positive_boundary": sig_rec.get("positive_boundary", ""),
+        "negative_boundary": sig_rec.get("negative_boundary", ""),
+    }
+
+
 def _is_signature_promoted(workspace_dir: str, tip_key: str, sig_rec: dict[str, Any]) -> bool:
+    probe = _probe_candidate(tip_key, sig_rec)
+    target_key = _dedup_key(probe)
     if sig_rec.get("promoted"):
-        return True
+        prom_fp = sig_rec.get("promoted_fingerprint")
+        if not prom_fp or prom_fp == target_key[2]:
+            return True
     staging_file = os.path.join(os.path.realpath(workspace_dir), ".agents", "staging", "candidates.jsonl")
     if os.path.exists(staging_file):
         try:
@@ -616,7 +840,7 @@ def _is_signature_promoted(workspace_dir: str, tip_key: str, sig_rec: dict[str, 
                         row = json.loads(line)
                     except Exception:
                         continue
-                    if row.get("tip_key") == tip_key and row.get("status") == "promoted":
+                    if row.get("status") == "promoted" and _dedup_key(row) == target_key:
                         return True
         except Exception:
             pass
@@ -631,6 +855,28 @@ def _is_signature_promoted(workspace_dir: str, tip_key: str, sig_rec: dict[str, 
     return False
 
 
+def _is_candidate_terminal(workspace_dir: str, cand: dict[str, Any]) -> bool:
+    """Return True if an identical semantic candidate is already promoted or rejected."""
+    target_key = _dedup_key(cand)
+    staging_file = os.path.join(os.path.realpath(workspace_dir), ".agents", "staging", "candidates.jsonl")
+    if not os.path.exists(staging_file):
+        return False
+    try:
+        with open(staging_file, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("status") in ("promoted", "rejected") and _dedup_key(row) == target_key:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def _build_env_candidate(
     *,
     scope: str,
@@ -639,7 +885,7 @@ def _build_env_candidate(
 ) -> dict[str, Any]:
     sig = sig_rec["trigger_signature"]
     tip_key = f"env_proc:{scope}:{sig}"
-    return {
+    cand = {
         "candidate_type": "env_procedure",
         "tip_key": tip_key,
         "detector_id": f"env_{sig_rec['failure_class']}_v1",
@@ -664,6 +910,8 @@ def _build_env_candidate(
         "post_promotion_hits": int(sig_rec.get("post_promotion_hits", 0)),
         "status": "pending_human_review",
     }
+    cand["procedure_fingerprint"] = compute_procedure_fingerprint(cand)
+    return cand
 
 
 def process_transcript_steps(
@@ -715,11 +963,12 @@ def process_transcript_steps(
             pending_map.pop(cid, None)
 
         # Track failure hits (pre vs post promotion)
+        unrecovered_sig_hits: dict[str, dict[str, Any]] = {}
         for fe in ext["failure_events"]:
             sig = fe["trigger_signature"]
             tip_key = f"env_proc:{scope}:{sig}"
-            rec = sigs.get(sig)
-            if rec is None:
+            matching_keys = [k for k in sigs if k == sig or k.startswith(f"{sig}::")]
+            if not matching_keys:
                 pre, proc, vrec, neg = _build_procedure_fields(
                     failure_class=fe["failure_class"],
                     target=fe["target"],
@@ -728,7 +977,7 @@ def process_transcript_steps(
                     recovery_kind="",
                     used_bypass_sandbox=False,
                 )
-                rec = {
+                sigs[sig] = {
                     "failure_class": fe["failure_class"],
                     "trigger_signature": sig,
                     "scope": scope,
@@ -748,28 +997,28 @@ def process_transcript_steps(
                     "first_seen": fe.get("timestamp") or now_iso,
                     "last_seen": fe.get("timestamp") or now_iso,
                 }
-                sigs[sig] = rec
+                matching_keys = [sig]
 
-            is_prom = _is_signature_promoted(ws_real, tip_key, rec)
-            if is_prom:
-                rec["promoted"] = True
-                rec["post_promotion_hits"] = int(rec.get("post_promotion_hits", 0)) + 1
-            else:
-                rec["pre_promotion_hits"] = int(rec.get("pre_promotion_hits", 0)) + 1
+            for k in matching_keys:
+                rec = sigs[k]
+                is_prom = _is_signature_promoted(ws_real, tip_key, rec)
+                if is_prom:
+                    rec["promoted"] = True
+                    rec["post_promotion_hits"] = int(rec.get("post_promotion_hits", 0)) + 1
+                else:
+                    rec["pre_promotion_hits"] = int(rec.get("pre_promotion_hits", 0)) + 1
+                sessions = list(rec.get("sessions") or [])
+                if cid not in sessions:
+                    sessions.append(cid)
+                rec["sessions"] = sessions
+                rec["last_seen"] = fe.get("timestamp") or now_iso
+            unrecovered_sig_hits.setdefault(sig, fe)
 
-            sessions = list(rec.get("sessions") or [])
-            if cid not in sessions:
-                sessions.append(cid)
-            rec["sessions"] = sessions
-            rec["last_seen"] = fe.get("timestamp") or now_iso
-
-        # Track verified recoveries and upgrade procedure/negative_boundary
+        # Track verified recoveries in isolated (trigger_signature, procedure_fingerprint) records
         for ep in ext["episodes"]:
             episodes_count += 1
             sig = ep["trigger_signature"]
-            rec = sigs.get(sig)
-            if rec is None:
-                continue
+            tip_key = f"env_proc:{scope}:{sig}"
             pre, proc, vrec, neg = _build_procedure_fields(
                 failure_class=ep["failure_class"],
                 target=ep["target"],
@@ -778,10 +1027,46 @@ def process_transcript_steps(
                 recovery_kind=ep["recovery_kind"],
                 used_bypass_sandbox=bool(ep["used_bypass_sandbox"]),
             )
-            rec["precondition"] = pre
-            rec["procedure"] = proc
-            rec["verified_recovery"] = vrec
-            rec["negative_boundary"] = neg
+            ep_fp = compute_procedure_fingerprint({
+                "candidate_type": "env_procedure",
+                "tip_key": tip_key,
+                "procedure": proc,
+                "negative_boundary": neg,
+            })
+            proc_key = f"{sig}::{ep_fp}"
+            rec = sigs.get(proc_key)
+            if rec is None:
+                placeholder = sigs.get(sig)
+                if isinstance(placeholder, dict) and int(placeholder.get("verified_recoveries", 0)) == 0:
+                    rec = sigs.pop(sig)
+                else:
+                    rec = {
+                        "failure_class": ep["failure_class"],
+                        "trigger_signature": sig,
+                        "scope": scope,
+                        "sessions": [cid],
+                        "recovery_sessions": [],
+                        "verified_recoveries": 0,
+                        "pre_promotion_hits": 1,
+                        "post_promotion_hits": 0,
+                        "promoted": False,
+                        "promoted_at": "",
+                        "sample_steps": [],
+                        "first_seen": ep.get("timestamp") or now_iso,
+                        "last_seen": ep.get("timestamp") or now_iso,
+                    }
+                rec["precondition"] = pre
+                rec["procedure"] = proc
+                rec["verified_recovery"] = vrec
+                rec["negative_boundary"] = neg
+                rec["procedure_fingerprint"] = ep_fp
+                rec["used_bypass_sandbox"] = bool(ep["used_bypass_sandbox"])
+                sigs[proc_key] = rec
+
+            sessions = list(rec.get("sessions") or [])
+            if cid not in sessions:
+                sessions.append(cid)
+            rec["sessions"] = sessions
             rec["used_bypass_sandbox"] = bool(rec.get("used_bypass_sandbox")) or bool(ep["used_bypass_sandbox"])
             rec["verified_recoveries"] = int(rec.get("verified_recoveries", 0)) + 1
             rec_sessions = list(rec.get("recovery_sessions") or [])
@@ -791,17 +1076,26 @@ def process_transcript_steps(
             samples = list(rec.get("sample_steps") or [])
             samples.append({"cid": cid[:8], "failed_step": ep["failed_step"], "recovered_step": ep["recovered_step"]})
             rec["sample_steps"] = samples[-MAX_SAMPLE_STEPS:]
+            rec["last_seen"] = ep.get("timestamp") or now_iso
 
-        for sig, rec in sigs.items():
+        for key_sig, rec in sigs.items():
+            sig = rec.get("trigger_signature") or key_sig.split("::", 1)[0]
             tip_key = f"env_proc:{scope}:{sig}"
             if _is_signature_promoted(ws_real, tip_key, rec):
                 rec["promoted"] = True
                 continue
+            min_sessions = (
+                1
+                if (rec.get("failure_class") == "sandbox_network_isolation" and rec.get("used_bypass_sandbox"))
+                else RECURRENCE_MIN_SESSIONS
+            )
             if (
-                len(rec.get("sessions") or []) >= RECURRENCE_MIN_SESSIONS
+                len(rec.get("sessions") or []) >= min_sessions
                 and int(rec.get("verified_recoveries", 0)) >= 1
             ):
-                to_stage.append(_build_env_candidate(scope=scope, sig_rec=rec, now_iso=now_iso))
+                cand = _build_env_candidate(scope=scope, sig_rec=rec, now_iso=now_iso)
+                if not _is_candidate_terminal(ws_real, cand):
+                    to_stage.append(cand)
 
         proc_steps[cid] = max(last_seen_step, max_step)
         state["last_run"] = now_iso
@@ -811,7 +1105,13 @@ def process_transcript_steps(
     return {"episodes_recovered": episodes_count, "staged_count": staged_count}
 
 
-def mark_env_procedure_promoted(workspace_dir: str, tip_key: str, *, promoted_at: str = "") -> None:
+def mark_env_procedure_promoted(
+    workspace_dir: str,
+    tip_key: str,
+    *,
+    promoted_at: str = "",
+    procedure_fingerprint: str = "",
+) -> None:
     """Mark a promoted `env_procedure` in `env_memory_state.json` so future hits count post-promotion."""
     ws_real = os.path.realpath(workspace_dir)
     state_path = env_memory_state_path(ws_real)
@@ -822,12 +1122,27 @@ def mark_env_procedure_promoted(workspace_dir: str, tip_key: str, *, promoted_at
     sig = parts[2] if len(parts) == 3 else ""
     if not sig:
         return
+    fp = (procedure_fingerprint or "").strip()
     with file_lock(state_path):
         state = load_env_memory_state(ws_real)
-        rec = (state.get("signatures") or {}).get(sig)
-        if isinstance(rec, dict):
+        sigs = state.get("signatures") or {}
+        changed = False
+        for k, rec in sigs.items():
+            if not isinstance(rec, dict):
+                continue
+            if not (k == sig or k.startswith(f"{sig}::") or rec.get("trigger_signature") == sig):
+                continue
+            rec_fp = str(rec.get("procedure_fingerprint") or "").strip()
+            if not rec_fp and rec.get("procedure"):
+                rec_fp = compute_procedure_fingerprint(_probe_candidate(tip_key, rec))
+            if fp and rec_fp != fp and k != f"{sig}::{fp}":
+                continue
             rec["promoted"] = True
             rec["promoted_at"] = promoted_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if rec_fp:
+                rec["promoted_fingerprint"] = rec_fp
+            changed = True
+        if changed:
             atomic_write_text(state_path, json.dumps(state, indent=2) + "\n")
 
 
@@ -966,10 +1281,8 @@ def replay_env_memory(
             rec["last_seen"] = fe.get("timestamp") or now_iso
 
         for ep in ext["episodes"]:
-            key = (ws_label, scope, ep["trigger_signature"])
-            rec = agg.get(key)
-            if rec is None:
-                continue
+            sig = ep["trigger_signature"]
+            tip_key = f"env_proc:{scope}:{sig}"
             pre, proc, vrec, neg = _build_procedure_fields(
                 failure_class=ep["failure_class"],
                 target=ep["target"],
@@ -978,10 +1291,42 @@ def replay_env_memory(
                 recovery_kind=ep["recovery_kind"],
                 used_bypass_sandbox=bool(ep["used_bypass_sandbox"]),
             )
-            rec["precondition"] = pre
-            rec["procedure"] = proc
-            rec["verified_recovery"] = vrec
-            rec["negative_boundary"] = neg
+            ep_fp = compute_procedure_fingerprint({
+                "candidate_type": "env_procedure",
+                "tip_key": tip_key,
+                "procedure": proc,
+                "negative_boundary": neg,
+            })
+            key = (ws_label, scope, f"{sig}::{ep_fp}")
+            rec = agg.get(key)
+            if rec is None:
+                placeholder = agg.pop((ws_label, scope, sig), None)
+                if isinstance(placeholder, dict) and placeholder.get("verified_recoveries", 0) == 0:
+                    rec = placeholder
+                else:
+                    rec = {
+                        "workspace_label": ws_label,
+                        "scope": scope,
+                        "failure_class": ep["failure_class"],
+                        "trigger_signature": sig,
+                        "sessions": [cid],
+                        "recovery_sessions": [],
+                        "hits": 1,
+                        "verified_recoveries": 0,
+                        "pre_promotion_hits": 1,
+                        "post_promotion_hits": 0,
+                        "sample_steps": [],
+                        "first_seen": ep.get("timestamp") or now_iso,
+                        "last_seen": ep.get("timestamp") or now_iso,
+                    }
+                rec["precondition"] = pre
+                rec["procedure"] = proc
+                rec["verified_recovery"] = vrec
+                rec["negative_boundary"] = neg
+                rec["used_bypass_sandbox"] = bool(ep["used_bypass_sandbox"])
+                agg[key] = rec
+            if cid not in rec["sessions"]:
+                rec["sessions"].append(cid)
             rec["used_bypass_sandbox"] = bool(rec["used_bypass_sandbox"]) or bool(ep["used_bypass_sandbox"])
             rec["verified_recoveries"] += 1
             if cid not in rec["recovery_sessions"]:

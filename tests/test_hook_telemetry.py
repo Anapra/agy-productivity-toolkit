@@ -93,8 +93,10 @@ class TestHookTelemetryAndReporter(unittest.TestCase):
     def test_3_fail_safe_unwritable_telemetry_path(self):
         env = os.environ.copy()
         env["AGENT_TELEMETRY_PATH"] = "/dev/null/unwritable/hooks.jsonl"
+        env["AGY_STOP_SYNC_ADVISORY"] = "1"
 
         with tempfile.TemporaryDirectory() as ws:
+            env["AGY_SUPERVISOR_STATE_DIR"] = os.path.join(ws, "sup_state")
             os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
             os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
             tp = os.path.join(ws, "transcript.jsonl")
@@ -134,6 +136,8 @@ class TestHookTelemetryAndReporter(unittest.TestCase):
 
             env = os.environ.copy()
             env["AGENT_TELEMETRY_PATH"] = tpath
+            env["AGY_SUPERVISOR_STATE_DIR"] = os.path.join(tmp, "sup_state")
+            env["AGY_STOP_SYNC_ADVISORY"] = "1"
 
             # 1. PreToolUse
             res1 = subprocess.run(

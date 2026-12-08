@@ -34,13 +34,19 @@ class TestObjectiveSupervisor(unittest.TestCase):
         self.ws_b.mkdir()
         self.auth_dir.mkdir()
         self._orig_sup_dir = os.environ.get("AGY_SUPERVISOR_STATE_DIR")
+        self._orig_tel_path = os.environ.get("AGENT_TELEMETRY_PATH")
         os.environ["AGY_SUPERVISOR_STATE_DIR"] = str(self.auth_dir)
+        os.environ["AGENT_TELEMETRY_PATH"] = str(self.tmp / "hooks.jsonl")
 
     def tearDown(self):
         if self._orig_sup_dir is None:
             os.environ.pop("AGY_SUPERVISOR_STATE_DIR", None)
         else:
             os.environ["AGY_SUPERVISOR_STATE_DIR"] = self._orig_sup_dir
+        if self._orig_tel_path is None:
+            os.environ.pop("AGENT_TELEMETRY_PATH", None)
+        else:
+            os.environ["AGENT_TELEMETRY_PATH"] = self._orig_tel_path
         self._tmp.cleanup()
 
     def _obs(
@@ -283,6 +289,9 @@ class TestObjectiveSupervisor(unittest.TestCase):
         env = os.environ.copy()
         env["PYTHONPATH"] = REPO_ROOT
         env["AGY_OBJECTIVE_CONTRACT"] = str(contract_path)
+        env["AGY_SUPERVISOR_STATE_DIR"] = str(self.auth_dir)
+        env["AGENT_TELEMETRY_PATH"] = str(self.tmp / "hooks.jsonl")
+        env["AGY_STOP_SYNC_ADVISORY"] = "1"
         env["HOME"] = str(self.tmp / "home")
         (self.tmp / "home").mkdir(exist_ok=True)
         payload = json.dumps({"cwd": str(self.ws_a), "conversationId": "s-sub"})
