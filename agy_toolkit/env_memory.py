@@ -579,11 +579,22 @@ def _matches_recovery(
         return False, "", False
 
     if fclass == "missing_binary_or_cmd":
+        target_bin = os.path.basename((pending_fail.get("target") or "").strip()).lower()
         if tool_name == "run_command" and cmd and cmd != pending_fail.get("failed_command"):
-            if _WHICH_PROBE_RE.search(cmd) or "|| true" in cmd:
+            if _DIAG_CMD_RE.search(cmd) or _WHICH_PROBE_RE.search(cmd) or "|| true" in cmd:
                 return False, "", False
-            return True, "alternate_tool_or_path", False
-        target_bin = (pending_fail.get("target") or "").lower()
+            rec_exe, _ = _extract_cmd_head(cmd)
+            rec_exe_l = rec_exe.lower()
+            if not rec_exe_l or not target_bin:
+                return False, "", False
+            if rec_exe_l == target_bin:
+                return True, "alternate_tool_or_path", False
+            if target_bin == "python" and rec_exe_l in {"python3", "python3.11", "python3.12", "python3.13"}:
+                return True, "alternate_tool_or_path", False
+            if rec_exe_l in {"python", "python3", "python3.11", "python3.12", "python3.13", "uv", "pipx", "npx"}:
+                if re.search(rf"(?:^|[\s/='-]){re.escape(target_bin)}(?:\b|$)", cmd.lower()):
+                    return True, "alternate_tool_or_path", False
+            return False, "", False
         if target_bin in {"rg", "grep", "ag", "ack"} and tool_name == "grep_search":
             return True, "alternate_tool_or_path", False
         if target_bin in {"fd", "find", "fdfind"} and tool_name == "find_by_name":
@@ -1094,7 +1105,13 @@ def process_transcript_steps(
     return {"episodes_recovered": episodes_count, "staged_count": staged_count}
 
 
-def mark_env_procedure_promoted(workspace_dir: str, tip_key: str, *, promoted_at: str = "") -> None:
+def mark_env_procedure_promoted(
+    workspace_dir: str,
+    tip_key: str,
+    *,
+    promoted_at: str = "",
+    procedure_fingerprint: str = "",
+) -> None:
     """Mark a promoted `env_procedure` in `env_memory_state.json` so future hits count post-promotion."""
     ws_real = os.path.realpath(workspace_dir)
     state_path = env_memory_state_path(ws_real)
@@ -1105,6 +1122,7 @@ def mark_env_procedure_promoted(workspace_dir: str, tip_key: str, *, promoted_at
     sig = parts[2] if len(parts) == 3 else ""
     if not sig:
         return
+    fp = (procedure_fingerprint or "").strip()
     with file_lock(state_path):
         state = load_env_memory_state(ws_real)
         sigs = state.get("signatures") or {}
@@ -1112,12 +1130,18 @@ def mark_env_procedure_promoted(workspace_dir: str, tip_key: str, *, promoted_at
         for k, rec in sigs.items():
             if not isinstance(rec, dict):
                 continue
-            if k == sig or k.startswith(f"{sig}::") or rec.get("trigger_signature") == sig:
-                rec["promoted"] = True
-                rec["promoted_at"] = promoted_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                if rec.get("procedure"):
-                    rec["promoted_fingerprint"] = compute_procedure_fingerprint(_probe_candidate(tip_key, rec))
-                changed = True
+            if not (k == sig or k.startswith(f"{sig}::") or rec.get("trigger_signature") == sig):
+                continue
+            rec_fp = str(rec.get("procedure_fingerprint") or "").strip()
+            if not rec_fp and rec.get("procedure"):
+                rec_fp = compute_procedure_fingerprint(_probe_candidate(tip_key, rec))
+            if fp and rec_fp != fp and k != f"{sig}::{fp}":
+                continue
+            rec["promoted"] = True
+            rec["promoted_at"] = promoted_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if rec_fp:
+                rec["promoted_fingerprint"] = rec_fp
+            changed = True
         if changed:
             atomic_write_text(state_path, json.dumps(state, indent=2) + "\n")
 

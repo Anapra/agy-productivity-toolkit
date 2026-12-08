@@ -146,20 +146,26 @@ _NEW_TASK_PREFIX_RE = re.compile(
 _NEW_TASK_SLASH_RE = re.compile(r"^/(?:spec|plan|goal|teamwork)\b", re.IGNORECASE)
 
 
+def _unwrap_user_request_text(raw: str) -> str:
+    s = (raw or "").strip()
+    m = re.match(r"^<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>$", s, re.DOTALL)
+    return m.group(1).strip() if m else s
+
+
 def _is_explicit_new_task(new_text: str, existing_contract: dict[str, Any]) -> bool:
     """Distinguish an explicit new user task from follow-ups, pasted logs, or ambiguous prompts."""
-    text = new_text.strip()
+    text = _unwrap_user_request_text(new_text)
     if not text:
         return False
-    prev_summary = str(existing_contract.get("objective_summary") or "").strip()
+    prev_summary = _unwrap_user_request_text(str(existing_contract.get("objective_summary") or ""))
     if not prev_summary:
         return False
 
     if _NEW_TASK_PREFIX_RE.match(text) or _NEW_TASK_SLASH_RE.match(text):
-        return True
+        return text[:200] != prev_summary[:200]
 
     if _NEW_TASK_H1_RE.match(text) and not _FOLLOWUP_H1_RE.match(text):
-        return text[:200] != prev_summary
+        return text[:200] != prev_summary[:200]
 
     return False
 
@@ -396,12 +402,12 @@ def _tokenize_shell_command(command: str) -> list[tuple[str, bool, bool]]:
         elif ch in ("|", "&", ";", "(", ")", ">", "<"):
             # Handle multi-char operators in longest-match order
             op = ""
-            for cand in ("&>>", "&&", "||", "|&", "&>", ">>", ">&", "<<", "<>", "<&", ";", "|", "&", "(", ")", ">", "<"):
+            for cand in ("&>>", "&&", "||", "|&", "&>", ">>", ">|", ">&", "<<", "<>", "<&", ";", "|", "&", "(", ")", ">", "<"):
                 if command.startswith(cand, i):
                     op = cand
                     break
             # Attach numeric fd prefix (e.g. 2>/dev/null, 1>>out, 2>&1) when adjacent & unquoted
-            is_redir_op = op in (">", ">>", ">&", "<", "<<", "<>", "<&")
+            is_redir_op = op in (">", ">>", ">|", ">&", "<", "<<", "<>", "<&")
             if is_redir_op and has_token and not cur_quoted and "".join(cur).isdigit():
                 fd_op = "".join(cur) + op
                 cur = []
@@ -426,7 +432,7 @@ def _extract_command_write_targets(command: str) -> list[str]:
         tokens = _tokenize_shell_command(command)
     except ValueError:
         # Fallback for unclosed quotes: conservative regex bounded at shell operators
-        for m in re.finditer(r"(?:&?>>?)\s*(\"[^\"]*\"|'[^']*'|[^\s;|&()<>]+)", command):
+        for m in re.finditer(r"(?:&?>>?|>\||>&)\s*(\"[^\"]*\"|'[^']*'|[^\s;|&()<>]+)", command):
             t = m.group(1).strip("\"'")
             if t and t != "/dev/null" and not t.startswith("&"):
                 targets.append(t)
@@ -436,7 +442,7 @@ def _extract_command_write_targets(command: str) -> list[str]:
         return targets
 
     _CTRL_OPS = {"|", "|&", "&&", "||", ";", "&", "(", ")", "\n"}
-    _WRITE_REDIR_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|>&)$")
+    _WRITE_REDIR_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|>\||>&)$")
     _INPUT_REDIR_RE = re.compile(r"^[0-9]*(?:<<?|<>|<&)$")
 
     # Split into command segments on unquoted control operators
@@ -479,21 +485,71 @@ def _extract_command_write_targets(command: str) -> list[str]:
             clean_seg.append(text)
             i += 1
 
-        while clean_seg and os.path.basename(clean_seg[0]) in ("sudo", "env", "command"):
-            clean_seg = clean_seg[1:]
+        _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+        while clean_seg:
+            head_base = os.path.basename(clean_seg[0])
+            if head_base in ("sudo", "env", "command"):
+                clean_seg = clean_seg[1:]
+                while clean_seg and clean_seg[0].startswith("-") and clean_seg[0] != "--":
+                    clean_seg = clean_seg[1:]
+                continue
+            if _ENV_ASSIGN_RE.match(clean_seg[0]):
+                clean_seg = clean_seg[1:]
+                continue
+            break
         if not clean_seg:
             continue
 
         cmd = os.path.basename(clean_seg[0])
-        non_flags = [t for t in clean_seg[1:] if not t.startswith("-")]
+        args_list = clean_seg[1:]
+        non_flags = [t for t in args_list if not t.startswith("-")]
         if cmd in _WRITE_CMDS_ALL:
             targets.extend(non_flags)
-        elif cmd in _WRITE_CMDS_LAST and len(non_flags) >= 2:
-            targets.append(non_flags[-1])
-        elif cmd == "sed":
-            has_inplace = any(t == "-i" or t.startswith("-i") or t == "--in-place" for t in clean_seg[1:])
-            if has_inplace and len(non_flags) >= 2:
+        elif cmd in _WRITE_CMDS_LAST:
+            explicit_targets: list[str] = []
+            j = 0
+            while j < len(args_list):
+                tok = args_list[j]
+                if tok in ("-t", "--target-directory") and j + 1 < len(args_list):
+                    explicit_targets.append(args_list[j + 1])
+                    j += 2
+                    continue
+                if tok.startswith("--target-directory="):
+                    explicit_targets.append(tok.split("=", 1)[1])
+                elif tok.startswith("-t") and len(tok) > 2:
+                    explicit_targets.append(tok[2:])
+                j += 1
+            if explicit_targets:
+                targets.extend(t for t in explicit_targets if t)
+            elif len(non_flags) >= 2:
                 targets.append(non_flags[-1])
+        elif cmd == "sed":
+            has_inplace = any(
+                t == "-i" or t.startswith("-i") or t == "--in-place" or t.startswith("--in-place=")
+                for t in args_list
+            )
+            if has_inplace:
+                has_expr_flag = any(
+                    t in ("-e", "-f", "--expression", "--file")
+                    or t.startswith(("--expression=", "--file=", "-e", "-f"))
+                    for t in args_list
+                )
+                sed_files: list[str] = []
+                j = 0
+                while j < len(args_list):
+                    tok = args_list[j]
+                    if tok in ("-e", "-f", "--expression", "--file"):
+                        j += 2
+                        continue
+                    if tok.startswith("-"):
+                        j += 1
+                        continue
+                    sed_files.append(tok)
+                    j += 1
+                if has_expr_flag:
+                    targets.extend(sed_files)
+                elif len(sed_files) >= 2:
+                    targets.extend(sed_files[1:])
 
     return targets
 

@@ -717,6 +717,7 @@ def main():
                                 "objective_id": str(contract.get("objective_id", "default")),
                                 "session_id": sess_id,
                                 "step_id": payload.get("stepIdx") or int(time.time() * 1000),
+                                "ts": time.time(),
                                 "tool_name": tool_name or "unknown",
                                 "outcome": "denied",
                                 "reason": str(guard_decision.get("reason", ""))[:200],

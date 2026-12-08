@@ -20,9 +20,22 @@ from agy_toolkit.objective_guard import (
 def _run_hook(payload: dict, env_overrides: dict | None = None) -> dict:
     env = os.environ.copy()
     env["PYTHONPATH"] = REPO_ROOT
-    env.setdefault("AGENT_TELEMETRY_PATH", os.path.join(tempfile.gettempdir(), "agy_scope_guard_test_tel.jsonl"))
     if env_overrides:
         env.update(env_overrides)
+    if not env.get("AGENT_TELEMETRY_PATH") or not env.get("AGY_SUPERVISOR_STATE_DIR"):
+        with tempfile.TemporaryDirectory(prefix="agy_sg_hook_") as iso:
+            env.setdefault("AGENT_TELEMETRY_PATH", os.path.join(iso, "hooks.jsonl"))
+            env.setdefault("AGY_SUPERVISOR_STATE_DIR", os.path.join(iso, "sup"))
+            proc = subprocess.run(
+                [sys.executable, "-m", "agy_toolkit.auto_approve_command"],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            assert proc.returncode == 0, f"Hook failed: {proc.stderr}"
+            return json.loads(proc.stdout)
     proc = subprocess.run(
         [sys.executable, "-m", "agy_toolkit.auto_approve_command"],
         input=json.dumps(payload),
@@ -42,12 +55,27 @@ class TestObjectiveScopeGuard(unittest.TestCase):
         self.allowed = self.tmp / "allowed"
         self.outside = self.tmp / "outside"
         self.priv = self.tmp / "private"
+        self.sup_dir = self.tmp / "sup_state"
+        self.tel_path = self.tmp / "hooks.jsonl"
         self.allowed.mkdir()
         self.outside.mkdir()
         self.priv.mkdir()
+        self.sup_dir.mkdir()
         self.contract_path = self.tmp / "contract.json"
+        self._orig_sup = os.environ.get("AGY_SUPERVISOR_STATE_DIR")
+        self._orig_tel = os.environ.get("AGENT_TELEMETRY_PATH")
+        os.environ["AGY_SUPERVISOR_STATE_DIR"] = str(self.sup_dir)
+        os.environ["AGENT_TELEMETRY_PATH"] = str(self.tel_path)
 
     def tearDown(self):
+        if self._orig_sup is None:
+            os.environ.pop("AGY_SUPERVISOR_STATE_DIR", None)
+        else:
+            os.environ["AGY_SUPERVISOR_STATE_DIR"] = self._orig_sup
+        if self._orig_tel is None:
+            os.environ.pop("AGENT_TELEMETRY_PATH", None)
+        else:
+            os.environ["AGENT_TELEMETRY_PATH"] = self._orig_tel
         self._tmp.cleanup()
 
     def _write_contract(self, data: dict | str):
@@ -307,6 +335,9 @@ class TestObjectiveScopeGuard(unittest.TestCase):
             f"grep '>' {outside_file}",
             f"cat < {outside_file} 2>/dev/null; echo read_only",
             "echo '2>/outside/nope; tee /outside/nope'",
+            "FOO=1 ls -la",
+            f"sed 's/a/b/' {outside_file}",
+            "echo ok >| /dev/null",
         ]:
             res = evaluate_objective_scope(
                 {"name": "run_command", "args": {"CommandLine": cmd}},
@@ -334,6 +365,13 @@ class TestObjectiveScopeGuard(unittest.TestCase):
             f"echo x>{outside_file};echo y",
             f"echo x > {self.outside / 'a b.txt'}",
             f"echo x > {str(self.outside)}/esc\\ file.txt; echo done",
+            f"FOO=1 touch {outside_file}",
+            f"env -i BAR=2 tee {outside_file}",
+            f"cp -t {self.outside} {self.allowed / 'src.txt'}",
+            f"mv --target-directory={self.outside} {self.allowed / 'src.txt'}",
+            f"sed -i 's/a/b/' {outside_file} {self.allowed / 'ok.txt'}",
+            f"sed -i -e 's/a/b/' {outside_file}",
+            f"echo hi >| {outside_file}",
         ]:
             res_bad = evaluate_objective_scope(
                 {"name": "run_command", "args": {"CommandLine": bad_cmd}},

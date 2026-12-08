@@ -490,6 +490,7 @@ class TestSubprocessHookContract(unittest.TestCase):
             "AGENT_TELEMETRY_PATH": self._telemetry_path,
             "AGY_CLI_HOME": self._cli_home,
             "AGY_SUPERVISOR_STATE_DIR": os.path.join(self._tel_tmp.name, "sup_state"),
+            "AGY_STOP_SYNC_ADVISORY": "1",
         }
         return subprocess.run(
             [sys.executable, script],

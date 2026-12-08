@@ -148,7 +148,15 @@ class TestIntelligenceAndDiscovery(unittest.TestCase):
 
             # fullyIdle=false skips supervisor redirect
             payload = json.dumps({"cwd": str(ws), "conversationId": "s-idle", "fullyIdle": False})
-            with patch.dict(os.environ, {"AGY_OBJECTIVE_CONTRACT": str(contract)}), \
+            with patch.dict(
+                os.environ,
+                {
+                    "AGY_OBJECTIVE_CONTRACT": str(contract),
+                    "AGY_SUPERVISOR_STATE_DIR": str(Path(tmp) / "sup"),
+                    "AGENT_TELEMETRY_PATH": str(Path(tmp) / "hooks.jsonl"),
+                    "AGY_STOP_SYNC_ADVISORY": "1",
+                },
+            ), \
                  patch("agy_toolkit.universal_stop_miner.run_stop_mine_with_stats", return_value=(0, {"workspace": str(ws)})), \
                  patch("agy_toolkit.universal_stop_miner.emit_hook_event"), \
                  patch("sys.stdin", io.StringIO(payload)):
@@ -209,6 +217,9 @@ class TestIntelligenceAndDiscovery(unittest.TestCase):
             env = os.environ.copy()
             env["PYTHONPATH"] = REPO_ROOT
             env["AGY_CLI_HOME"] = str(cli_home)
+            env["AGY_SUPERVISOR_STATE_DIR"] = str(Path(tmp) / "sup")
+            env["AGENT_TELEMETRY_PATH"] = str(cli_home / "telemetry" / "hooks.jsonl")
+            env["AGY_STOP_SYNC_ADVISORY"] = "1"
             env.pop("AGY_OBJECTIVE_CONTRACT", None)
             payload = json.dumps({"cwd": str(ws), "conversationId": "perf-stop"})
             times = []

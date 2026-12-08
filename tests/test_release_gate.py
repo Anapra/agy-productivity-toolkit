@@ -23,6 +23,27 @@ if REPO_ROOT not in sys.path:
 
 
 class TestReleaseGate(unittest.TestCase):
+    def setUp(self):
+        self._iso_tmp = tempfile.TemporaryDirectory(prefix="agy_rg_")
+        iso_root = Path(self._iso_tmp.name)
+        sup_dir = iso_root / "supervisor"
+        tel_path = iso_root / "telemetry" / "hooks.jsonl"
+        sup_dir.mkdir(parents=True, exist_ok=True)
+        tel_path.parent.mkdir(parents=True, exist_ok=True)
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "AGY_SUPERVISOR_STATE_DIR": str(sup_dir),
+                "AGENT_TELEMETRY_PATH": str(tel_path),
+                "AGY_STOP_SYNC_ADVISORY": "1",
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+        self._iso_tmp.cleanup()
+
     def test_G1_transcript_reader_rejects_outside_root_and_symlink_escape(self):
         """G1: both universal_stop_miner and miner_core reject paths outside allowed_root, including symlinks."""
         from agy_toolkit import miner_core, universal_stop_miner
@@ -324,6 +345,8 @@ class TestReleaseGate(unittest.TestCase):
             env = os.environ.copy()
             env["PYTHONPATH"] = REPO_ROOT
             env["AGY_OBJECTIVE_CONTRACT"] = str(contract)
+            env["AGY_SUPERVISOR_STATE_DIR"] = os.path.join(outside_dir, "sup_state")
+            env["AGENT_TELEMETRY_PATH"] = os.path.join(outside_dir, "hooks.jsonl")
 
             non_denied = []
             for cmd in shapes:
@@ -385,6 +408,8 @@ class TestReleaseGate(unittest.TestCase):
             def _measure(with_contract: bool) -> float:
                 env = os.environ.copy()
                 env["PYTHONPATH"] = REPO_ROOT
+                env["AGY_SUPERVISOR_STATE_DIR"] = os.path.join(ws, "sup_state")
+                env["AGENT_TELEMETRY_PATH"] = os.path.join(ws, "hooks.jsonl")
                 if with_contract:
                     env["AGY_OBJECTIVE_CONTRACT"] = str(contract)
                 else:
@@ -435,7 +460,8 @@ class TestReleaseGate(unittest.TestCase):
                     auto_approve_command.main()
                 self.assertEqual(json.loads(buf2.getvalue()).get("decision"), "allow")
 
-                with patch.object(universal_stop_miner, "emit_hook_event"):
+                with patch.object(universal_stop_miner, "emit_hook_event"), \
+                     patch("agy_toolkit.efficiency_advisor.run_efficiency_advisory", return_value={"staged_count": 0}):
                     buf3 = io.StringIO()
                     with patch("sys.stdin", io.StringIO(json.dumps({"cwd": ws}))), redirect_stdout(buf3):
                         universal_stop_miner.main()

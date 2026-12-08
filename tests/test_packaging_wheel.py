@@ -13,6 +13,7 @@ import glob
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,14 @@ import unittest
 import zipfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _copy_repo_for_build(src: str, dst: str) -> None:
+    shutil.copytree(
+        src,
+        dst,
+        ignore=shutil.ignore_patterns(".git", "build", "dist", "*.egg-info", ".pytest_cache", "__pycache__", ".agents"),
+    )
 
 
 class TestCleanWheelPackaging(unittest.TestCase):
@@ -38,10 +47,7 @@ class TestCleanWheelPackaging(unittest.TestCase):
             # Build wheel without writing egg-info/build artifacts into source tree where possible;
             # point build-base via pip wheel / temp copy of repo to keep working tree spotless.
             build_src = os.path.join(tmp, "src")
-            subprocess.run(
-                ["cp", "-a", REPO_ROOT, build_src],
-                check=True, capture_output=True, text=True,
-            )
+            _copy_repo_for_build(REPO_ROOT, build_src)
             wheel_build = subprocess.run(
                 [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", dist_dir, build_src],
                 capture_output=True, text=True,
@@ -125,7 +131,7 @@ class TestCleanWheelPackaging(unittest.TestCase):
             os.makedirs(cli_home, exist_ok=True)
 
             build_src = os.path.join(tmp, "src")
-            subprocess.run(["cp", "-a", REPO_ROOT, build_src], check=True, capture_output=True, text=True)
+            _copy_repo_for_build(REPO_ROOT, build_src)
             wheel_build = subprocess.run(
                 [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", dist_dir, build_src],
                 capture_output=True, text=True,
@@ -146,6 +152,9 @@ class TestCleanWheelPackaging(unittest.TestCase):
             }
             clean_env["AGY_CLI_HOME"] = cli_home
             clean_env["AGY_WORKSPACE_ROOT"] = outside_cwd
+            clean_env["AGY_SUPERVISOR_STATE_DIR"] = os.path.join(tmp, "sup_state")
+            clean_env["AGENT_TELEMETRY_PATH"] = os.path.join(cli_home, "telemetry", "hooks.jsonl")
+            clean_env["AGY_STOP_SYNC_ADVISORY"] = "1"
 
             # 1. Invoke all 3 hooks via `-m agy_toolkit.<hook>` from outside_cwd
             r_ss = subprocess.run(
@@ -227,7 +236,7 @@ class TestCleanWheelPackaging(unittest.TestCase):
                 json.dump({"private_dir": priv_vault}, f)
 
             build_src = os.path.join(tmp, "src")
-            subprocess.run(["cp", "-a", REPO_ROOT, build_src], check=True, capture_output=True, text=True)
+            _copy_repo_for_build(REPO_ROOT, build_src)
             wheel_build = subprocess.run(
                 [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", dist_dir, build_src],
                 capture_output=True, text=True,
@@ -246,6 +255,7 @@ class TestCleanWheelPackaging(unittest.TestCase):
             stripped_env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": fake_home,
+                "AGY_STOP_SYNC_ADVISORY": "1",
             }
 
             # 1. auto_approve_command blocks cross-workspace `cat` to priv_vault via agy_toolkit.json

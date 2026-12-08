@@ -383,8 +383,15 @@ def promote(
                 target["was_edited"] = cleaned_overrides is not None and final_rule != default_rule
                 if ctype == "env_procedure" and tip_key:
                     from agy_toolkit.env_memory import mark_env_procedure_promoted
+                    from agy_toolkit.miner_core import compute_procedure_fingerprint
 
-                    mark_env_procedure_promoted(workspace_dir, tip_key, promoted_at=now_iso)
+                    proc_fp = str(target.get("procedure_fingerprint") or compute_procedure_fingerprint(target))
+                    mark_env_procedure_promoted(
+                        workspace_dir,
+                        tip_key,
+                        promoted_at=now_iso,
+                        procedure_fingerprint=proc_fp,
+                    )
                 if scaffold_skill_flag and target.get("candidate_type") == "efficiency_tip" and target.get("skill_name"):
                     from agy_toolkit.efficiency_advisor import scaffold_skill
 

@@ -24,16 +24,19 @@ class TestPhase3Activation(unittest.TestCase):
         self.other_ws = os.path.join(self.root, "other_ws")
         self.cli_home = os.path.join(self.root, "cli_home")
         self.sup_dir = os.path.join(self.root, "sup")
+        self.tel_path = os.path.join(self.root, "telemetry", "hooks.jsonl")
         os.makedirs(self.ws, exist_ok=True)
         os.makedirs(self.other_ws, exist_ok=True)
         os.makedirs(self.cli_home, exist_ok=True)
         os.makedirs(self.sup_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(self.tel_path), exist_ok=True)
 
         self._env_patch = patch.dict(
             os.environ,
             {
                 "AGY_CLI_HOME": self.cli_home,
                 "AGY_SUPERVISOR_STATE_DIR": self.sup_dir,
+                "AGENT_TELEMETRY_PATH": self.tel_path,
                 "AGY_WORKSPACE_ROOT": self.root,
                 "AGY_OBJECTIVE_CONTRACT": "",
             },
@@ -390,6 +393,197 @@ class TestPhase3Activation(unittest.TestCase):
         self.assertNotEqual(c_a2["objective_id"], c_b["objective_id"])
         self.assertEqual(store.get_redirect_state(c_a2["objective_id"], "conv-rep-1")["redirect_count"], 0)
         self.assertEqual(store.get_redirect_state(c_a1["objective_id"], "conv-rep-1")["redirect_count"], 1)
+
+    def test_objective_id_idempotent_across_same_turn_prefix_and_slash_commands(self):
+        for idx, prompt in enumerate([
+            "New task: Harden objective guard",
+            "/plan Refactor ETL loader",
+            "/spec Add partition key",
+            "<USER_REQUEST>\n/goal Nightly audit\n</USER_REQUEST>",
+            "# Build telemetry summary",
+        ]):
+            cid = f"conv-idemp-{idx}"
+            payload = {
+                "conversationId": cid,
+                "cwd": self.ws,
+                "workspacePaths": [self.ws],
+                "lastUserInput": prompt,
+            }
+            c1, err1, _ = objective_guard.resolve_or_create_session_contract(payload, self.ws)
+            c2, err2, _ = objective_guard.resolve_or_create_session_contract(payload, self.ws)
+            c3, err3, _ = objective_guard.resolve_or_create_session_contract(payload, self.ws)
+            self.assertIsNone(err1)
+            self.assertIsNone(err2)
+            self.assertIsNone(err3)
+            self.assertEqual(c1["objective_id"], c2["objective_id"])
+            self.assertEqual(c2["objective_id"], c3["objective_id"])
+            self.assertEqual(c3["task_seq"], 1)
+
+    def test_denial_correction_success_recovery_lifecycle_under_stable_objective_id(self):
+        tp = os.path.join(self.cli_home, "brain", "conv-life-1", "transcript.jsonl")
+        os.makedirs(os.path.dirname(tp), exist_ok=True)
+        task_prompt = "New task: Fix parser inside ws"
+        with open(tp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-08T16:00:00Z",
+                "content": f"<USER_REQUEST>\n{task_prompt}\n</USER_REQUEST>",
+            }) + "\n")
+
+        # 1. Two out-of-scope write denials via PreToolUse under the same objective_id
+        for step_i, target_name in ((1, "bad1.py"), (2, "bad2.py")):
+            pre_payload = {
+                "conversationId": "conv-life-1",
+                "stepIdx": step_i,
+                "cwd": self.ws,
+                "workspacePaths": [self.ws],
+                "transcriptPath": tp,
+                "lastUserInput": task_prompt,
+                "toolCall": {"name": "write_file", "args": {"TargetFile": os.path.join(self.other_ws, target_name)}},
+            }
+            with patch("sys.stdin", io.StringIO(json.dumps(pre_payload))), \
+                 patch("sys.stdin.isatty", return_value=False), \
+                 patch("sys.stdout", io.StringIO()) as out_pre, \
+                 patch.object(auto_approve_command, "emit_hook_event"):
+                auto_approve_command.main()
+                self.assertEqual(json.loads(out_pre.getvalue().strip())["decision"], "deny")
+
+        contract_after_denies, _, _ = objective_guard.resolve_or_create_session_contract(
+            {"conversationId": "conv-life-1", "cwd": self.ws, "workspacePaths": [self.ws], "lastUserInput": task_prompt},
+            self.ws,
+        )
+        stable_obj_id = contract_after_denies["objective_id"]
+
+        # 2. First Stop triggers REDIRECT (2 denials, no recovery yet)
+        stop_payload = {
+            "conversationId": "conv-life-1",
+            "cwd": self.ws,
+            "workspacePaths": [self.ws],
+            "transcriptPath": tp,
+            "lastUserInput": task_prompt,
+            "fullyIdle": True,
+        }
+        with patch.dict(os.environ, {"AGY_STOP_SYNC_ADVISORY": "1"}), \
+             patch("sys.stdin", io.StringIO(json.dumps(stop_payload))), \
+             patch("sys.stdin.isatty", return_value=False), \
+             patch("sys.stdout", io.StringIO()) as out_stop1, \
+             patch.object(universal_stop_miner, "emit_hook_event"):
+            universal_stop_miner.main()
+            d1 = json.loads(out_stop1.getvalue().strip())
+        self.assertEqual(d1.get("decision"), "continue")
+
+        # 3. Correction: agent writes in-scope file (allowed) and runs succeeding command in host transcript
+        ok_pre_payload = {
+            "conversationId": "conv-life-1",
+            "stepIdx": 3,
+            "cwd": self.ws,
+            "workspacePaths": [self.ws],
+            "transcriptPath": tp,
+            "lastUserInput": "approved",
+            "toolCall": {"name": "write_file", "args": {"TargetFile": os.path.join(self.ws, "good.py")}},
+        }
+        with patch("sys.stdin", io.StringIO(json.dumps(ok_pre_payload))), \
+             patch("sys.stdin.isatty", return_value=False), \
+             patch("sys.stdout", io.StringIO()) as out_ok, \
+             patch.object(auto_approve_command, "emit_hook_event"):
+            auto_approve_command.main()
+            self.assertEqual(json.loads(out_ok.getvalue().strip())["decision"], "allow")
+
+        with open(tp, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2099-01-01T00:00:01Z",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}}],
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 5,
+                "type": "GENERIC",
+                "created_at": "2099-01-01T00:00:02Z",
+                "content": "Command exited with code 0.\nOK",
+            }) + "\n")
+
+        # 4. Second Stop merges ObservationStore denials with host transcript success -> recovery (no 2nd redirect!)
+        stop_payload_2 = dict(stop_payload, lastUserInput="approved")
+        with patch.dict(os.environ, {"AGY_STOP_SYNC_ADVISORY": "1"}), \
+             patch("sys.stdin", io.StringIO(json.dumps(stop_payload_2))), \
+             patch("sys.stdin.isatty", return_value=False), \
+             patch("sys.stdout", io.StringIO()) as out_stop2, \
+             patch.object(universal_stop_miner, "emit_hook_event"):
+            universal_stop_miner.main()
+            d2 = json.loads(out_stop2.getvalue().strip())
+        self.assertEqual(d2.get("decision"), "stop")
+
+        contract_final, _, _ = objective_guard.resolve_or_create_session_contract(stop_payload_2, self.ws)
+        self.assertEqual(contract_final["objective_id"], stable_obj_id)
+        store = objective_supervisor.ObservationStore(self.ws)
+        self.assertEqual(store.get_redirect_state(stable_obj_id, "conv-life-1")["redirect_count"], 1)
+
+    def test_current_task_transcript_isolation_and_sanitized_checkpoint_and_private_dir(self):
+        tp = os.path.join(self.cli_home, "brain", "conv-iso-task", "transcript.jsonl")
+        os.makedirs(os.path.dirname(tp), exist_ok=True)
+        # Task 1 failed repeatedly
+        with open(tp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\n# Task 1: Broken job\n</USER_REQUEST>"}) + "\n")
+            for idx in (1, 3):
+                fh.write(json.dumps({"step_index": idx, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "false"}}]}) + "\n")
+                fh.write(json.dumps({"step_index": idx + 1, "type": "GENERIC", "content": "Command exited with code 1.\nfailed"}) + "\n")
+            # Task 2 starts cleanly and succeeds
+            fh.write(json.dumps({"step_index": 5, "type": "USER_INPUT", "content": "<USER_REQUEST>\nNew task: Build clean report\n</USER_REQUEST>"}) + "\n")
+            fh.write(json.dumps({"step_index": 6, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo ok"}}]}) + "\n")
+            fh.write(json.dumps({"step_index": 7, "type": "GENERIC", "content": "Command exited with code 0.\nok"}) + "\n")
+
+        # Verify direct slicing excludes Task 1 failures on initial read (offset == 0)
+        cp_dir = os.path.join(self.sup_dir, "cp")
+        ev_task2 = universal_stop_miner.extract_trusted_evidence_from_transcript(
+            tp,
+            allowed_root=self.cli_home,
+            checkpoint_path=os.path.join(cp_dir, "t2.json"),
+            task_summary="New task: Build clean report",
+        )
+        self.assertEqual(len(ev_task2), 1)
+        self.assertEqual(ev_task2[0]["outcome"], "succeeded")
+
+        # Verify Stop hook sanitizes unsafe sessionId in checkpoint filename and honors private_dir
+        unsafe_sess = "../../escape/sess"
+        priv_ws = os.path.join(self.root, "priv_vault")
+        os.makedirs(priv_ws, exist_ok=True)
+        with patch.dict(os.environ, {"AGY_PRIVATE_DIR": priv_ws, "AGY_STOP_SYNC_ADVISORY": "1"}), \
+             patch("sys.stdin", io.StringIO(json.dumps({
+                 "conversationId": unsafe_sess,
+                 "cwd": priv_ws,
+                 "workspacePaths": [priv_ws],
+                 "lastUserInput": "New task: Private check",
+                 "transcriptPath": tp,
+                 "fullyIdle": True,
+             }))), \
+             patch("sys.stdin.isatty", return_value=False), \
+             patch("sys.stdout", io.StringIO()) as out_priv, \
+             patch.object(universal_stop_miner, "emit_hook_event"):
+            universal_stop_miner.main()
+            self.assertEqual(json.loads(out_priv.getvalue().strip()).get("decision"), "stop")
+
+        # Running Stop on normal ws with unsafe_sess writes checkpoint strictly inside store.auth_dir
+        with patch.dict(os.environ, {"AGY_PRIVATE_DIR": priv_ws, "AGY_STOP_SYNC_ADVISORY": "1"}), \
+             patch("sys.stdin", io.StringIO(json.dumps({
+                 "conversationId": unsafe_sess,
+                 "cwd": self.ws,
+                 "workspacePaths": [self.ws],
+                 "lastUserInput": "New task: Build clean report",
+                 "transcriptPath": tp,
+                 "fullyIdle": True,
+             }))), \
+             patch("sys.stdin.isatty", return_value=False), \
+             patch("sys.stdout", io.StringIO()) as out_ws, \
+             patch.object(universal_stop_miner, "emit_hook_event"):
+            universal_stop_miner.main()
+            self.assertEqual(json.loads(out_ws.getvalue().strip()).get("decision"), "stop")
+
+        auth_dir = objective_supervisor.ObservationStore(self.ws).auth_dir
+        cp_files = [f.name for f in auth_dir.iterdir() if f.name.startswith("tp_cp_") and f.name.endswith(".json")]
+        self.assertEqual(len(cp_files), 1)
+        self.assertNotIn("..", cp_files[0])
 
 
 if __name__ == "__main__":

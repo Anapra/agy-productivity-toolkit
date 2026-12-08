@@ -461,7 +461,7 @@ class TestSandboxNetworkIsolationRecovery(unittest.TestCase):
         # 1. Standard-sandbox DNS failure -> sandbox_network_isolation
         self.assertEqual(
             env_memory.classify_command_failure(
-                "git -C /home/inprows/agy-productivity-toolkit ls-remote origin HEAD",
+                "git -C /home/user/agy-productivity-toolkit ls-remote origin HEAD",
                 "Command exited with code 128.\nssh: Could not resolve hostname github.com: Temporary failure in name resolution",
                 exit_code=128,
                 bypass_sandbox=False,
@@ -518,7 +518,7 @@ class TestSandboxNetworkIsolationRecovery(unittest.TestCase):
                     "status": "DONE",
                     "created_at": "2026-12-06T22:13:00Z",
                     "tool_calls": [
-                        {"name": "run_command", "args": {"CommandLine": "git -C /home/inprows/agy-productivity-toolkit ls-remote origin HEAD"}}
+                        {"name": "run_command", "args": {"CommandLine": "git -C /home/user/agy-productivity-toolkit ls-remote origin HEAD"}}
                     ],
                 },
                 {
@@ -534,7 +534,7 @@ class TestSandboxNetworkIsolationRecovery(unittest.TestCase):
                     "status": "DONE",
                     "created_at": "2026-12-06T22:13:05Z",
                     "tool_calls": [
-                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "git -C /home/inprows/agy-productivity-toolkit push origin main"}}
+                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "git -C /home/user/agy-productivity-toolkit push origin main"}}
                     ],
                 },
                 {
@@ -550,7 +550,7 @@ class TestSandboxNetworkIsolationRecovery(unittest.TestCase):
                     "status": "DONE",
                     "created_at": "2026-12-06T22:13:10Z",
                     "tool_calls": [
-                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "git -C /home/inprows/agy-productivity-toolkit ls-remote origin HEAD"}}
+                        {"name": "run_command", "args": {"BypassSandbox": "true", "CommandLine": "git -C /home/user/agy-productivity-toolkit ls-remote origin HEAD"}}
                     ],
                 },
                 {
@@ -938,9 +938,9 @@ class TestEvidenceIntegrityAndCorrelation(unittest.TestCase):
 
     def test_inline_python_sanitization_never_rewrites_to_tilde(self):
         long_py = (
-            "python3 -c \"import json, sys; sys.path.insert(0, '/home/inprows/agy-productivity-toolkit'); "
+            "python3 -c \"import json, sys; sys.path.insert(0, '/home/user/agy-productivity-toolkit'); "
             "from agy_toolkit import env_memory; "
-            "steps = [json.loads(l) for l in open('/home/inprows/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl')]; "
+            "steps = [json.loads(l) for l in open('/home/user/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl')]; "
             "print(len(steps))\""
         )
         sanitized = env_memory._sanitize_text(long_py, max_len=160)
@@ -965,6 +965,99 @@ class TestEvidenceIntegrityAndCorrelation(unittest.TestCase):
             self.assertEqual(r1["episodes_recovered"], 0)
             self.assertEqual(r2["episodes_recovered"], 0)
             self.assertEqual(r2["staged_count"], 0)
+
+    def test_missing_binary_recovery_rejects_unrelated_commands(self):
+        steps = [
+            # 1. rg missing -> ls -la (unrelated, must NOT recover)
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "rg pattern src/"}}]},
+            {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: rg: command not found"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls -la"}}]},
+            {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+            # 2. pytest missing -> grep -n and unrelated python3 -c (must NOT recover)
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/"}}]},
+            {"step_index": 5, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+            {"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "grep -n foo bar.py"}}]},
+            {"step_index": 7, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n1:foo"},
+            {"step_index": 8, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 -c 'print(1)'"}}]},
+            {"step_index": 9, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n1"},
+            # 3. sqlite3 missing -> python3 -m unittest (unrelated, must NOT recover)
+            {"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "sqlite3 db.sqlite .tables"}}]},
+            {"step_index": 11, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: sqlite3: command not found"},
+            {"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}}]},
+            {"step_index": 13, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nOK"},
+        ]
+        ext = env_memory.extract_env_episodes_from_steps(steps, conversation_id="conv-bin-neg")
+        self.assertEqual(ext["episodes"], [])
+
+        # 4. pytest missing -> <venv>/bin/python -m pytest DOES recover
+        ok_steps = [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/"}}]},
+            {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "/opt/venv/bin/python -m pytest tests/"}}]},
+            {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n5 passed"},
+        ]
+        ext_ok = env_memory.extract_env_episodes_from_steps(ok_steps, conversation_id="conv-bin-ok")
+        self.assertEqual(len(ext_ok["episodes"]), 1)
+        self.assertEqual(ext_ok["episodes"][0]["trigger_signature"], "missing_binary_or_cmd:pytest")
+        self.assertIn("pytest", ext_ok["episodes"][0]["recovered_command"])
+
+    def test_fingerprint_specific_promotion_marking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            ws = os.path.join(root, "ws-fp")
+            os.makedirs(os.path.join(ws, ".agents", "staging"), exist_ok=True)
+            os.makedirs(os.path.join(ws, ".agents", "rules"), exist_ok=True)
+
+            # Two distinct recovery procedures under the same missing_binary_or_cmd:pytest signature
+            for cid in ("conv-a1", "conv-a2"):
+                env_memory.process_transcript_steps(
+                    ws,
+                    [
+                        {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                        {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+                        {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": ".venv/bin/python -m pytest -q"}}]},
+                        {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+                    ],
+                    conversation_id=cid,
+                    root_dir=root,
+                )
+            for cid in ("conv-b1", "conv-b2"):
+                env_memory.process_transcript_steps(
+                    ws,
+                    [
+                        {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                        {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 127.\nbash: line 1: pytest: command not found"},
+                        {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "/usr/local/bin/pytest -q"}}]},
+                        {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+                    ],
+                    conversation_id=cid,
+                    root_dir=root,
+                )
+
+            cpath = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            cands = promote_candidate.load_candidates(cpath)
+            self.assertEqual(len(cands), 2)
+            fp_first = cands[0]["procedure_fingerprint"]
+            fp_second = cands[1]["procedure_fingerprint"]
+            self.assertNotEqual(fp_first, fp_second)
+
+            promote_candidate.promote(
+                ws,
+                cands,
+                [1],
+                cpath,
+                rule_overrides=["Prefer .venv/bin/python -m pytest over bare pytest."],
+                force=True,
+            )
+
+            state = env_memory.load_env_memory_state(ws)
+            sigs = state["signatures"]
+            rec_first = next(v for v in sigs.values() if v.get("procedure_fingerprint") == fp_first)
+            rec_second = next(v for v in sigs.values() if v.get("procedure_fingerprint") == fp_second)
+            self.assertTrue(rec_first["promoted"])
+            self.assertFalse(rec_second["promoted"])
+            self.assertEqual(rec_first.get("promoted_fingerprint"), fp_first)
+            self.assertFalse(rec_second.get("promoted_fingerprint"))
 
 
 if __name__ == "__main__":

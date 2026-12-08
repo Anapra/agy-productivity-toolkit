@@ -7,12 +7,14 @@ import json
 import os
 import sys
 import time
+from typing import Any
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from agy_toolkit import config  # noqa: E402
 from agy_toolkit.hook_telemetry import emit_hook_event, ms_since  # noqa: E402
 from agy_toolkit.miner_core import resolve_target_workspace, run_stop_mine_with_stats  # noqa: E402
 
@@ -135,7 +137,7 @@ def main():
         fully_idle = payload.get("fullyIdle")
         if fully_idle is not False:
             try:
-                from agy_toolkit.objective_guard import resolve_or_create_session_contract
+                from agy_toolkit.objective_guard import _safe_session_id, resolve_or_create_session_contract
                 from agy_toolkit.objective_supervisor import (
                     ObservationStore,
                     SupervisorState,
@@ -146,16 +148,23 @@ def main():
                 contract, contract_err, _ = resolve_or_create_session_contract(
                     payload,
                     stats["workspace"],
+                    private_dir=config.get_private_dir(),
                     create=True,
                 )
                 if contract and not contract_err:
                     obj_id = str(contract.get("objective_id", "default"))
                     sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
+                    safe_obj = _safe_session_id(obj_id) or "default"
+                    safe_sess = _safe_session_id(sess_id) or "default"
                     store = ObservationStore(stats["workspace"])
                     obs = store.load(objective_id=obj_id, session_id=sess_id)
                     tp_path = str(payload.get("transcriptPath", "") or "").strip()
-                    cp_path = str(store.auth_dir / f"tp_cp_{obj_id}_{sess_id}.json")
-                    trusted_evidence = extract_trusted_evidence_from_transcript(tp_path, checkpoint_path=cp_path)
+                    cp_path = str(store.auth_dir / f"tp_cp_{safe_obj}_{safe_sess}.json")
+                    trusted_evidence = extract_trusted_evidence_from_transcript(
+                        tp_path,
+                        checkpoint_path=cp_path,
+                        task_summary=str(contract.get("objective_summary") or ""),
+                    )
                     sup_decision = evaluate_objective_progress(
                         obs,
                         contract,
@@ -250,11 +259,56 @@ def _bound_evidence_list(evidence: list[dict]) -> list[dict]:
     return summaries + tail
 
 
+def _parse_iso_epoch(raw_ts: Any) -> float | None:
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        return float(raw_ts)
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        iso_s = raw_ts.strip()
+        if iso_s.endswith("Z"):
+            iso_s = iso_s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(iso_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _slice_steps_to_current_task(steps: list[dict], task_summary: str | None) -> list[dict]:
+    """When starting a task checkpoint at offset==0, drop transcript steps before the matching USER_INPUT."""
+    target = (task_summary or "").strip()
+    if not target or not steps:
+        return steps
+    from agy_toolkit.miner_core import unwrap_user_request
+
+    norm_target = unwrap_user_request(target)[:200].strip()
+    if not norm_target:
+        return steps
+
+    match_idx: int | None = None
+    for idx, step in enumerate(steps):
+        if step.get("type") not in ("USER_INPUT", "user"):
+            continue
+        raw_txt = str(step.get("content") or step.get("text") or "").strip()
+        if not raw_txt and isinstance(step.get("userInput"), dict):
+            raw_txt = str(step["userInput"].get("userResponse") or "").strip()
+        if not raw_txt:
+            continue
+        if unwrap_user_request(raw_txt)[:200].strip() == norm_target:
+            match_idx = idx
+    return steps[match_idx:] if match_idx is not None else steps
+
+
 def extract_trusted_evidence_from_transcript(
     tp_path: str,
     allowed_root: str | None = None,
     checkpoint_path: str | None = None,
     stats_out: dict | None = None,
+    task_summary: str | None = None,
 ) -> list[dict]:
     """Parse host-generated Antigravity transcript records incrementally into trusted supervisor evidence."""
     from agy_toolkit.miner_core import file_lock, validate_transcript_path
@@ -295,15 +349,18 @@ def extract_trusted_evidence_from_transcript(
         elif file_size == offset:
             return cached_evidence
 
+        used_tail_seek = False
+        is_initial_read = offset == 0 and not cached_evidence
         if offset == 0 and file_size > INITIAL_TAIL_BYTES:
             offset = file_size - INITIAL_TAIL_BYTES
+            used_tail_seek = True
 
         steps: list[dict] = []
         new_offset = offset
         try:
             with open(tp_real, "r", encoding="utf-8") as tfh:
                 tfh.seek(offset)
-                if offset > 0 and not cached_evidence:
+                if used_tail_seek:
                     # Discard partial line after 64 KB initial tail-seek
                     tfh.readline()
                 for tline in tfh:
@@ -322,6 +379,9 @@ def extract_trusted_evidence_from_transcript(
         except Exception:
             return cached_evidence
 
+        if is_initial_read and task_summary:
+            steps = _slice_steps_to_current_task(steps, task_summary)
+
         new_evidence: list[dict] = []
         for inv, res_step in _pair_invocations_with_results(steps):
             if inv.get("tool_name") != "run_command" or not inv.get("command"):
@@ -330,14 +390,20 @@ def extract_trusted_evidence_from_transcript(
             if not m_code:
                 continue
             code = int(m_code.group(1))
-            new_evidence.append({
+            ev_item: dict = {
                 "source": "host_transcript",
                 "trusted_host_verified": True,
                 "tool_name": "run_command",
                 "outcome": "succeeded" if code == 0 else "failed",
                 "command": str(inv["command"]),
                 "exit_code": code,
-            })
+            }
+            if res_step.get("step_index") is not None:
+                ev_item["step_index"] = res_step.get("step_index")
+            ev_ts = _parse_iso_epoch(res_step.get("created_at"))
+            if ev_ts is not None:
+                ev_item["ts"] = ev_ts
+            new_evidence.append(ev_item)
 
         combined = _bound_evidence_list(cached_evidence + new_evidence)
         if checkpoint_path:
