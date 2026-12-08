@@ -288,6 +288,82 @@ class TestObjectiveScopeGuard(unittest.TestCase):
             )
             self.assertNotEqual(out["decision"], "deny", f"Did not expect deny for: {cmd}")
 
+    def test_12b_shell_redirection_and_control_operators_regression(self):
+        """Regression tests for 2>/dev/null;, ;, &&, ||, quoted paths, stderr redirection, and genuine writes."""
+        self._write_contract({"objective_id": "test-12b", "permitted_targets": [str(self.allowed)], "on_ask": "ask"})
+        env_ov = {"AGY_OBJECTIVE_CONTRACT": str(self.contract_path)}
+        outside_err = self.outside / "err.log"
+        outside_quoted = self.outside / "dir;with spaces" / "out.txt"
+        outside_file = self.outside / "gen.txt"
+        outside_cp = self.outside / "copied.txt"
+
+        # 1. Exact reported false-positive regression + harmless stderr/control operator variants must NOT deny
+        for cmd in [
+            f"find {self.allowed} -name '*.py' 2>/dev/null; echo done",
+            "find . -maxdepth 2 2>/dev/null;echo ok",
+            "ls -la 2>/dev/null&&echo ok||echo fail",
+            "cmd 2>/dev/null|cat",
+            "cmd 1>/dev/null; cmd2 2>&1; echo ok",
+            f"grep '>' {outside_file}",
+            f"cat < {outside_file} 2>/dev/null; echo read_only",
+            "echo '2>/outside/nope; tee /outside/nope'",
+        ]:
+            res = evaluate_objective_scope(
+                {"name": "run_command", "args": {"CommandLine": cmd}},
+                str(self.allowed),
+                {"permitted_targets": [str(self.allowed)], "on_ask": "ask"},
+            )
+            self.assertIsNone(res, f"Expected no objective scope denial for: {cmd}")
+
+        # Runtime hook verification for the exact reported command
+        hook_ok = _run_hook(
+            {"cwd": str(self.allowed), "toolCall": {"name": "run_command", "args": {"CommandLine": "find . -name '*.py' 2>/dev/null; echo ok"}}},
+            env_ov,
+        )
+        self.assertNotEqual(hook_ok["decision"], "deny")
+
+        # 2. Genuine out-of-scope stderr/stdout/chained/quoted writes MUST still be denied
+        for bad_cmd in [
+            f"find . 2>{outside_err}; echo ok",
+            f"find . 2>>{outside_err}&&echo ok",
+            f"echo hi &>{outside_err}||echo fail",
+            f'echo hi > "{outside_quoted}"; echo done',
+            f"find . 2>/dev/null; touch {outside_file}",
+            f"echo ok && tee {outside_file} >/dev/null",
+            f"ls 2>/dev/null || cp src.txt {outside_cp}",
+            f"echo x>{outside_file};echo y",
+            f"echo x > {self.outside / 'a b.txt'}",
+            f"echo x > {str(self.outside)}/esc\\ file.txt; echo done",
+        ]:
+            res_bad = evaluate_objective_scope(
+                {"name": "run_command", "args": {"CommandLine": bad_cmd}},
+                str(self.allowed),
+                {"permitted_targets": [str(self.allowed)], "on_ask": "ask"},
+            )
+            self.assertIsNotNone(res_bad, f"Expected denial for out-of-scope write: {bad_cmd}")
+            self.assertEqual(res_bad["decision"], "deny", f"Expected deny for: {bad_cmd}")
+
+        # Runtime hook verification for genuine out-of-scope write after 2>/dev/null;
+        hook_bad = _run_hook(
+            {"cwd": str(self.allowed), "toolCall": {"name": "run_command", "args": {"CommandLine": f"find . 2>/dev/null; touch {outside_file}"}}},
+            env_ov,
+        )
+        self.assertEqual(hook_bad["decision"], "deny")
+
+        # 3. Unclosed quote fallback still detects redirection without trailing ';' false target
+        res_unclosed_ok = evaluate_objective_scope(
+            {"name": "run_command", "args": {"CommandLine": "echo 'unclosed 2>/dev/null; echo hi"}},
+            str(self.allowed),
+            {"permitted_targets": [str(self.allowed)], "on_ask": "ask"},
+        )
+        self.assertIsNone(res_unclosed_ok)
+        res_unclosed_bad = evaluate_objective_scope(
+            {"name": "run_command", "args": {"CommandLine": f"echo 'unclosed >{outside_file}; echo hi"}},
+            str(self.allowed),
+            {"permitted_targets": [str(self.allowed)], "on_ask": "ask"},
+        )
+        self.assertEqual(res_unclosed_bad["decision"], "deny")
+
     def test_13_control_plane_paths_protected_even_inside_permitted_targets(self):
         # Put contract inside self.allowed
         in_scope_contract = self.allowed / "contract.json"

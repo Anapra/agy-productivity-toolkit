@@ -2,7 +2,6 @@
 import json
 import os
 import re
-import shlex
 import time
 from typing import Any
 
@@ -325,16 +324,109 @@ def _extract_write_tool_paths(args: dict[str, Any]) -> list[str] | None:
     return None
 
 
+def _tokenize_shell_command(command: str) -> list[tuple[str, bool, bool]]:
+    """Tokenize a POSIX shell command into (text, is_op, was_quoted) tuples.
+
+    Properly separates unquoted control/redirection operators (e.g. ``;``, ``&&``,
+    ``||``, ``2>``, ``&>``) from adjacent words such as ``2>/dev/null;`` while
+    preserving quoted strings and backslash-escaped characters.
+    Raises ValueError on unclosed quotes or trailing backslash.
+    """
+    tokens: list[tuple[str, bool, bool]] = []
+    cur: list[str] = []
+    cur_quoted = False
+    has_token = False
+    n = len(command)
+    i = 0
+
+    def flush_word() -> None:
+        nonlocal cur, cur_quoted, has_token
+        if has_token or cur:
+            tokens.append(("".join(cur), False, cur_quoted))
+            cur = []
+            cur_quoted = False
+            has_token = False
+
+    while i < n:
+        ch = command[i]
+        if ch in " \t\r":
+            flush_word()
+            i += 1
+        elif ch == "\n":
+            flush_word()
+            tokens.append(("\n", True, False))
+            i += 1
+        elif ch == "'":
+            cur_quoted = True
+            has_token = True
+            i += 1
+            end = command.find("'", i)
+            if end == -1:
+                raise ValueError("No closing quotation")
+            cur.append(command[i:end])
+            i = end + 1
+        elif ch == '"':
+            cur_quoted = True
+            has_token = True
+            i += 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\" and i + 1 < n:
+                    nxt = command[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        cur.append(nxt)
+                        i += 2
+                        continue
+                cur.append(command[i])
+                i += 1
+            if i >= n:
+                raise ValueError("No closing quotation")
+            i += 1
+        elif ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("No escaped character")
+            nxt = command[i + 1]
+            if nxt != "\n":
+                cur.append(nxt)
+                cur_quoted = True
+                has_token = True
+            i += 2
+        elif ch in ("|", "&", ";", "(", ")", ">", "<"):
+            # Handle multi-char operators in longest-match order
+            op = ""
+            for cand in ("&>>", "&&", "||", "|&", "&>", ">>", ">&", "<<", "<>", "<&", ";", "|", "&", "(", ")", ">", "<"):
+                if command.startswith(cand, i):
+                    op = cand
+                    break
+            # Attach numeric fd prefix (e.g. 2>/dev/null, 1>>out, 2>&1) when adjacent & unquoted
+            is_redir_op = op in (">", ">>", ">&", "<", "<<", "<>", "<&")
+            if is_redir_op and has_token and not cur_quoted and "".join(cur).isdigit():
+                fd_op = "".join(cur) + op
+                cur = []
+                has_token = False
+                tokens.append((fd_op, True, False))
+            else:
+                flush_word()
+                tokens.append((op, True, False))
+            i += len(op)
+        else:
+            cur.append(ch)
+            has_token = True
+            i += 1
+
+    flush_word()
+    return tokens
+
+
 def _extract_command_write_targets(command: str) -> list[str]:
     targets: list[str] = []
     try:
-        lexer = shlex.shlex(command, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        tokens = list(lexer)
+        tokens = _tokenize_shell_command(command)
     except ValueError:
-        # Fallback for unclosed quotes: conservative regex
-        for m in re.finditer(r"(?:>>?)\s*(\S+)", command):
+        # Fallback for unclosed quotes: conservative regex bounded at shell operators
+        for m in re.finditer(r"(?:&?>>?)\s*(\"[^\"]*\"|'[^']*'|[^\s;|&()<>]+)", command):
             t = m.group(1).strip("\"'")
             if t and t != "/dev/null" and not t.startswith("&"):
                 targets.append(t)
@@ -343,20 +435,24 @@ def _extract_command_write_targets(command: str) -> list[str]:
     if not tokens:
         return targets
 
-    # Split into segments on |, &&, ||, ;
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in ("|", "&&", "||", ";"):
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
+    _CTRL_OPS = {"|", "|&", "&&", "||", ";", "&", "(", ")", "\n"}
+    _WRITE_REDIR_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|>&)$")
+    _INPUT_REDIR_RE = re.compile(r"^[0-9]*(?:<<?|<>|<&)$")
 
-    _REDIR_OPS = {">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>"}
+    # Split into command segments on unquoted control operators
+    segments: list[list[tuple[str, bool, bool]]] = []
+    cur_seg: list[tuple[str, bool, bool]] = []
+    for tok in tokens:
+        text, is_op, _quoted = tok
+        if is_op and text in _CTRL_OPS:
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+        else:
+            cur_seg.append(tok)
+    if cur_seg:
+        segments.append(cur_seg)
+
     _WRITE_CMDS_ALL = {"tee", "touch", "mkdir", "rm", "rmdir", "truncate"}
     _WRITE_CMDS_LAST = {"cp", "mv", "install", "ln"}
 
@@ -364,24 +460,23 @@ def _extract_command_write_targets(command: str) -> list[str]:
         clean_seg: list[str] = []
         i = 0
         while i < len(seg):
-            tok = seg[i]
-            if tok in _REDIR_OPS:
+            text, is_op, _quoted = seg[i]
+            if is_op and _WRITE_REDIR_RE.match(text):
                 if i + 1 < len(seg):
-                    t = seg[i + 1]
-                    if t != "/dev/null" and not t.startswith("&"):
-                        targets.append(t)
-                    i += 2
-                    continue
-            elif tok.startswith((">", ">>", "1>", "2>", "&>")) and not re.match(r"^[0-9&]*>&[0-9]+$", tok):
-                t = re.sub(r"^[0-9&]*>>?", "", tok)
-                if t and t != "/dev/null" and not t.startswith("&"):
-                    targets.append(t)
+                    nxt_text, nxt_is_op, _ = seg[i + 1]
+                    if not nxt_is_op:
+                        is_fd_dup = text.endswith(">&") and (nxt_text.isdigit() or nxt_text == "-")
+                        if nxt_text and nxt_text != "/dev/null" and not is_fd_dup:
+                            targets.append(nxt_text)
+                        i += 2
+                        continue
                 i += 1
                 continue
-            elif re.match(r"^[0-9&]*>&[0-9]+$", tok):
-                i += 1
+            if is_op and _INPUT_REDIR_RE.match(text):
+                # Consume input redirection operator and its filename/fd operand
+                i += 2 if (i + 1 < len(seg) and not seg[i + 1][1]) else 1
                 continue
-            clean_seg.append(tok)
+            clean_seg.append(text)
             i += 1
 
         while clean_seg and os.path.basename(clean_seg[0]) in ("sudo", "env", "command"):
