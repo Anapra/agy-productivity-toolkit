@@ -530,6 +530,13 @@ def ingest_runtime_evidence_for_stop(
         "verification_freshness": freshness,
         "contradiction_status": ctr_status,
         "capture_completeness": cs.get("capture_completeness", "unknown"),
+        "change_fingerprint": str(cs.get("fingerprint") or durable_obj.get("current_change_fingerprint") or ""),
+        "impl_fingerprint": str(cs.get("impl_fingerprint") or ""),
+        "source_event_ids": [
+            str(e.get("tool_call_id") or f"step:{e.get('step_index', 'na')}")
+            for e in (list(trusted_evidence) + list(dedup_ptu_obs))[-20:]
+            if isinstance(e, dict)
+        ],
         "missing_sources": list(cs.get("missing_sources") or []),
         "latest_agent_claim": latest_claim,
     }
@@ -663,16 +670,60 @@ def main():
                             pass
 
                     host_dec = "continue" if stop_out.get("decision") == "continue" else "stop"
-                    refreshed = ostore.get_objective(obj_id) or durable or {}
+                    refreshed = durable or {}
+                    eff_rev = int(sup_decision.objective_revision or refreshed.get("revision") or 1)
+                    eff_fp = str(ingest_summary.get("change_fingerprint") or refreshed.get("current_change_fingerprint") or "")
+                    worker_job_id = ""
+                    has_async_evidence = bool(
+                        ingest_summary.get("verifications_recorded")
+                        or ingest_summary.get("contradictions_recorded")
+                        or ingest_summary.get("ptu_count")
+                        or trusted_evidence
+                        or sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE)
+                    )
+                    if has_async_evidence:
+                        try:
+                            import subprocess
+                            from agy_toolkit.async_jobs import AsyncJobManager, JobStatus
+
+                            jm = AsyncJobManager(ostore)
+                            r_num = eff_rev
+                            fp_val = str(ingest_summary.get("impl_fingerprint") or eff_fp or "")
+                            wm = f"{len(trusted_evidence)}:{len(all_obs)}:r{r_num}"
+                            job = jm.enqueue_job(
+                                objective_id=obj_id,
+                                job_type="evidence_diagnostic",
+                                impl_fingerprint=fp_val,
+                                evidence_watermark=wm,
+                                source_event_ids=list(ingest_summary.get("source_event_ids") or []),
+                                idempotency_key=f"stop_diag:{obj_id}:r{r_num}:{fp_val}:{len(trusted_evidence)}:{len(all_obs)}",
+                            )
+                            worker_job_id = str(job.get("job_id") or "")
+                            if (
+                                job.get("status") == JobStatus.PENDING.value
+                                and os.environ.get("AGY_STOP_SYNC_ADVISORY") != "1"
+                                and os.environ.get("AGY_DISABLE_ASYNC_WORKER") != "1"
+                            ):
+                                subprocess.Popen(
+                                    [sys.executable, "-m", "agy_toolkit.async_jobs", "--workspace", stats["workspace"], "--objective-id", obj_id],
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    start_new_session=True,
+                                    close_fds=True,
+                                )
+                        except Exception:
+                            pass
+
                     sup_telemetry.update({
                         "objective_id": safe_obj,
-                        "objective_revision": int(refreshed.get("revision", sup_decision.objective_revision or 1)),
+                        "objective_revision": eff_rev,
                         "contract_available": True,
                         "criteria_readiness": str(refreshed.get("criteria_readiness") or contract.get("criteria_readiness") or "READY"),
                         "criteria_summary": sup_decision.criteria_summary,
                         "evidence_count": len(trusted_evidence) + len(all_obs),
                         "ptu_records_loaded": int(ingest_summary.get("ptu_count", 0)),
-                        "change_fingerprint": str(refreshed.get("current_change_fingerprint") or ""),
+                        "change_fingerprint": eff_fp,
                         "capture_completeness": str(refreshed.get("capture_completeness") or ingest_summary.get("capture_completeness") or "unknown"),
                         "verification_freshness": str(ingest_summary.get("verification_freshness") or "none"),
                         "contradiction_status": str(ingest_summary.get("contradiction_status") or "none"),
@@ -685,6 +736,7 @@ def main():
                         "redirect_count": int(sup_decision.redirect_count),
                         "decision": host_dec,
                         "host_response_decision": host_dec,
+                        "worker_job_id": worker_job_id,
                         "escalation_reason": (
                             str(sup_decision.reason or "")[:160]
                             if sup_decision.state == SupervisorState.ESCALATE

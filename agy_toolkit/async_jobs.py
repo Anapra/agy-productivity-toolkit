@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 import uuid
 from enum import Enum
-from typing import Any
+from typing import Any, Callable
 
 from agy_toolkit.outcome_store import CriterionState, OutcomeStore, OutcomeStoreError
 
@@ -131,6 +133,45 @@ class AsyncJobManager:
         with self.store._tx(write=False) as conn:
             row = conn.execute("SELECT * FROM async_jobs WHERE job_id = ?", (job_id,)).fetchone()
             return self._row_to_job(row) if row else None
+
+    def list_jobs(
+        self,
+        *,
+        objective_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if objective_id:
+            clauses.append("objective_id = ?")
+            params.append(objective_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM async_jobs {where} ORDER BY created_at ASC, rowid ASC LIMIT ?"
+        params.append(int(limit))
+        with self.store._tx(write=False) as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def fail_job(self, job_id: str, *, lease_owner: str, error_msg: str) -> dict[str, Any]:
+        """Mark a leased job FAILED safely without mutating objective completion state."""
+        now = time.time()
+        with self.store._tx(write=True) as conn:
+            jrow = conn.execute("SELECT * FROM async_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not jrow:
+                raise OutcomeStoreError(f"Unknown job_id: {job_id}")
+            if jrow["status"] in (JobStatus.APPLIED.value, JobStatus.STALE_RESULT.value):
+                return self._row_to_job(jrow)
+            if jrow["lease_owner"] not in ("", lease_owner) and jrow["lease_expires_at"] is not None and float(jrow["lease_expires_at"]) >= now:
+                raise OutcomeStoreError(f"Job {job_id} is leased by another worker")
+            conn.execute(
+                "UPDATE async_jobs SET status = ?, diagnostic_result_json = ?, updated_at = ? WHERE job_id = ?",
+                (JobStatus.FAILED.value, json.dumps({"error": str(error_msg)[:240]}), now, job_id),
+            )
+            return self._row_to_job(conn.execute("SELECT * FROM async_jobs WHERE job_id = ?", (job_id,)).fetchone())
 
     def complete_job_conditional(
         self,
@@ -264,3 +305,147 @@ class AsyncJobManager:
             "created_at": float(r["created_at"]),
             "updated_at": float(r["updated_at"]),
         }
+
+
+def _compute_live_impl_fingerprint(workspace_dir: str, obj: dict[str, Any] | None) -> str | None:
+    """Compute live scoped implementation fingerprint without full non-git repo walk."""
+    if not obj:
+        return None
+    from agy_toolkit.evidence_ledger import compute_change_set
+
+    watched: list[str] = []
+    for c in obj.get("criteria") or []:
+        spec = c.get("spec") if isinstance(c.get("spec"), dict) else {}
+        for wp in spec.get("watched_paths") or []:
+            if isinstance(wp, str) and wp.strip():
+                watched.append(wp.strip())
+    is_git_ws = os.path.exists(os.path.join(os.path.realpath(workspace_dir), ".git"))
+    if watched:
+        cs = compute_change_set(workspace_dir, watched_paths=sorted(set(watched)), require_write_observation=False)
+        return str(cs.get("impl_fingerprint") or "")
+    if is_git_ws:
+        cs = compute_change_set(workspace_dir, watched_paths=None, require_write_observation=False)
+        return str(cs.get("impl_fingerprint") or "")
+    return str(obj.get("current_change_fingerprint") or "")
+
+
+def process_pending_jobs(
+    workspace_dir: str,
+    *,
+    objective_id: str | None = None,
+    lease_owner: str | None = None,
+    lease_ttl_seconds: float = 60.0,
+    max_jobs: int = 5,
+    auth_state_dir: str | None = None,
+    analyzer: Callable[[dict[str, Any], dict[str, Any] | None], dict[str, Any]] | None = None,
+    reevaluate: bool = True,
+) -> list[dict[str, Any]]:
+    """Lease pending/expired jobs, analyze bounded state, persist conditionally, and re-evaluate safely."""
+    from agy_toolkit.evidence_ledger import EvidenceLedger
+    from agy_toolkit.objective_supervisor import evaluate_outcome
+
+    worker_id = lease_owner or f"worker_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+    ostore = OutcomeStore(workspace_dir, auth_state_dir=auth_state_dir)
+    jm = AsyncJobManager(ostore)
+    ledger = EvidenceLedger(ostore)
+    results: list[dict[str, Any]] = []
+
+    for _ in range(max(1, int(max_jobs))):
+        job = jm.lease_next_job(
+            lease_owner=worker_id,
+            lease_ttl_seconds=lease_ttl_seconds,
+            objective_id=objective_id,
+        )
+        if not job:
+            break
+        jid = str(job["job_id"])
+        oid = str(job["objective_id"])
+        try:
+            live_obj = ostore.get_objective(oid)
+            if analyzer is not None:
+                analysis = dict(analyzer(job, live_obj) or {})
+            else:
+                verifs = ledger.list_verifications(oid)
+                valid_cnt = sum(1 for v in verifs if v.get("evidence_status") == "VALID")
+                stale_cnt = sum(1 for v in verifs if v.get("evidence_status") == "STALE")
+                disputed_cnt = sum(1 for v in verifs if v.get("evidence_status") == "DISPUTED")
+                analysis = {
+                    "diagnostic_result": {
+                        "worker": worker_id,
+                        "job_type": job["job_type"],
+                        "analyzed_revision": job["objective_revision"],
+                        "valid_verifs": valid_cnt,
+                        "stale_verifs": stale_cnt,
+                        "disputed_verifs": disputed_cnt,
+                    },
+                    "evidence_contributions": [
+                        {
+                            "kind": "bounded_ledger_diagnostic",
+                            "objective_id": oid,
+                            "analyzed_revision": job["objective_revision"],
+                            "valid_verifs": valid_cnt,
+                            "stale_verifs": stale_cnt,
+                            "disputed_verifs": disputed_cnt,
+                        }
+                    ],
+                }
+
+            diag = dict(analysis.get("diagnostic_result") or {"summary": "diagnostic_complete"})
+            contribs = list(analysis.get("evidence_contributions") or [])
+            # Re-fetch current objective and live fingerprint right before conditional commit
+            latest_obj = ostore.get_objective(oid)
+            live_fp = analysis.get("current_impl_fingerprint")
+            if live_fp is None:
+                live_fp = _compute_live_impl_fingerprint(workspace_dir, latest_obj)
+
+            done_job = jm.complete_job_conditional(
+                jid,
+                lease_owner=worker_id,
+                diagnostic_result=diag,
+                current_impl_fingerprint=live_fp,
+                evidence_contributions=contribs,
+            )
+            if done_job.get("status") == JobStatus.APPLIED.value and reevaluate and latest_obj is not None:
+                sup_dec = evaluate_outcome(
+                    objective_id=oid,
+                    workspace=workspace_dir,
+                    session_id=str(latest_obj.get("active_session_id") or ""),
+                    outcome_store=ostore,
+                    fully_idle=True,
+                    is_background_worker=True,
+                )
+                done_job = dict(done_job)
+                done_job["reevaluation_decision"] = (
+                    sup_dec.internal_decision.value if sup_dec.internal_decision else sup_dec.state.value
+                )
+            results.append(done_job)
+        except Exception as exc:
+            try:
+                failed = jm.fail_job(jid, lease_owner=worker_id, error_msg=f"{type(exc).__name__}: {exc}")
+                results.append(failed)
+            except Exception:
+                results.append({"job_id": jid, "objective_id": oid, "status": "ERROR", "error": str(exc)[:200]})
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Process bounded AGY Outcome Supervisor async jobs.")
+    parser.add_argument("--workspace", required=True)
+    parser.add_argument("--objective-id", default=None)
+    parser.add_argument("--max-jobs", type=int, default=5)
+    parser.add_argument("--lease-ttl", type=float, default=60.0)
+    args = parser.parse_args(argv)
+    res = process_pending_jobs(
+        args.workspace,
+        objective_id=args.objective_id,
+        lease_ttl_seconds=args.lease_ttl,
+        max_jobs=args.max_jobs,
+    )
+    print(json.dumps({"processed": len(res), "jobs": [{"job_id": j.get("job_id"), "status": j.get("status")} for j in res]}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

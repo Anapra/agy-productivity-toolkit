@@ -515,6 +515,7 @@ def evaluate_outcome(
     env_findings: list[dict[str, Any]] | None = None,
     fully_idle: bool = True,
     continuation_active: bool = False,
+    is_background_worker: bool = False,
 ) -> SupervisorDecision:
     """Single deterministic Outcome Supervisor evaluation over durable store, ledger, and contradiction memory."""
     from agy_toolkit.contradiction_memory import ContradictionMemory
@@ -569,6 +570,28 @@ def evaluate_outcome(
         guidance = ""
         if intervention is not None and internal in (InternalDecision.REDIRECT_VERIFICATION, InternalDecision.REDIRECT_CORRECTION):
             guidance = _format_intervention_reason(intervention, redirect_count, last_guidance)
+        if is_background_worker:
+            eff_internal = InternalDecision.BLOCK_UNVERIFIED if internal == InternalDecision.ALLOW_COMPLETION else internal
+            eff_state = SupervisorState.CONTINUE if state in (SupervisorState.COMPLETED, SupervisorState.REDIRECT) else state
+            eff_reason = (
+                "Background worker evidence validated; awaiting Outcome Supervisor Stop confirmation."
+                if internal == InternalDecision.ALLOW_COMPLETION
+                else reason
+            )
+            return SupervisorDecision(
+                state=eff_state,
+                reason=eff_reason,
+                guidance="",
+                redirect_count=redirect_count,
+                internal_decision=eff_internal,
+                command_success=cmd_success,
+                objective_progress=obj_progress,
+                verification_adequacy=adequate,
+                intervention=intervention,
+                host_response={},
+                objective_revision=rev,
+                criteria_summary=crit_summary,
+            )
         dec = SupervisorDecision(
             state=state,
             reason=reason,
