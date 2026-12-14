@@ -43,6 +43,9 @@ ALLOWED_HOOK_KEYS: dict[str, frozenset[str]] = {
         "decision",
         "rule_id",
     }),
+    "PostToolUse": frozenset({
+        "tool_name",
+    }),
     "SessionStart": frozenset({
         "miner_ms",
         "miner_timed_out",

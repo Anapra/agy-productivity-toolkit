@@ -383,13 +383,34 @@ def extract_trusted_evidence_from_transcript(
             steps = _slice_steps_to_current_task(steps, task_summary)
 
         new_evidence: list[dict] = []
+        _WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
         for inv, res_step in _pair_invocations_with_results(steps):
-            if inv.get("tool_name") != "run_command" or not inv.get("command"):
+            tname = str(inv.get("tool_name") or "")
+            content_str = str(res_step.get("content") or "")
+            if tname in _WRITE_TOOLS and inv.get("path"):
+                step_status = str(res_step.get("status") or "").upper()
+                ev_w: dict = {
+                    "source": "host_transcript",
+                    "trusted_host_verified": True,
+                    "tool_name": tname,
+                    "target_path": str(inv["path"]),
+                    "outcome": "failed" if step_status == "ERROR" or res_step.get("error") else "succeeded",
+                }
+                if res_step.get("step_index") is not None:
+                    ev_w["step_index"] = res_step.get("step_index")
+                ev_ts = _parse_iso_epoch(res_step.get("created_at"))
+                if ev_ts is not None:
+                    ev_w["ts"] = ev_ts
+                new_evidence.append(ev_w)
                 continue
-            m_code = _EXIT_CODE_RE.search(str(res_step.get("content") or ""))
+            if tname != "run_command" or not inv.get("command"):
+                continue
+            m_code = _EXIT_CODE_RE.search(content_str)
             if not m_code:
                 continue
             code = int(m_code.group(1))
+            from agy_toolkit.miner_core import _excerpt
+
             ev_item: dict = {
                 "source": "host_transcript",
                 "trusted_host_verified": True,
@@ -397,6 +418,7 @@ def extract_trusted_evidence_from_transcript(
                 "outcome": "succeeded" if code == 0 else "failed",
                 "command": str(inv["command"]),
                 "exit_code": code,
+                "output_excerpt": _excerpt(content_str, max_len=400),
             }
             if res_step.get("step_index") is not None:
                 ev_item["step_index"] = res_step.get("step_index")
