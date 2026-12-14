@@ -387,6 +387,18 @@ def build_briefing_with_telemetry(ws):
             "(review with agy-promote --list)."
         )
 
+    try:
+        from agy_toolkit.env_platform_intel import PlatformIncidentRegistry
+
+        advisories = PlatformIncidentRegistry().get_applicable_incidents()
+        for adv in advisories[:2]:
+            lines.append(
+                f"• Platform Advisory [{adv.get('evidence_quality')}] ({adv.get('product')}): "
+                f"{sanitize_for_prompt(adv.get('summary', ''), max_len=180)}"
+            )
+    except Exception:
+        pass
+
     lines.append("[Session initialized with automated state injection. You do not need to ask for a memory refresh.]")
 
     timed_out = bool(miner_timed_out or git_timed_out or personal_timed_out)
