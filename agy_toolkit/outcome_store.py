@@ -87,6 +87,7 @@ LEGAL_OBJECTIVE_TRANSITIONS: dict[ObjectiveLifecycle, frozenset[ObjectiveLifecyc
         ObjectiveLifecycle.NEEDS_CRITERIA,
         ObjectiveLifecycle.VERIFYING,
         ObjectiveLifecycle.NEEDS_WORK,
+        ObjectiveLifecycle.COMPLETED,
         ObjectiveLifecycle.SUPERSEDED,
         ObjectiveLifecycle.ABANDONED,
     }),
@@ -317,6 +318,9 @@ def _json_loads_safe(raw: str | None, default: Any) -> Any:
         return default
 
 
+_INITIALIZED_DB_PATHS: set[str] = set()
+
+
 class OutcomeStore:
     """Durable ACID SQLite-backed Outcome Supervisor store under `<auth_dir>/outcome_supervisor.db`."""
 
@@ -330,7 +334,10 @@ class OutcomeStore:
         self.db_path = self.auth_dir / "outcome_supervisor.db"
         self.lock_path = self.auth_dir / "outcome_supervisor.db.lock"
         self.legacy_state_dir = Path(self.workspace) / ".agy" / "supervisor"
-        self._init_db()
+        db_key = str(self.db_path)
+        if db_key not in _INITIALIZED_DB_PATHS or not self.db_path.is_file():
+            self._init_db()
+            _INITIALIZED_DB_PATHS.add(db_key)
 
     def _ensure_dirs(self) -> None:
         self.auth_dir.mkdir(parents=True, exist_ok=True)

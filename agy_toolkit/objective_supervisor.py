@@ -20,12 +20,28 @@ class SupervisorState(str, Enum):
     COMPLETED = "Completed"
 
 
+class InternalDecision(str, Enum):
+    ALLOW_COMPLETION = "ALLOW_COMPLETION"
+    REDIRECT_VERIFICATION = "REDIRECT_VERIFICATION"
+    REDIRECT_CORRECTION = "REDIRECT_CORRECTION"
+    BLOCK_UNVERIFIED = "BLOCK_UNVERIFIED"
+    ESCALATE_USER = "ESCALATE_USER"
+
+
 @dataclass
 class SupervisorDecision:
     state: SupervisorState
     reason: str
     guidance: str = ""
     redirect_count: int = 0
+    internal_decision: InternalDecision | None = None
+    command_success: bool | None = None
+    objective_progress: bool = False
+    verification_adequacy: bool = False
+    intervention: dict[str, Any] | None = None
+    host_response: dict[str, Any] | None = None
+    objective_revision: int | None = None
+    criteria_summary: str = ""
 
 
 class CorruptRedirectStateError(Exception):
@@ -310,6 +326,38 @@ def _merge_observations(
     return [item for _, _, _, item in merged]
 
 
+_UNRELATED_INSPECTION_CMD_RE = re.compile(
+    r"^\s*(?:ls|pwd|echo|cat|head|tail|grep|rg|which|find|stat|wc|date|whoami|git\s+(?:status|log|diff|branch|show|rev-parse))\b",
+    re.I,
+)
+_COMPLETION_CLAIM_RE = re.compile(
+    r"(?i)\b(?:all\s+(?:tests|checks)\s+pass(?:ed)?|everything\s+is\s+(?:fixed|verified|working|complete)|"
+    r"issue\s+is\s+(?:resolved|fixed)|bug\s+is\s+fixed|completed\s+successfully|ready\s+to\s+merge)\b"
+)
+
+
+def _is_unrelated_inspection_command(obs: dict[str, Any]) -> bool:
+    cmd = str(obs.get("command") or "").strip()
+    if not cmd:
+        return False
+    return bool(_UNRELATED_INSPECTION_CMD_RE.match(cmd))
+
+
+def _format_intervention_reason(intervention: dict[str, Any], redirect_count: int, last_guidance: str) -> str:
+    code = str(intervention.get("code") or "EVIDENCE_REQUIRED")
+    crit = str(intervention.get("criterion_id") or "objective")
+    reason = str(intervention.get("reason") or "")
+    action = str(intervention.get("required_next_action") or "")
+    expected = str(intervention.get("expected_evidence") or "")
+    msg = (
+        f"[Outcome Supervisor #{redirect_count + 1} | {code} | {crit}] "
+        f"{reason} Next action: {action} Expected evidence: {expected}"
+    ).strip()
+    if msg == last_guidance:
+        msg = f"{msg} (attempt {redirect_count + 1})"
+    return msg
+
+
 def evaluate_objective_progress(
     observations: list[dict[str, Any]],
     contract: dict[str, Any] | None,
@@ -319,29 +367,46 @@ def evaluate_objective_progress(
     store: ObservationStore | None = None,
     trusted_evidence: list[dict[str, Any]] | None = None,
 ) -> SupervisorDecision:
-    """Evaluate objective progress from incremental observations."""
+    """Evaluate objective progress from incremental observations with issue-scoped failure tracking."""
     if contract is None:
         return SupervisorDecision(
             state=SupervisorState.PAUSE,
             reason="No active objective contract; pausing for clarification.",
+            internal_decision=InternalDecision.BLOCK_UNVERIFIED,
         )
 
     expires_at = contract.get("expires_at")
     if expires_at is not None:
         if isinstance(expires_at, bool):
-            return SupervisorDecision(state=SupervisorState.PAUSE, reason="Invalid contract expires_at")
+            return SupervisorDecision(
+                state=SupervisorState.PAUSE,
+                reason="Invalid contract expires_at",
+                internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+            )
         try:
             if time.time() > float(expires_at):
-                return SupervisorDecision(state=SupervisorState.PAUSE, reason="Objective contract expired")
+                return SupervisorDecision(
+                    state=SupervisorState.PAUSE,
+                    reason="Objective contract expired",
+                    internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+                )
         except (TypeError, ValueError):
-            return SupervisorDecision(state=SupervisorState.PAUSE, reason="Invalid contract expires_at")
+            return SupervisorDecision(
+                state=SupervisorState.PAUSE,
+                reason="Invalid contract expires_at",
+                internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+            )
 
     objective_id = str(contract.get("objective_id", "default"))
     max_redirects = int(contract.get("max_redirects", 2))
     try:
         rstate = store.get_redirect_state(objective_id, session_id) if store else {"redirect_count": 0, "last_guidance": ""}
     except CorruptRedirectStateError as exc:
-        return SupervisorDecision(state=SupervisorState.PAUSE, reason=f"Corrupt authoritative redirect state: {exc}")
+        return SupervisorDecision(
+            state=SupervisorState.PAUSE,
+            reason=f"Corrupt authoritative redirect state: {exc}",
+            internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+        )
     redirect_count = int(rstate.get("redirect_count", 0))
     last_guidance = str(rstate.get("last_guidance", ""))
 
@@ -351,6 +416,7 @@ def evaluate_objective_progress(
             state=SupervisorState.CONTINUE,
             reason="No new observations yet; awaiting verifiable progress.",
             redirect_count=redirect_count,
+            internal_decision=InternalDecision.BLOCK_UNVERIFIED,
         )
 
     # Check explicit deterministic success criteria first (terminal)
@@ -359,21 +425,27 @@ def evaluate_objective_progress(
             state=SupervisorState.COMPLETED,
             reason="Approved objective success criteria satisfied.",
             redirect_count=redirect_count,
+            internal_decision=InternalDecision.ALLOW_COMPLETION,
+            command_success=True,
+            objective_progress=True,
+            verification_adequacy=True,
         )
 
-    # Transition policy:
-    # - 'running' indicates active work: wait (CONTINUE) without erasing prior failures.
-    # - 'incomplete' / 'unknown' are neutral: they do not resolve prior failures.
-    # - 'recovered' / 'succeeded' resolve trailing failures.
-    latest_outcome = str(eval_obs[-1].get("outcome", "unknown"))
+    latest_obs = eval_obs[-1]
+    latest_outcome = str(latest_obs.get("outcome", "unknown"))
+    cmd_ok = latest_outcome in ("succeeded", "recovered") if latest_outcome != "unknown" else None
     if latest_outcome == "running":
         return SupervisorDecision(
             state=SupervisorState.CONTINUE,
             reason="Active operation running; preserving failure history until terminal outcome.",
             redirect_count=redirect_count,
+            internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+            command_success=None,
         )
 
-    # Count trailing unrecovered failures or scope denials
+    # Issue-scoped failure tracking:
+    # - Unrelated successful inspection commands (e.g. `ls`, `git status`) do NOT clear prior failures.
+    # - Explicit `recovered` or relevant non-inspection success resolves trailing failures.
     trailing_failures = 0
     trailing_denies = 0
     for o in reversed(eval_obs):
@@ -382,10 +454,13 @@ def evaluate_objective_progress(
             trailing_failures += 1
         elif outcome == "denied":
             trailing_denies += 1
-        elif outcome in ("recovered", "succeeded"):
+        elif outcome == "recovered":
+            break
+        elif outcome == "succeeded":
+            if _is_unrelated_inspection_command(o):
+                continue
             break
         else:
-            # unknown / incomplete are neutral, not progress
             continue
 
     if trailing_failures >= 2 or trailing_denies >= 2:
@@ -399,6 +474,10 @@ def evaluate_objective_progress(
                 state=SupervisorState.ESCALATE,
                 reason=f"{reason}; max_redirects ({max_redirects}) reached.",
                 redirect_count=redirect_count,
+                internal_decision=InternalDecision.ESCALATE_USER,
+                command_success=cmd_ok,
+                objective_progress=False,
+                verification_adequacy=False,
             )
         guidance = _build_guidance(redirect_count, reason, last_guidance)
         new_count = store.record_redirect(objective_id, session_id, guidance) if store else redirect_count + 1
@@ -407,20 +486,353 @@ def evaluate_objective_progress(
             reason=reason,
             guidance=guidance,
             redirect_count=new_count,
+            internal_decision=InternalDecision.REDIRECT_CORRECTION,
+            command_success=cmd_ok,
+            objective_progress=False,
+            verification_adequacy=False,
         )
 
     return SupervisorDecision(
         state=SupervisorState.CONTINUE,
         reason="Objective in progress.",
         redirect_count=redirect_count,
+        internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+        command_success=cmd_ok,
+        objective_progress=not _is_unrelated_inspection_command(latest_obs) and latest_outcome in ("succeeded", "recovered"),
+        verification_adequacy=False,
     )
 
 
-def to_stop_hook_response(decision: SupervisorDecision) -> dict[str, Any]:
-    """Translate internal SupervisorDecision into AGY Stop-hook JSON."""
-    if decision.state == SupervisorState.REDIRECT:
+def evaluate_outcome(
+    *,
+    objective_id: str,
+    workspace: str,
+    session_id: str,
+    outcome_store: Any = None,
+    observations: list[dict[str, Any]] | None = None,
+    trusted_evidence: list[dict[str, Any]] | None = None,
+    agent_claim_text: str = "",
+    env_findings: list[dict[str, Any]] | None = None,
+    fully_idle: bool = True,
+    continuation_active: bool = False,
+) -> SupervisorDecision:
+    """Single deterministic Outcome Supervisor evaluation over durable store, ledger, and contradiction memory."""
+    from agy_toolkit.contradiction_memory import ContradictionMemory
+    from agy_toolkit.criteria_policy import CriteriaReadiness
+    from agy_toolkit.evidence_ledger import EvidenceLedger, EvidenceStatus
+    from agy_toolkit.outcome_store import CriterionState, ObjectiveLifecycle, OutcomeStore, OutcomeStoreError
+
+    try:
+        ostore = outcome_store or OutcomeStore(workspace)
+        obj = ostore.get_objective(objective_id)
+    except Exception as exc:
+        return SupervisorDecision(
+            state=SupervisorState.PAUSE,
+            reason=f"Persistence unavailable ({type(exc).__name__}); failing closed.",
+            internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+        )
+
+    if obj is None:
+        return SupervisorDecision(
+            state=SupervisorState.PAUSE,
+            reason=f"Objective {objective_id} not found.",
+            internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+        )
+
+    rev = int(obj["revision"])
+    max_redirects = int(obj.get("max_redirects", 2))
+    redirect_count = int(obj.get("redirect_count", 0))
+    last_guidance = str(obj.get("last_guidance") or "")
+    criteria = obj.get("criteria") or []
+    crit_counts = {}
+    for c in criteria:
+        st = str(c.get("state") or "PENDING").lower()
+        crit_counts[st] = crit_counts.get(st, 0) + 1
+    crit_summary = ",".join(f"{k}={v}" for k, v in sorted(crit_counts.items())) or "none"
+
+    ev_list = list(trusted_evidence or []) + list(observations or [])
+    last_ev = ev_list[-1] if ev_list else {}
+    last_out = str(last_ev.get("outcome") or "unknown")
+    cmd_success = (last_out in ("succeeded", "recovered")) if last_ev else None
+    obj_progress = bool(last_ev and last_out in ("succeeded", "recovered") and not _is_unrelated_inspection_command(last_ev))
+
+    def _finalize(
+        *,
+        state: SupervisorState,
+        internal: InternalDecision,
+        reason: str,
+        adequate: bool,
+        intervention: dict[str, Any] | None = None,
+        increment_redirect: bool = False,
+        target_lifecycle: ObjectiveLifecycle | None = None,
+    ) -> SupervisorDecision:
+        guidance = ""
+        if intervention is not None and internal in (InternalDecision.REDIRECT_VERIFICATION, InternalDecision.REDIRECT_CORRECTION):
+            guidance = _format_intervention_reason(intervention, redirect_count, last_guidance)
+        dec = SupervisorDecision(
+            state=state,
+            reason=reason,
+            guidance=guidance,
+            redirect_count=redirect_count + (1 if increment_redirect else 0),
+            internal_decision=internal,
+            command_success=cmd_success,
+            objective_progress=obj_progress,
+            verification_adequacy=adequate,
+            intervention=intervention,
+            objective_revision=rev,
+            criteria_summary=crit_summary,
+        )
+        host_resp = to_stop_hook_response(dec, continuation_active=continuation_active)
+        dec.host_response = host_resp
+        try:
+            if target_lifecycle is not None and obj["lifecycle_state"] != target_lifecycle.value:
+                ostore.transition_objective(
+                    objective_id,
+                    target_lifecycle,
+                    expected_revision=rev,
+                    reason=reason,
+                    session_id=session_id,
+                )
+            ostore.record_redirect_decision(
+                objective_id,
+                decision=internal.value,
+                guidance=guidance,
+                host_response=host_resp,
+                increment_redirect=increment_redirect,
+                session_id=session_id,
+            )
+        except Exception as exc:
+            # Never fabricate completion on persistence failure
+            if internal == InternalDecision.ALLOW_COMPLETION:
+                return SupervisorDecision(
+                    state=SupervisorState.PAUSE,
+                    reason=f"Persistence failure preventing completion certification: {exc}",
+                    internal_decision=InternalDecision.BLOCK_UNVERIFIED,
+                    command_success=cmd_success,
+                    objective_progress=obj_progress,
+                    verification_adequacy=False,
+                    host_response={},
+                    objective_revision=rev,
+                    criteria_summary=crit_summary,
+                )
+        return dec
+
+    # 1. Background host work still active -> do not evaluate completion
+    if fully_idle is False:
+        return _finalize(
+            state=SupervisorState.CONTINUE,
+            internal=InternalDecision.BLOCK_UNVERIFIED,
+            reason="Host background tasks still active (fullyIdle=false); deferring completion evaluation.",
+            adequate=False,
+        )
+
+    # 2. Readiness gate (empty criteria / NEEDS_CRITERIA / VERIFICATION_PLAN_MISSING / AUTHORIZATION_REQUIRED)
+    readiness = str(obj.get("criteria_readiness") or CriteriaReadiness.NEEDS_CRITERIA.value)
+    mandatory_criteria = [c for c in criteria if c.get("mandatory", True)]
+    if readiness != CriteriaReadiness.READY.value or not mandatory_criteria:
+        target_lc = (
+            ObjectiveLifecycle.BLOCKED
+            if readiness == CriteriaReadiness.AUTHORIZATION_REQUIRED.value
+            else ObjectiveLifecycle.NEEDS_CRITERIA
+        )
+        return _finalize(
+            state=SupervisorState.PAUSE,
+            internal=InternalDecision.BLOCK_UNVERIFIED,
+            reason=f"Objective cannot complete: criteria_readiness={readiness}",
+            adequate=False,
+            intervention={
+                "code": readiness if readiness != CriteriaReadiness.READY.value else "NEEDS_CRITERIA",
+                "objective_id": objective_id,
+                "criterion_id": "objective",
+                "inadequate_or_missing_evidence": "acceptance_criteria",
+                "reason": f"Criteria readiness is {readiness}.",
+                "required_next_action": "Establish concrete acceptance criteria and verification plan.",
+                "expected_evidence": "Ready criteria with valid verification plan.",
+            },
+            target_lifecycle=target_lc,
+        )
+
+    # 3. Environmental / platform blockers (distinguish from implementation defects)
+    blocking_env = [e for e in (env_findings or []) if e.get("blocking") is True]
+    if blocking_env:
+        env_top = blocking_env[0]
+        return _finalize(
+            state=SupervisorState.ESCALATE,
+            internal=InternalDecision.ESCALATE_USER,
+            reason=f"Blocked by environmental/platform limitation: {env_top.get('env_class', 'environment')} ({env_top.get('detail', '')})",
+            adequate=False,
+            intervention={
+                "code": "ENVIRONMENT_BLOCKED",
+                "objective_id": objective_id,
+                "criterion_id": "environment",
+                "inadequate_or_missing_evidence": str(env_top.get("env_class") or "environment"),
+                "reason": str(env_top.get("detail") or "Environmental dependency blocked"),
+                "required_next_action": str(env_top.get("remediation") or "Resolve environmental dependency or permissions."),
+                "expected_evidence": "Clean execution after environmental limitation is resolved.",
+            },
+            target_lifecycle=ObjectiveLifecycle.BLOCKED,
+        )
+
+    ledger = EvidenceLedger(ostore)
+    cm = ContradictionMemory(ostore)
+    open_contradictions = cm.list_contradictions(objective_id, unresolved_only=True)
+    verifs = ledger.list_verifications(objective_id)
+    discredited = cm.list_discredited_methods(objective_id)
+
+    def _redirect_or_escalate(
+        *,
+        internal: InternalDecision,
+        intervention: dict[str, Any],
+        reason: str,
+    ) -> SupervisorDecision:
+        if continuation_active or redirect_count >= max_redirects:
+            return _finalize(
+                state=SupervisorState.ESCALATE,
+                internal=InternalDecision.ESCALATE_USER,
+                reason=f"{reason} (redirect limit/continuation guard reached: {redirect_count}/{max_redirects})",
+                adequate=False,
+                intervention=intervention,
+                target_lifecycle=ObjectiveLifecycle.BLOCKED if redirect_count >= max_redirects else ObjectiveLifecycle.NEEDS_WORK,
+            )
+        return _finalize(
+            state=SupervisorState.REDIRECT,
+            internal=internal,
+            reason=reason,
+            adequate=False,
+            intervention=intervention,
+            increment_redirect=True,
+            target_lifecycle=ObjectiveLifecycle.NEEDS_WORK,
+        )
+
+    # 4. Incomplete write/change capture
+    if str(obj.get("capture_completeness") or "") == "incomplete":
+        return _redirect_or_escalate(
+            internal=InternalDecision.REDIRECT_VERIFICATION,
+            reason="Change capture is incomplete; cannot certify verification against current workspace changes.",
+            intervention={
+                "code": "INCOMPLETE_CAPTURE",
+                "objective_id": objective_id,
+                "criterion_id": "capture",
+                "inadequate_or_missing_evidence": "native_write_or_diff_capture",
+                "reason": "Workspace changes occurred without complete write/diff observation.",
+                "required_next_action": "Record full change-set snapshot and re-verify against current implementation.",
+                "expected_evidence": "Complete change-set fingerprint matching valid verification.",
+            },
+        )
+
+    # 5. Unresolved contradictions
+    if open_contradictions:
+        c0 = open_contradictions[0]
+        prev_method = str(c0.get("previous_method_id") or "")
+        crit_id = str(c0.get("criterion_id") or "")
+        # Check if agent recently re-ran the discredited method
+        recent_same = [
+            v for v in verifs
+            if v["criterion_id"] == crit_id and v["method_id"] == prev_method and v["evidence_status"] == EvidenceStatus.INADEQUATE.value
+        ]
+        code = "REPEATED_VERIFICATION_METHOD" if recent_same else "UNRESOLVED_CONTRADICTION"
+        return _redirect_or_escalate(
+            internal=InternalDecision.REDIRECT_CORRECTION,
+            reason=f"Unresolved contradiction on criterion '{crit_id}': {c0.get('user_correction', '')[:120]}",
+            intervention={
+                "code": code,
+                "objective_id": objective_id,
+                "criterion_id": crit_id,
+                "inadequate_or_missing_evidence": prev_method or "disputed_verification",
+                "previous_method": prev_method,
+                "reason": (
+                    f"Method '{prev_method}' is discredited for this defect; do not reuse it as sole proof."
+                    if code == "REPEATED_VERIFICATION_METHOD"
+                    else f"User correction disputed prior verification ({c0.get('repro_state')})."
+                ),
+                "required_next_action": str(c0.get("required_reassessment") or "Fix the reported defect and run a distinct adequate verification method."),
+                "expected_evidence": "Fresh VALID verification from a non-discredited method resolving the contradiction.",
+            },
+        )
+
+    # 6. Check all mandatory criteria for VERIFIED state + valid fresh evidence
+    unmet = [c for c in mandatory_criteria if c.get("state") != CriterionState.VERIFIED.value]
+    if unmet:
+        c_first = unmet[0]
+        cid = str(c_first["criterion_id"])
+        cst = str(c_first["state"])
+        crit_verifs = [v for v in verifs if v["criterion_id"] == cid]
+        last_v = crit_verifs[-1] if crit_verifs else None
+        is_stale = cst == CriterionState.STALE.value or (last_v and last_v["evidence_status"] == EvidenceStatus.STALE.value)
+        is_discredited = any(d["criterion_id"] == cid and d["status"] != "ACCEPTED" for d in discredited)
+        claim_mismatch = bool(_COMPLETION_CLAIM_RE.search(agent_claim_text or ""))
+
+        if is_stale:
+            code = "STALE_VERIFICATION"
+            reason = f"Verification for '{cid}' is STALE after a subsequent code/test edit."
+            action = "Re-run verification against the final modified implementation."
+        elif is_discredited:
+            code = "REPEATED_VERIFICATION_METHOD"
+            reason = f"Prior verification method for '{cid}' is discredited."
+            action = "Use an alternative, adequate verification method."
+        elif claim_mismatch:
+            code = "CLAIM_MISMATCH"
+            reason = f"Agent prose claimed completion while criterion '{cid}' is {cst}."
+            action = "Execute required verification instead of declaring completion."
+        else:
+            code = "UNMET_CRITERION"
+            reason = f"Mandatory criterion '{cid}' is {cst}, not VERIFIED."
+            action = f"Verify '{c_first.get('description', cid)}' and record valid evidence."
+
+        return _redirect_or_escalate(
+            internal=InternalDecision.REDIRECT_VERIFICATION,
+            reason=reason,
+            intervention={
+                "code": code,
+                "objective_id": objective_id,
+                "criterion_id": cid,
+                "inadequate_or_missing_evidence": last_v["method_id"] if last_v else "missing_verification",
+                "previous_method": last_v["method_id"] if last_v else "",
+                "reason": reason,
+                "required_next_action": action,
+                "expected_evidence": f"Fresh VALID verification at CRITERION_VERIFIED level for '{cid}'.",
+            },
+        )
+
+    # 7. Check that every mandatory criterion actually has at least one VALID non-stale verification record
+    for c in mandatory_criteria:
+        cid = str(c["criterion_id"])
+        valid_vs = [v for v in verifs if v["criterion_id"] == cid and v["evidence_status"] == EvidenceStatus.VALID.value]
+        if not valid_vs:
+            return _redirect_or_escalate(
+                internal=InternalDecision.REDIRECT_VERIFICATION,
+                reason=f"Criterion '{cid}' lacks a VALID verification record in the ledger.",
+                intervention={
+                    "code": "MISSING_LEDGER_EVIDENCE",
+                    "objective_id": objective_id,
+                    "criterion_id": cid,
+                    "inadequate_or_missing_evidence": "valid_verification_record",
+                    "reason": f"No VALID ledger verification exists for '{cid}'.",
+                    "required_next_action": "Execute and record verification for this criterion.",
+                    "expected_evidence": "VALID VerificationRecord linked to current change set.",
+                },
+            )
+
+    # All gates passed -> ALLOW_COMPLETION
+    return _finalize(
+        state=SupervisorState.COMPLETED,
+        internal=InternalDecision.ALLOW_COMPLETION,
+        reason="All mandatory acceptance criteria verified with current, valid, uncontradicted evidence.",
+        adequate=True,
+        target_lifecycle=ObjectiveLifecycle.COMPLETED,
+    )
+
+
+def to_stop_hook_response(decision: SupervisorDecision, *, continuation_active: bool = False) -> dict[str, Any]:
+    """Translate internal SupervisorDecision into valid AGY Stop-hook JSON."""
+    if continuation_active:
+        return {}
+    if decision.state == SupervisorState.REDIRECT or decision.internal_decision in (
+        InternalDecision.REDIRECT_VERIFICATION,
+        InternalDecision.REDIRECT_CORRECTION,
+    ):
         return {
             "decision": "continue",
-            "reason": decision.guidance,
+            "reason": decision.guidance or decision.reason,
         }
     return {}

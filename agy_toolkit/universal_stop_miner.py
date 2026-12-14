@@ -109,6 +109,7 @@ def main():
     }
     ok = True
     err = None
+    sup_telemetry: dict[str, Any] = {}
 
     try:
         if sys.stdin.isatty():
@@ -134,10 +135,22 @@ def main():
         stats["advisor_candidates_staged"] = advisor_staged
         stats["candidates_staged"] = miner_staged + advisor_staged
         stop_out = {"decision": "stop"}
+        sup_telemetry.update({
+            "contract_available": False,
+            "supervisor_trigger": "stop_non_idle" if payload.get("fullyIdle") is False else (
+                "stop_continuation" if payload.get("continuationActive") is True else "stop_idle"
+            ),
+            "host_response_decision": "stop",
+            "decision": "stop",
+        })
         fully_idle = payload.get("fullyIdle")
         if fully_idle is not False:
             try:
-                from agy_toolkit.objective_guard import _safe_session_id, resolve_or_create_session_contract
+                from agy_toolkit.objective_guard import (
+                    _safe_session_id,
+                    resolve_or_create_session_contract,
+                    sync_contract_to_outcome_store,
+                )
                 from agy_toolkit.objective_supervisor import (
                     ObservationStore,
                     SupervisorState,
@@ -179,6 +192,55 @@ def main():
                     else:
                         sup_resp = to_stop_hook_response(sup_decision)
                         stop_out = sup_resp if sup_resp.get("decision") == "continue" else non_continue_out
+
+                    host_dec = "continue" if stop_out.get("decision") == "continue" else "stop"
+                    sup_telemetry.update({
+                        "objective_id": safe_obj,
+                        "contract_available": True,
+                        "criteria_readiness": str(contract.get("criteria_readiness") or "READY"),
+                        "evidence_count": len(trusted_evidence) + len(obs),
+                        "internal_decision": (
+                            sup_decision.internal_decision.value
+                            if getattr(sup_decision, "internal_decision", None)
+                            else sup_decision.state.value
+                        ),
+                        "decision_reason": str(sup_decision.reason or "")[:160],
+                        "redirect_count": int(sup_decision.redirect_count),
+                        "decision": host_dec,
+                        "host_response_decision": host_dec,
+                        "escalation_reason": (
+                            str(sup_decision.reason or "")[:160]
+                            if sup_decision.state == SupervisorState.ESCALATE
+                            else ""
+                        ),
+                    })
+
+                    # Best-effort durable sync to OutcomeStore without impacting hook SLA or mock isolation
+                    try:
+                        from agy_toolkit.outcome_store import OutcomeStore
+
+                        ostore = OutcomeStore(stats["workspace"])
+                        durable = sync_contract_to_outcome_store(
+                            contract,
+                            workspace_dir=stats["workspace"],
+                            session_id=sess_id,
+                            outcome_store=ostore,
+                        )
+                        if durable:
+                            sup_telemetry["objective_revision"] = int(durable.get("revision", 1))
+                            sup_telemetry["change_fingerprint"] = str(durable.get("current_change_fingerprint") or "")
+                            sup_telemetry["capture_completeness"] = str(durable.get("capture_completeness") or "unknown")
+                            ostore.record_redirect_decision(
+                                obj_id,
+                                decision=str(sup_telemetry["internal_decision"]),
+                                guidance=str(sup_decision.guidance or ""),
+                                host_response=stop_out,
+                                increment_redirect=False,
+                                session_id=sess_id,
+                            )
+                    except Exception as p_exc:
+                        sup_telemetry["persistence_error"] = type(p_exc).__name__
+
                     if sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE):
                         try:
                             from agy_toolkit.discover import record_pending_discovery_trigger
@@ -194,6 +256,7 @@ def main():
             except Exception as sup_exc:
                 err = sup_exc
                 stop_out = {"decision": "stop"}
+                sup_telemetry["persistence_error"] = type(sup_exc).__name__
         if advisor_staged > 0 or miner_staged > 0:
             try:
                 from agy_toolkit.discover import record_pending_discovery_trigger
@@ -212,22 +275,21 @@ def main():
         err = exc
         print(json.dumps({"decision": "stop"}))
     finally:
-        emit_hook_event(
-            "Stop",
-            {
-                "workspace": stats.get("workspace"),
-                "duration_ms": ms_since(t0),
-                "ok": ok,
-                "error": err,
-                "transcript_lines_read": stats.get("transcript_lines_read", 0),
-                "new_steps_delta": stats.get("new_steps_delta", 0),
-                "candidates_staged": stats.get("candidates_staged", 0),
-                "miner_candidates_staged": stats.get("miner_candidates_staged", 0),
-                "advisor_candidates_staged": stats.get("advisor_candidates_staged", 0),
-                "secret_rejected_count": stats.get("secret_rejected_count", 0),
-                "excerpt_redacted_count": stats.get("excerpt_redacted_count", 0),
-            },
-        )
+        telemetry_payload = {
+            "workspace": stats.get("workspace"),
+            "duration_ms": ms_since(t0),
+            "ok": ok,
+            "error": err,
+            "transcript_lines_read": stats.get("transcript_lines_read", 0),
+            "new_steps_delta": stats.get("new_steps_delta", 0),
+            "candidates_staged": stats.get("candidates_staged", 0),
+            "miner_candidates_staged": stats.get("miner_candidates_staged", 0),
+            "advisor_candidates_staged": stats.get("advisor_candidates_staged", 0),
+            "secret_rejected_count": stats.get("secret_rejected_count", 0),
+            "excerpt_redacted_count": stats.get("excerpt_redacted_count", 0),
+        }
+        telemetry_payload.update(sup_telemetry)
+        emit_hook_event("Stop", telemetry_payload)
 
 
 MAX_EVIDENCE_WINDOW = 200

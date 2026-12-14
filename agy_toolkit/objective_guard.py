@@ -297,6 +297,7 @@ def sync_contract_to_outcome_store(
     *,
     workspace_dir: str,
     session_id: str = "",
+    outcome_store: Any = None,
 ) -> dict[str, Any] | None:
     """Persist or bind a contract dict into the durable OutcomeStore."""
     from agy_toolkit.criteria_policy import CriteriaReadiness, derive_acceptance_criteria
@@ -305,7 +306,7 @@ def sync_contract_to_outcome_store(
     obj_id = str(contract.get("objective_id") or "").strip()
     if not obj_id:
         return None
-    store = OutcomeStore(workspace_dir)
+    store = outcome_store or OutcomeStore(workspace_dir)
     existing = store.get_objective(obj_id)
     if existing is not None:
         if session_id and session_id not in existing.get("associated_sessions", []):
