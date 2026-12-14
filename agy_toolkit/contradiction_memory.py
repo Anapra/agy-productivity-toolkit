@@ -42,9 +42,63 @@ _USER_REJECTION_RE = re.compile(
     r"|reject(?:ed|ing)?\s+(?:fix|verification|completion)"
     r")\b"
 )
-_USER_REPRO_HINT_RE = re.compile(
-    r"(?i)(?:\brepro(?:duction)?\b|\bsteps\s+to\s+reproduce\b|\binput\s*[:=]\s*|\bexpected\b.*\bgot\b|\btraceback\b|\bexit\s+code\s+[1-9])"
+_REPRO_NEGATION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"no\s+(?:repro(?:duc(?:tion|er|ible))?|reproducer)"
+    r"|not\s+(?:yet\s+)?reproduc(?:ed|ible)"
+    r"|(?:have|has|did|had)\s+not\s+reproduc(?:ed|e)"
+    r"|(?:haven't|hasn't|didn't)\s+reproduc(?:ed|e)"
+    r"|(?:cannot|can't|unable\s+to)\s+reproduc(?:e|ed)"
+    r"|without\s+(?:a\s+)?(?:repro(?:duc(?:er|tion))?)"
+    r"|repro(?:duction)?\s+(?:is\s+)?pending"
+    r"|pending\s+repro(?:duction)?"
+    r"|only\s+(?:a\s+)?description"
+    r"|description\s+only"
+    r"|no\s+steps\s+to\s+reproduce"
+    r")\b"
 )
+_REPRO_CONDITIONAL_RE = re.compile(
+    r"(?i)(?:^(?:if|unless|whether|when|can\s+you|could\s+you|please\s+try)\b|\b(?:can|could)\s+you\s+reproduce\b|\btry\s+to\s+reproduce\b|\bneed\s+to\s+reproduce\b|\?\s*$)"
+)
+_REPRO_CONCRETE_DATA_RE = re.compile(
+    r"(?i)(?:\bsteps\s+to\s+reproduce\s*[:\d\n]|\binput\s*[:=]\s*\S|\bexpected\b.*\bgot\b|\btraceback\b|\bexit\s+code\s+[1-9]\b|\brepro\s*:\s*\S+)"
+)
+_REPRO_AFFIRMATIVE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:i|we|user)\s+(?:have\s+|just\s+|already\s+|actually\s+)?reproduced(?:\s+it)?"
+    r"|(?:i|we)\s+can\s+reproduce(?:\s+it)?"
+    r"|reproducible\s+(?:with|using|on|via)\b"
+    r"|reproduced\s+(?:it\s+)?(?:with|using|on|via|locally)\b"
+    r")\b"
+)
+
+
+def classify_user_reproduction(text: str) -> dict[str, Any]:
+    """Deterministically classify whether user text provides actual reproduction vs un-reproduced report."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return {"has_repro": False, "repro_state": ReproState.USER_REPORTED_UNREPRODUCED.value, "reason": "empty"}
+
+    clauses = [c.strip() for c in re.split(r"[.!?\n;]+", cleaned) if c.strip()]
+    matched_concrete = False
+    matched_affirmative = False
+    for clause in clauses:
+        if _REPRO_NEGATION_RE.search(clause):
+            continue
+        if _REPRO_CONDITIONAL_RE.search(clause):
+            continue
+        if _REPRO_CONCRETE_DATA_RE.search(clause):
+            matched_concrete = True
+            break
+        if _REPRO_AFFIRMATIVE_RE.search(clause):
+            matched_affirmative = True
+
+    has_repro = matched_concrete or matched_affirmative
+    return {
+        "has_repro": has_repro,
+        "repro_state": ReproState.USER_REPRODUCED.value if has_repro else ReproState.USER_REPORTED_UNREPRODUCED.value,
+        "reason": "concrete_repro_data" if matched_concrete else ("explicit_user_reproduction" if matched_affirmative else "reported_without_repro"),
+    }
 
 
 def detect_user_contradiction_from_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -65,10 +119,12 @@ def detect_user_contradiction_from_steps(steps: list[dict[str, Any]]) -> list[di
         if not text:
             continue
         if _USER_REJECTION_RE.search(text):
+            cls_res = classify_user_reproduction(text)
             found.append({
                 "step_index": step.get("step_index", idx),
                 "text": text[:500],
-                "has_repro": bool(_USER_REPRO_HINT_RE.search(text)),
+                "has_repro": bool(cls_res["has_repro"]),
+                "repro_state": str(cls_res["repro_state"]),
                 "created_at": step.get("created_at"),
             })
     return found
@@ -200,7 +256,11 @@ class ContradictionMemory:
                         status, contradiction_id, material_improvement_note, created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)
                     ON CONFLICT(objective_id, criterion_id, defect_key, method_id) DO UPDATE SET
-                        status = excluded.status,
+                        status = CASE
+                            WHEN discredited_methods.status = 'DISQUALIFIED_FOR_DEFECT' THEN discredited_methods.status
+                            WHEN discredited_methods.status = 'DEMONSTRATED_INADEQUATE' AND excluded.status = 'CHALLENGED_BY_USER' THEN discredited_methods.status
+                            ELSE excluded.status
+                        END,
                         contradiction_id = excluded.contradiction_id,
                         updated_at = excluded.updated_at
                     """,
