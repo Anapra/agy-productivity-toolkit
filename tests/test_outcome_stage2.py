@@ -314,7 +314,7 @@ class TestStage2EvidenceLedger(unittest.TestCase):
         recs = post_tool_use.load_post_tool_records(str(self.ws), "conv-ptu-1")
         self.assertEqual(len(recs), 1)
         self.assertEqual(recs[0]["tool_name"], "edit_file")
-        self.assertEqual(recs[0]["changed_paths"], [os.path.realpath(self.ws / "app.py")])
+        self.assertEqual(recs[0]["changed_paths"], ["app.py"])
 
         # Transcript extraction also captures native write_file/edit_file + run_command output excerpt
         tp = self.cli_home / "brain" / "conv-ptu-1" / "transcript_full.jsonl"

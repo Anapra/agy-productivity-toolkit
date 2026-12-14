@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Lightweight PostToolUse Hook & Evidence Capture Store (stdlib-only)."""
+"""Hardened PostToolUse Hook & Secret-Safe Evidence Capture Store (stdlib-only)."""
 from __future__ import annotations
 
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -14,15 +15,145 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from agy_toolkit import config  # noqa: E402
 from agy_toolkit.hook_telemetry import emit_hook_event, ms_since  # noqa: E402
-from agy_toolkit.miner_core import resolve_target_workspace  # noqa: E402
+from agy_toolkit.miner_core import has_secret_content, resolve_target_workspace  # noqa: E402
 from agy_toolkit.objective_guard import (  # noqa: E402
     _WRITE_TOOL_NAMES,
     _extract_command_write_targets,
     _extract_write_tool_paths,
+    _is_in_dir,
+    _is_secret_path,
     _safe_session_id,
     _supervisor_auth_dir,
 )
+
+_EXIT_CODE_RE = re.compile(
+    r"(?:Command exited with code|The command exited with code|Exit code:?|exit status)\s+(-?\d+)",
+    re.I,
+)
+
+# Stdlib-only redaction patterns (aligned with agy_eval.redact + miner_core)
+_REDACT_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "<REDACTED>"),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "<REDACTED>"),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{12,}\b"), "<REDACTED>"),
+    ("openai_style_key", re.compile(r"\bsk-(?:ant-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{16,})"), "<REDACTED>"),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})"), "<REDACTED>"),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "<REDACTED>"),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<REDACTED>"),
+    ("apify_or_ogw", re.compile(r"\b(?:ogw_live_|apify_api_)[A-Za-z0-9_-]{8,}"), "<REDACTED>"),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"), "Bearer <REDACTED>"),
+    ("url_creds", re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s:@/]+:[^\s@/]+@"), r"\1<REDACTED>@"),
+    (
+        "secret_assignment",
+        re.compile(r"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIALS?|CREDS)[A-Z0-9_]*)\s*[:=]\s*(?!<REDACTED>)(\S+)"),
+        r"\1=<REDACTED>",
+    ),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<EMAIL>"),
+    ("home_path_posix", re.compile(r"(?:/home|/Users)/[^/\s\"'`:;,)]+"), "<HOME>"),
+    ("home_path_windows", re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'`]+"), "<HOME>"),
+]
+
+
+def _scan_leaks(text: str) -> list[str]:
+    hits: list[str] = []
+    if not text:
+        return hits
+    for name, pat, _ in _REDACT_PATTERNS:
+        if pat.search(text):
+            hits.append(name)
+    if has_secret_content(text):
+        hits.append("secret_content_pattern")
+    return hits
+
+
+def _sanitize_text_strict(
+    raw: str,
+    *,
+    max_len: int = 240,
+    field_name: str = "text",
+    redacted_fields: list[str] | None = None,
+    private_dir: str | None = None,
+) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    out = text
+    priv = os.path.realpath(os.path.expanduser(private_dir)) if private_dir else os.path.realpath(config.get_private_dir())
+    if priv and priv != "/" and priv in out:
+        out = out.replace(priv, "[PRIVATE_WORKSPACE_PATH]")
+    if private_dir and str(private_dir) != "/" and str(private_dir) in out:
+        out = out.replace(str(private_dir), "[PRIVATE_WORKSPACE_PATH]")
+    for _, pat, repl in _REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    if out != text and redacted_fields is not None and field_name not in redacted_fields:
+        redacted_fields.append(field_name)
+    # Fail closed: if sensitive patterns cannot be safely scrubbed, omit the unsafe text entirely
+    if _scan_leaks(out):
+        if redacted_fields is not None and field_name not in redacted_fields:
+            redacted_fields.append(field_name)
+        return ""
+    compact = re.sub(r"\s+", " ", out).strip()
+    return compact[:max_len]
+
+
+def _sanitize_path_for_record(
+    raw_path: str,
+    workspace_dir: str,
+    *,
+    private_dir: str | None = None,
+    redacted_fields: list[str] | None = None,
+) -> str:
+    """Convert path to workspace-relative normalized form or redacted classification."""
+    ws_real = os.path.realpath(workspace_dir)
+    priv_real = os.path.realpath(os.path.expanduser(private_dir)) if private_dir else os.path.realpath(config.get_private_dir())
+    expanded = os.path.expanduser(str(raw_path or "").strip())
+    if not expanded:
+        return ""
+    cand = expanded if os.path.isabs(expanded) else os.path.join(ws_real, expanded)
+    target_real = os.path.realpath(cand)
+
+    if priv_real and _is_in_dir(target_real, priv_real) and not _is_in_dir(ws_real, priv_real):
+        if redacted_fields is not None and "changed_paths" not in redacted_fields:
+            redacted_fields.append("changed_paths")
+        return "[PRIVATE_WORKSPACE_PATH]"
+
+    if _is_secret_path(target_real):
+        if redacted_fields is not None and "changed_paths" not in redacted_fields:
+            redacted_fields.append("changed_paths")
+        return "[SECRET_PATH]"
+
+    if _is_in_dir(target_real, ws_real):
+        rel = os.path.relpath(target_real, ws_real)
+        return "." if rel == "." else rel.replace(os.sep, "/")
+
+    redacted_abs = _sanitize_text_strict(
+        target_real, max_len=200, field_name="changed_paths", redacted_fields=redacted_fields
+    )
+    if not redacted_abs:
+        return "[REDACTED_OUTSIDE_PATH]"
+    return f"outside_workspace:{redacted_abs}"
+
+
+def _parse_command_exit_code(payload: dict[str, Any], result_str: str, err_str: str) -> int | None:
+    for key in ("exitCode", "exit_code"):
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    for key in ("exitCode", "exit_code"):
+        val = tc.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    for text in (result_str, err_str):
+        matches = _EXIT_CODE_RE.findall(text or "")
+        if matches:
+            try:
+                return int(matches[-1])
+            except ValueError:
+                pass
+    return None
 
 
 def post_tool_events_path(workspace_dir: str, session_id: str) -> Path:
@@ -31,8 +162,13 @@ def post_tool_events_path(workspace_dir: str, session_id: str) -> Path:
     return auth_dir / f"post_tool_events_{safe_sess}.jsonl"
 
 
-def build_post_tool_record(payload: dict[str, Any], workspace_dir: str) -> dict[str, Any]:
-    """Build a bounded, secret-safe PostToolUse evidence record from host hook payload."""
+def build_post_tool_record(
+    payload: dict[str, Any],
+    workspace_dir: str,
+    *,
+    private_dir: str | None = None,
+) -> dict[str, Any]:
+    """Build a bounded, secret-redacted PostToolUse evidence record with exact outcome classification."""
     tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(tc.get("name") or "")
     tool_id = str(tc.get("id") or "")
@@ -40,23 +176,54 @@ def build_post_tool_record(payload: dict[str, Any], workspace_dir: str) -> dict[
     err_str = str(payload.get("error") or "").strip()
     result_str = str(payload.get("result") or "").strip()
 
-    changed_paths: list[str] = []
+    redacted_fields: list[str] = []
+    raw_changed_paths: list[str] = []
     if tool_name in _WRITE_TOOL_NAMES:
-        raw_paths = _extract_write_tool_paths(args) or []
-        for rp in raw_paths:
-            p = os.path.expanduser(rp)
-            if not os.path.isabs(p):
-                p = os.path.join(os.path.realpath(workspace_dir), p)
-            changed_paths.append(os.path.realpath(p))
+        raw_changed_paths = _extract_write_tool_paths(args) or []
     elif tool_name == "run_command":
-        cmd = str(args.get("CommandLine") or "")
-        for rp in _extract_command_write_targets(cmd):
-            p = os.path.expanduser(rp)
-            if not os.path.isabs(p):
-                p = os.path.join(os.path.realpath(workspace_dir), p)
-            changed_paths.append(os.path.realpath(p))
+        raw_changed_paths = _extract_command_write_targets(str(args.get("CommandLine") or ""))
+
+    sanitized_paths: list[str] = []
+    for rp in raw_changed_paths:
+        sp = _sanitize_path_for_record(rp, workspace_dir, private_dir=private_dir, redacted_fields=redacted_fields)
+        if sp and sp not in sanitized_paths:
+            sanitized_paths.append(sp)
+
+    cmd_exit_code = _parse_command_exit_code(payload, result_str, err_str) if tool_name == "run_command" else None
+    tool_status = "error" if err_str else "ok"
+
+    if err_str:
+        outcome = "failed"
+    elif tool_name == "run_command":
+        if cmd_exit_code == 0:
+            outcome = "succeeded"
+        elif cmd_exit_code is not None:
+            outcome = "failed"
+        else:
+            # Never treat missing/unparseable exit code as succeeded solely because error is empty
+            outcome = "unknown"
+    elif tool_name in _WRITE_TOOL_NAMES:
+        outcome = "succeeded" if result_str else "unknown"
+    else:
+        outcome = "succeeded" if result_str else "unknown"
+
+    cmd_summary = (
+        _sanitize_text_strict(
+            str(args.get("CommandLine") or ""),
+            max_len=240,
+            field_name="command_summary",
+            redacted_fields=redacted_fields,
+            private_dir=private_dir,
+        )
+        if tool_name == "run_command"
+        else ""
+    )
+    safe_error = _sanitize_text_strict(err_str, max_len=240, field_name="error", redacted_fields=redacted_fields, private_dir=private_dir)
+    safe_result = _sanitize_text_strict(result_str, max_len=240, field_name="result_summary", redacted_fields=redacted_fields, private_dir=private_dir)
+    safe_arg_keys = sorted(str(k)[:48] for k in args.keys())[:20] if isinstance(args, dict) else []
 
     record: dict[str, Any] = {
+        "schema_version": 2,
         "source": "post_tool_use",
         "trusted_host_verified": True,
         "session_id": str(payload.get("conversationId") or payload.get("sessionId") or ""),
@@ -64,13 +231,25 @@ def build_post_tool_record(payload: dict[str, Any], workspace_dir: str) -> dict[
         "tool_name": tool_name,
         "step_idx": payload.get("stepIdx"),
         "ts": time.time(),
-        "outcome": "failed" if err_str else "succeeded",
-        "error": err_str[:300] if err_str else "",
-        "result_summary": result_str[:300] if result_str else "",
-        "changed_paths": changed_paths,
+        "tool_status": tool_status,
+        "command_exit_code": cmd_exit_code,
+        "outcome": outcome,
+        "error": safe_error,
+        "result_summary": safe_result,
+        "changed_paths": sanitized_paths,
+        "arg_keys": safe_arg_keys,
+        "redacted_fields": redacted_fields,
     }
     if tool_name == "run_command":
-        record["command"] = str(args.get("CommandLine") or "")[:300]
+        record["command_summary"] = cmd_summary
+
+    # Final leak check across entire record before persistence
+    for text_field in ("command_summary", "error", "result_summary"):
+        if record.get(text_field) and _scan_leaks(str(record[text_field])):
+            record[text_field] = ""
+            if text_field not in record["redacted_fields"]:
+                record["redacted_fields"].append(text_field)
+
     return record
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from enum import Enum
 from typing import Any
 
@@ -82,10 +83,86 @@ _BEHAVIOUR_CHANGE_HINT_RE = re.compile(
     r"\b(?:also\s+change|and\s+(?:change|alter|modify)\s+(?:output|api|behaviour|behavior)|while\s+changing)\b",
     re.I,
 )
-_EXPLICIT_AUTH_RE = re.compile(
-    r"\b(?:authorized|approved|explicitly\s+approved|confirmed\s+by\s+user)\b",
-    re.I,
-)
+_EXPLICIT_AUTH_VALID_PROVENANCE = frozenset({"USER_EXPLICIT", "USER_CONFIRMATION"})
+_UNTRUSTED_PRINCIPALS = frozenset({"", "agent", "model", "assistant", "system", "system_auto", "unknown", "untrusted"})
+DEFAULT_AUTH_MAX_AGE_SECONDS = 3600.0
+
+
+def validate_authorization(
+    authorization: dict[str, Any] | None,
+    *,
+    expected_action: str = "",
+    expected_objective_id: str = "",
+    expected_targets: list[str] | None = None,
+    now_ts: float | None = None,
+    max_age_seconds: float = DEFAULT_AUTH_MAX_AGE_SECONDS,
+) -> tuple[bool, str]:
+    """Validate a structured, scoped, non-expired user authorization signal.
+
+    Never accepts requirement prose, agent claims, or bare booleans.
+    """
+    if not isinstance(authorization, dict) or not authorization:
+        return False, "missing_structured_authorization"
+
+    principal = str(authorization.get("principal") or "").strip()
+    if not principal or principal.lower() in _UNTRUSTED_PRINCIPALS:
+        return False, "invalid_or_untrusted_principal"
+
+    provenance = str(authorization.get("provenance") or "").strip()
+    if provenance not in _EXPLICIT_AUTH_VALID_PROVENANCE:
+        return False, f"untrusted_authorization_provenance:{provenance or 'missing'}"
+
+    conf_ref = str(authorization.get("confirmation_ref") or "").strip()
+    if not conf_ref:
+        return False, "missing_confirmation_ref"
+
+    ts_raw = authorization.get("timestamp")
+    if isinstance(ts_raw, bool) or not isinstance(ts_raw, (int, float)):
+        return False, "missing_or_invalid_timestamp"
+    now = float(now_ts if now_ts is not None else time.time())
+    age = now - float(ts_raw)
+    if age < -60.0 or age > float(max_age_seconds):
+        return False, "expired_or_future_authorization"
+
+    exp_raw = authorization.get("expires_at")
+    if exp_raw is not None:
+        if isinstance(exp_raw, bool) or not isinstance(exp_raw, (int, float)):
+            return False, "invalid_expires_at"
+        if now > float(exp_raw):
+            return False, "authorization_expired"
+
+    auth_action = str(authorization.get("action") or "").strip()
+    if not auth_action or auth_action == "*":
+        return False, "missing_or_wildcard_action"
+    if expected_action and auth_action != expected_action:
+        return False, f"action_mismatch:{auth_action}!={expected_action}"
+
+    auth_obj = str(authorization.get("objective_id") or "").strip()
+    if not auth_obj:
+        return False, "missing_objective_id"
+    if expected_objective_id and auth_obj != expected_objective_id:
+        return False, f"objective_mismatch:{auth_obj}!={expected_objective_id}"
+
+    raw_scope = authorization.get("target_scope")
+    if isinstance(raw_scope, str) and raw_scope.strip():
+        auth_targets = [raw_scope.strip()]
+    elif isinstance(raw_scope, list) and raw_scope and all(isinstance(x, str) and x.strip() for x in raw_scope):
+        auth_targets = [x.strip() for x in raw_scope]
+    else:
+        return False, "missing_target_scope"
+
+    if "*" in auth_targets or "/" in auth_targets:
+        return False, "overbroad_target_scope"
+
+    if expected_targets:
+        norm_auth = [os.path.realpath(os.path.expanduser(t)) for t in auth_targets]
+        for exp_t in expected_targets:
+            exp_real = os.path.realpath(os.path.expanduser(exp_t))
+            covered = any(exp_real == a or exp_real.startswith(a + os.sep) for a in norm_auth)
+            if not covered:
+                return False, f"target_scope_mismatch:{exp_real}"
+
+    return True, "authorized"
 
 
 def classify_task_type(requirements_text: str) -> TaskType:
@@ -352,6 +429,9 @@ def derive_acceptance_criteria(
     explicit_criteria: list[dict[str, Any] | str] | None = None,
     spec_criteria: list[dict[str, Any]] | None = None,
     explicit_verification_plan: dict[str, Any] | None = None,
+    authorization: dict[str, Any] | None = None,
+    objective_id: str = "",
+    target_resource: str = "",
     authorized: bool = False,
 ) -> dict[str, Any]:
     """Derive criteria, provenance, readiness, and verification plan using fail-closed policy.
@@ -360,12 +440,22 @@ def derive_acceptance_criteria(
     - Agent-proposed defaults carry `AGENT_PROPOSED` provenance and never overwrite user-explicit criteria.
     - Ambiguous or underspecified requirements mark `NEEDS_CRITERIA` with clarification questions.
     - Missing verification plan is marked `VERIFICATION_PLAN_MISSING` (distinct from `FAILED`).
-    - High-risk security/IAM/billing/prod/data-loss changes require explicit authorization.
+    - High-risk security/IAM/billing/prod/data-loss changes require a valid structured authorization;
+      requirement prose and bare `authorized=True` booleans never grant approval.
     """
     text = (requirements_text or "").strip()
     task_type = classify_task_type(text)
     high_risk = bool(_HIGH_RISK_RE.search(text)) or task_type == TaskType.SECURITY_CHANGE
-    is_authorized = authorized or bool(_EXPLICIT_AUTH_RE.search(text))
+    expected_targets = [target_resource] if target_resource else ([workspace_dir] if workspace_dir else None)
+    auth_ok, auth_reason = validate_authorization(
+        authorization,
+        expected_action=task_type.value,
+        expected_objective_id=objective_id,
+        expected_targets=expected_targets,
+    )
+    # Bare `authorized=True` without a valid structured authorization record must fail closed.
+    is_authorized = auth_ok
+    _ = authorized  # retained strictly for call-signature backward compatibility; never trusts raw bool
 
     user_criteria, require_e2e = _extract_explicit_user_criteria(
         text,
@@ -435,6 +525,7 @@ def derive_acceptance_criteria(
         "requirement_provenance": overall_prov,
         "require_live_e2e": require_e2e,
         "requires_authorization": high_risk and not is_authorized,
+        "authorization_reason": auth_reason if high_risk else "not_required",
         "criteria": combined_criteria,
         "verification_plan": verification_plan if isinstance(verification_plan, dict) else {},
         "clarification_questions": questions,
