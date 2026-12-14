@@ -182,6 +182,7 @@ def resolve_or_create_session_contract(
     *,
     private_dir: str | None = None,
     create: bool = True,
+    sync_store: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Resolve explicit AGY_OBJECTIVE_CONTRACT or a task-scoped contract from trusted host context.
 
@@ -284,10 +285,11 @@ def resolve_or_create_session_contract(
     except Exception:
         return None, None, None
 
-    try:
-        sync_contract_to_outcome_store(contract, workspace_dir=ws_target, session_id=raw_sess)
-    except Exception:
-        pass
+    if sync_store:
+        try:
+            sync_contract_to_outcome_store(contract, workspace_dir=ws_target, session_id=raw_sess)
+        except Exception:
+            pass
 
     return contract, None, sess_contract_path
 

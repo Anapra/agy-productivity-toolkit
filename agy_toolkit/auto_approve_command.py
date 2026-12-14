@@ -689,6 +689,7 @@ def main():
             ws_for_log,
             private_dir=PERSONAL_DIR,
             create=True,
+            sync_store=False,
         )
         if contract_err:
             decision_dict = {"decision": "deny", "reason": contract_err}
