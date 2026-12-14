@@ -648,6 +648,40 @@ def main():
                         tp_stats=tp_stats,
                     )
                     all_obs = list(obs) + list(ingest_summary.get("ptu_obs") or [])
+                    env_findings: list[dict[str, Any]] = []
+                    top_env_signal: dict[str, Any] | None = None
+                    cached_advisories: list[dict[str, Any]] = []
+                    disc_trigger = False
+                    disc_reason = ""
+                    if any(
+                        isinstance(e, dict) and (e.get("outcome") in ("failed", "denied", "unknown") or e.get("expect_output"))
+                        for e in (all_obs + trusted_evidence)
+                    ):
+                        try:
+                            from agy_toolkit.env_platform_intel import (
+                                PlatformIncidentRegistry,
+                                classify_observations_for_env,
+                                should_trigger_external_discovery,
+                            )
+
+                            exec_mode = str(payload.get("executionMode") or payload.get("mode") or "")
+                            env_findings, top_env_signal = classify_observations_for_env(
+                                all_obs,
+                                trusted_evidence,
+                                execution_mode=exec_mode,
+                            )
+                            reg = PlatformIncidentRegistry()
+                            if reg.registry_path.is_file():
+                                cached_advisories = reg.get_applicable_incidents(
+                                    execution_mode=exec_mode or None,
+                                    include_unverified=False,
+                                )
+                            disc_trigger, disc_reason = should_trigger_external_discovery(
+                                hook_event="Stop",
+                                local_env_signal=top_env_signal,
+                            )
+                        except Exception:
+                            pass
                     cont_active = payload.get("continuationActive") is True
                     sup_decision = evaluate_outcome(
                         objective_id=obj_id,
@@ -657,6 +691,7 @@ def main():
                         observations=all_obs,
                         trusted_evidence=trusted_evidence,
                         agent_claim_text=str(ingest_summary.get("latest_agent_claim") or ""),
+                        env_findings=env_findings,
                         fully_idle=True,
                         continuation_active=cont_active,
                     )
@@ -666,6 +701,30 @@ def main():
                     if sup_decision.state == SupervisorState.REDIRECT:
                         try:
                             store.record_redirect(obj_id, sess_id, sup_decision.guidance)
+                        except Exception:
+                            pass
+
+                    if disc_trigger and os.environ.get("AGY_STOP_SYNC_ADVISORY") != "1" and os.environ.get("AGY_DISABLE_ASYNC_WORKER") != "1":
+                        try:
+                            import subprocess
+
+                            prov = str((top_env_signal or {}).get("provider") or "gcp")
+                            subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-m",
+                                    "agy_toolkit.env_platform_intel",
+                                    "--reason",
+                                    disc_reason,
+                                    "--product",
+                                    prov,
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                start_new_session=True,
+                                close_fds=True,
+                            )
                         except Exception:
                             pass
 
@@ -727,6 +786,7 @@ def main():
                         "capture_completeness": str(refreshed.get("capture_completeness") or ingest_summary.get("capture_completeness") or "unknown"),
                         "verification_freshness": str(ingest_summary.get("verification_freshness") or "none"),
                         "contradiction_status": str(ingest_summary.get("contradiction_status") or "none"),
+                        "env_classification": str((top_env_signal or {}).get("env_class") or (top_env_signal or {}).get("category") or "none"),
                         "internal_decision": (
                             sup_decision.internal_decision.value
                             if getattr(sup_decision, "internal_decision", None)
@@ -744,13 +804,13 @@ def main():
                         ),
                     })
 
-                    if sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE):
+                    if sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE) or disc_trigger:
                         try:
                             from agy_toolkit.discover import record_pending_discovery_trigger
 
                             record_pending_discovery_trigger(
                                 stats["workspace"],
-                                trigger_type=f"supervisor_{sup_decision.state.value.lower()}",
+                                trigger_type=(disc_reason if disc_trigger else "") or f"supervisor_{sup_decision.state.value.lower()}",
                                 objective_ref=obj_id,
                                 evidence_ref=sup_decision.reason,
                             )

@@ -350,7 +350,7 @@ class OutcomeStore:
         _safe_chmod(self.lock_path, 0o600)
 
     @contextlib.contextmanager
-    def _tx(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+    def _tx(self, *, write: bool = True, init_wal: bool = False) -> Iterator[sqlite3.Connection]:
         self._ensure_dirs()
         conn: sqlite3.Connection | None = None
         try:
@@ -366,8 +366,9 @@ class OutcomeStore:
                     conn.row_factory = sqlite3.Row
                     conn.execute("PRAGMA busy_timeout = 5000")
                     conn.execute("PRAGMA foreign_keys = OFF")
-                    if write:
+                    if init_wal and write:
                         conn.execute("PRAGMA journal_mode = WAL")
+                    if write:
                         conn.execute("PRAGMA synchronous = NORMAL")
                         conn.execute("BEGIN IMMEDIATE")
                     else:
@@ -395,7 +396,7 @@ class OutcomeStore:
             raise PersistenceUnavailableError(f"SQLite persistence error: {exc}") from exc
 
     def _init_db(self) -> None:
-        with self._tx(write=True) as conn:
+        with self._tx(write=True, init_wal=True) as conn:
             conn.executescript(_DDL)
             row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
             cur_v = int(row["v"]) if row and row["v"] is not None else 0

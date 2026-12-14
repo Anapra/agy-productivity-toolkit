@@ -6,10 +6,13 @@ import json
 import os
 import re
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agy_toolkit import config
 from agy_toolkit.miner_core import atomic_write_text, file_lock
@@ -68,6 +71,7 @@ def classify_local_environment_signal(
     if exit_code == 0 and expect_output and not (output or "").strip():
         return {
             "category": "missing_output_anomaly",
+            "env_class": "missing_output_anomaly",
             "is_environment_issue": True,
             "is_implementation_defect": False,
             "blocking": True,
@@ -324,3 +328,301 @@ class PlatformIncidentRegistry:
                 continue
             out.append(rec)
         return out
+
+
+# Verified official JSON source allowlist (no invented/unverified documentation APIs)
+SOURCE_ALLOWLIST: dict[str, dict[str, Any]] = {
+    "gcp_status_incidents": {
+        "url": "https://status.cloud.google.com/incidents.json",
+        "host": "status.cloud.google.com",
+        "product": "gcp",
+        "quality": EvidenceQuality.OFFICIAL.value,
+        "confidence": 0.95,
+    },
+    "pypi_google_genai": {
+        "url": "https://pypi.org/pypi/google-genai/json",
+        "host": "pypi.org",
+        "product": "gemini-sdk",
+        "quality": EvidenceQuality.OFFICIAL.value,
+        "confidence": 0.9,
+    },
+    "github_advisories": {
+        "url": "https://api.github.com/advisories?ecosystem=pip&per_page=5",
+        "host": "api.github.com",
+        "product": "python-sdk",
+        "quality": EvidenceQuality.MAINTAINER_CONFIRMED.value,
+        "confidence": 0.85,
+    },
+}
+_ALLOWED_HOSTS = frozenset(spec["host"] for spec in SOURCE_ALLOWLIST.values())
+
+
+def classify_observations_for_env(
+    observations: list[dict[str, Any]],
+    trusted_evidence: list[dict[str, Any]] | None = None,
+    *,
+    execution_mode: str = "",
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Classify recent environmental signals across observations & host transcript without masking code defects."""
+    merged = list(observations or []) + list(trusted_evidence or [])
+    merged.sort(key=lambda x: (float(x.get("ts") or 0.0), int(x.get("step_index") or 0)))
+
+    findings: list[dict[str, Any]] = []
+    for ev in reversed(merged[-20:]):
+        if not isinstance(ev, dict):
+            continue
+        out = str(ev.get("outcome") or "unknown")
+        if out == "recovered":
+            break
+        cmd = str(ev.get("command") or "")
+        output = str(ev.get("output_excerpt") or ev.get("result_summary") or "")
+        err = str(ev.get("error") or ev.get("reason") or "")
+        exit_code = ev.get("exit_code")
+        sig = classify_local_environment_signal(
+            command=cmd,
+            output=output,
+            error=err,
+            exit_code=exit_code,
+            execution_mode=execution_mode,
+            expect_output=bool(ev.get("expect_output")),
+        )
+        if sig.get("is_environment_issue"):
+            findings.append(sig)
+        elif out in ("failed", "denied"):
+            # Concrete non-env code/test failure exists most recently
+            continue
+
+    top_signal = findings[0] if findings else None
+    return findings, top_signal
+
+
+def fetch_url_bounded(
+    url: str,
+    *,
+    timeout_seconds: float = 4.0,
+    max_bytes: int = 512 * 1024,
+) -> tuple[Any | None, str | None]:
+    """Bounded HTTPS JSON fetch strictly restricted to SOURCE_ALLOWLIST hosts."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.netloc.lower() not in _ALLOWED_HOSTS:
+        return None, f"disallowed_source_host:{parsed.netloc}"
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "agy-toolkit-env-intel/1.0",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.5, float(timeout_seconds))) as resp:
+            status = getattr(resp, "status", 200)
+            if int(status) >= 400:
+                return None, f"http_{status}"
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return None, "response_too_large"
+            return json.loads(raw.decode("utf-8", errors="replace")), None
+    except urllib.error.HTTPError as exc:
+        return None, f"http_{exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeDecodeError) as exc:
+        return None, f"{type(exc).__name__}"
+
+
+def _parse_gcp_status_incidents(raw_data: Any, *, max_items: int = 8) -> list[dict[str, Any]]:
+    if not isinstance(raw_data, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_data[:max_items]:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        inc_id = f"gcp_{str(item['id'])[:40]}"
+        is_resolved = bool(item.get("end")) and not bool(item.get("currently_affected_locations"))
+        locs = item.get("currently_affected_locations") or []
+        region = str(locs[0].get("id") if isinstance(locs[0], dict) else locs[0]) if locs and isinstance(locs, list) else "global"
+        desc = str(item.get("external_desc") or item.get("service_name") or "GCP service incident")
+        updates = item.get("updates") if isinstance(item.get("updates"), list) else []
+        latest_txt = str(updates[-1].get("text") or "")[:180] if updates and isinstance(updates[-1], dict) else ""
+        uri = str(item.get("uri") or "")
+        src_url = f"https://status.cloud.google.com/{uri.lstrip('/')}" if uri else SOURCE_ALLOWLIST["gcp_status_incidents"]["url"]
+        obs_date = str(item.get("modified") or item.get("begin") or "")[:10]
+        out.append({
+            "incident_id": inc_id,
+            "source_url": src_url,
+            "product": "gcp",
+            "affected_versions": ["*"],
+            "execution_mode": "any",
+            "region": region,
+            "evidence_quality": EvidenceQuality.OFFICIAL.value,
+            "lifecycle": IncidentLifecycle.RESOLVED.value if is_resolved else IncidentLifecycle.ACTIVE.value,
+            "confidence": 0.95,
+            "summary": desc,
+            "workaround": latest_txt,
+            "observation_date": obs_date,
+        })
+    return out
+
+
+def _parse_pypi_google_genai(raw_data: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_data, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    vulns = raw_data.get("vulnerabilities")
+    info = raw_data.get("info") if isinstance(raw_data.get("info"), dict) else {}
+    latest_ver = str(info.get("version") or "*")
+    if isinstance(vulns, list):
+        for v in vulns[:5]:
+            if not isinstance(v, dict):
+                continue
+            vid = str(v.get("id") or hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()[:12])
+            fixed_in = v.get("fixed_in") or []
+            out.append({
+                "incident_id": f"pypi_genai_{vid[:32]}",
+                "source_url": str(v.get("link") or SOURCE_ALLOWLIST["pypi_google_genai"]["url"]),
+                "product": "gemini-sdk",
+                "affected_versions": ["*"] if not fixed_in else [f"<{fixed_in[0]}"],
+                "execution_mode": "any",
+                "region": "global",
+                "evidence_quality": EvidenceQuality.OFFICIAL.value,
+                "lifecycle": IncidentLifecycle.ACTIVE.value if not v.get("withdrawn") else IncidentLifecycle.RESOLVED.value,
+                "confidence": 0.9,
+                "summary": str(v.get("summary") or v.get("details") or f"google-genai advisory {vid} (latest={latest_ver})"),
+                "workaround": f"Upgrade google-genai (fixed_in={','.join(str(x) for x in fixed_in)})" if fixed_in else "",
+            })
+    return out
+
+
+def _parse_github_advisories(raw_data: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_data, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for adv in raw_data[:5]:
+        if not isinstance(adv, dict) or not adv.get("ghsa_id"):
+            continue
+        ghsa = str(adv["ghsa_id"])
+        withdrawn = bool(adv.get("withdrawn_at"))
+        out.append({
+            "incident_id": f"ghsa_{ghsa[:24]}",
+            "source_url": str(adv.get("html_url") or SOURCE_ALLOWLIST["github_advisories"]["url"]),
+            "product": "python-sdk",
+            "affected_versions": ["*"],
+            "execution_mode": "any",
+            "region": "global",
+            "evidence_quality": EvidenceQuality.MAINTAINER_CONFIRMED.value,
+            "lifecycle": IncidentLifecycle.RESOLVED.value if withdrawn else IncidentLifecycle.ACTIVE.value,
+            "confidence": 0.85,
+            "summary": str(adv.get("summary") or ghsa),
+            "workaround": f"Severity={adv.get('severity', 'unknown')}",
+            "observation_date": str(adv.get("published_at") or "")[:10],
+        })
+    return out
+
+
+def discover_external_incidents(
+    *,
+    cli_home: str | None = None,
+    trigger_reason: str = "",
+    product_hint: str = "gcp",
+    cooldown_seconds: float = 900.0,
+    timeout_seconds: float = 4.0,
+    max_bytes: int = 512 * 1024,
+    fetcher: Callable[[str], tuple[Any | None, str | None]] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run bounded, rate-limited external incident discovery from verified allowlisted sources."""
+    reg = PlatformIncidentRegistry(cli_home=cli_home)
+    state_path = reg.base_dir / "fetch_state.json"
+    now_ts = time.time()
+
+    with file_lock(str(state_path)):
+        state_data: dict[str, Any] = {"last_fetch": {}}
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("last_fetch"), dict):
+                    state_data = loaded
+            except Exception:
+                state_data = {"last_fetch": {}}
+
+        hint = (product_hint or "").lower().strip()
+        if "gemini" in hint or "sdk" in hint or "model" in hint:
+            target_sources = ["pypi_google_genai", "gcp_status_incidents"]
+        elif "security" in trigger_reason.lower():
+            target_sources = ["github_advisories", "pypi_google_genai"]
+        else:
+            target_sources = ["gcp_status_incidents", "pypi_google_genai"]
+
+        sources_to_fetch: list[str] = []
+        for sname in target_sources:
+            last_t = float(state_data["last_fetch"].get(sname) or 0.0)
+            if force or (now_ts - last_t) >= max(0.0, float(cooldown_seconds)):
+                sources_to_fetch.append(sname)
+
+        if not sources_to_fetch:
+            return {
+                "status": "rate_limited",
+                "trigger_reason": trigger_reason,
+                "fetched_sources": [],
+                "recorded_count": 0,
+                "errors": [],
+            }
+
+        for sname in sources_to_fetch:
+            state_data["last_fetch"][sname] = now_ts
+        reg.base_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(str(state_path), json.dumps(state_data, indent=2) + "\n")
+
+    fetch_fn = fetcher or (lambda u: fetch_url_bounded(u, timeout_seconds=timeout_seconds, max_bytes=max_bytes))
+    recorded: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    fetched_sources: list[str] = []
+
+    for sname in sources_to_fetch:
+        spec = SOURCE_ALLOWLIST[sname]
+        data, err = fetch_fn(spec["url"])
+        if err:
+            errors.append({"source": sname, "error": err})
+            continue
+        fetched_sources.append(sname)
+        if sname == "gcp_status_incidents":
+            parsed_items = _parse_gcp_status_incidents(data)
+        elif sname == "pypi_google_genai":
+            parsed_items = _parse_pypi_google_genai(data)
+        else:
+            parsed_items = _parse_github_advisories(data)
+
+        for item in parsed_items:
+            rec = reg.record_incident(**item)
+            recorded.append(rec)
+
+    return {
+        "status": "ok" if not errors or fetched_sources else "error",
+        "trigger_reason": trigger_reason,
+        "fetched_sources": fetched_sources,
+        "recorded_count": len(recorded),
+        "errors": errors,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Bounded AGY external platform incident discovery.")
+    parser.add_argument("--cli-home", default=None)
+    parser.add_argument("--reason", default="triggered")
+    parser.add_argument("--product", default="gcp")
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args(argv)
+    res = discover_external_incidents(
+        cli_home=args.cli_home,
+        trigger_reason=args.reason,
+        product_hint=args.product,
+        force=bool(args.force),
+    )
+    print(json.dumps(res))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
