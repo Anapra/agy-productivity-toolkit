@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -396,27 +398,206 @@ def classify_observations_for_env(
     return findings, top_signal
 
 
+class RedirectPolicyError(ValueError):
+    """Privacy-safe error raised when an HTTP redirect violates URL/host/transport policy."""
+
+    def __init__(self, error_code: str):
+        super().__init__(error_code)
+        self.error_code = error_code
+
+
+_SENSITIVE_REDIRECT_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "cookie2",
+    "x-api-key",
+    "x-auth-token",
+    "x-goog-user-project",
+})
+
+
+def _is_ip_literal(host: str) -> bool:
+    clean = (host or "").strip().strip("[]")
+    if not clean:
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_external_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str] = _ALLOWED_HOSTS,
+    allowed_schemes: frozenset[str] = frozenset({"https"}),
+    allowed_ports: frozenset[int | None] = frozenset({None, 443}),
+    allow_ip_literals: bool = False,
+    initial_host: str | None = None,
+    allow_cross_host_redirects: bool = False,
+) -> tuple[bool, str]:
+    """Validate URL scheme, hostname, port, IP-literal ban, and host allowlist."""
+    raw = str(url or "")
+    if not raw or raw != raw.strip() or any(ord(ch) < 32 or ch.isspace() for ch in raw):
+        return False, "redirect_malformed_location"
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return False, "redirect_malformed_location"
+
+    if parsed.username or parsed.password or not parsed.netloc:
+        return False, "redirect_malformed_location"
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes:
+        return False, f"redirect_disallowed_scheme:{scheme or 'none'}"
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False, "redirect_malformed_location"
+
+    if not allow_ip_literals and _is_ip_literal(host):
+        return False, "redirect_disallowed_ip"
+
+    if port not in allowed_ports:
+        return False, f"redirect_disallowed_port:{port}"
+
+    allowed_l = {h.lower() for h in allowed_hosts}
+    if host not in allowed_l:
+        return False, f"disallowed_source_host:{host}"
+
+    if initial_host and not allow_cross_host_redirects and host != initial_host.lower():
+        return False, f"redirect_cross_host_denied:{host}"
+
+    return True, ""
+
+
+class _SafeAllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler enforcing HTTPS-only allowlist validation and hop limits before every hop."""
+
+    def __init__(
+        self,
+        *,
+        initial_host: str,
+        allowed_hosts: frozenset[str],
+        allowed_schemes: frozenset[str],
+        allowed_ports: frozenset[int | None],
+        allow_ip_literals: bool,
+        allow_cross_host_redirects: bool,
+        max_redirects: int = 3,
+    ):
+        super().__init__()
+        self.initial_host = initial_host
+        self.allowed_hosts = allowed_hosts
+        self.allowed_schemes = allowed_schemes
+        self.allowed_ports = allowed_ports
+        self.allow_ip_literals = allow_ip_literals
+        self.allow_cross_host_redirects = allow_cross_host_redirects
+        self.max_redirects = max(0, int(max_redirects))
+        self.redirects_followed = 0
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        self.redirects_followed += 1
+        if self.redirects_followed > self.max_redirects:
+            raise RedirectPolicyError("redirect_limit_exceeded")
+
+        raw_loc = headers.get("Location") if headers else newurl
+        if not isinstance(raw_loc, str) or not raw_loc.strip() or any(ord(c) < 32 for c in raw_loc):
+            raise RedirectPolicyError("redirect_malformed_location")
+
+        target_url = urllib.parse.urljoin(req.full_url, raw_loc.strip())
+        ok, err_code = _validate_external_url(
+            target_url,
+            allowed_hosts=self.allowed_hosts,
+            allowed_schemes=self.allowed_schemes,
+            allowed_ports=self.allowed_ports,
+            allow_ip_literals=self.allow_ip_literals,
+            initial_host=self.initial_host,
+            allow_cross_host_redirects=self.allow_cross_host_redirects,
+        )
+        if not ok:
+            raise RedirectPolicyError(err_code)
+
+        next_req = super().redirect_request(req, fp, code, msg, headers, target_url)
+        if next_req is None:
+            raise RedirectPolicyError("redirect_rejected")
+        # Strip sensitive/auth headers across redirects unconditionally
+        for hdr_dict in (next_req.headers, getattr(next_req, "unredirected_hdrs", {})):
+            for k in list(hdr_dict.keys()):
+                if str(k).lower() in _SENSITIVE_REDIRECT_HEADERS:
+                    del hdr_dict[k]
+        return next_req
+
+
 def fetch_url_bounded(
     url: str,
     *,
     timeout_seconds: float = 4.0,
     max_bytes: int = 512 * 1024,
+    max_redirects: int = 3,
+    allow_cross_host_redirects: bool = False,
+    allowed_hosts: frozenset[str] | None = None,
+    allowed_schemes: frozenset[str] = frozenset({"https"}),
+    allowed_ports: frozenset[int | None] = frozenset({None, 443}),
+    allow_ip_literals: bool = False,
+    headers: dict[str, str] | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    transport_handler: urllib.request.BaseHandler | None = None,
 ) -> tuple[Any | None, str | None]:
-    """Bounded HTTPS JSON fetch strictly restricted to SOURCE_ALLOWLIST hosts."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.netloc.lower() not in _ALLOWED_HOSTS:
-        return None, f"disallowed_source_host:{parsed.netloc}"
-
-    req = urllib.request.Request(
+    """Bounded HTTPS JSON fetch enforcing host allowlist, hop-by-hop redirect validation, and byte/time limits."""
+    eff_hosts = frozenset(allowed_hosts) if allowed_hosts is not None else _ALLOWED_HOSTS
+    ok, err_code = _validate_external_url(
         url,
-        headers={
-            "User-Agent": "agy-toolkit-env-intel/1.0",
-            "Accept": "application/json",
-        },
-        method="GET",
+        allowed_hosts=eff_hosts,
+        allowed_schemes=allowed_schemes,
+        allowed_ports=allowed_ports,
+        allow_ip_literals=allow_ip_literals,
     )
+    if not ok:
+        return None, err_code
+
+    parsed_init = urllib.parse.urlparse(url)
+    init_host = (parsed_init.hostname or "").lower()
+
+    req_headers = {"User-Agent": "agy-toolkit-env-intel/1.0", "Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+
+    redirect_handler = _SafeAllowlistRedirectHandler(
+        initial_host=init_host,
+        allowed_hosts=eff_hosts,
+        allowed_schemes=allowed_schemes,
+        allowed_ports=allowed_ports,
+        allow_ip_literals=allow_ip_literals,
+        allow_cross_host_redirects=allow_cross_host_redirects,
+        max_redirects=max_redirects,
+    )
+    handlers: list[urllib.request.BaseHandler] = [redirect_handler]
+    if transport_handler is not None:
+        handlers.append(transport_handler)
+    elif ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    opener = urllib.request.build_opener(*handlers)
+
     try:
-        with urllib.request.urlopen(req, timeout=max(0.5, float(timeout_seconds))) as resp:
+        with opener.open(req, timeout=max(0.5, float(timeout_seconds))) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else url
+            if final_url:
+                ok_final, err_final = _validate_external_url(
+                    final_url,
+                    allowed_hosts=eff_hosts,
+                    allowed_schemes=allowed_schemes,
+                    allowed_ports=allowed_ports,
+                    allow_ip_literals=allow_ip_literals,
+                    initial_host=init_host,
+                    allow_cross_host_redirects=allow_cross_host_redirects,
+                )
+                if not ok_final:
+                    return None, err_final
             status = getattr(resp, "status", 200)
             if int(status) >= 400:
                 return None, f"http_{status}"
@@ -424,6 +605,8 @@ def fetch_url_bounded(
             if len(raw) > max_bytes:
                 return None, "response_too_large"
             return json.loads(raw.decode("utf-8", errors="replace")), None
+    except RedirectPolicyError as exc:
+        return None, exc.error_code
     except urllib.error.HTTPError as exc:
         return None, f"http_{exc.code}"
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeDecodeError) as exc:
