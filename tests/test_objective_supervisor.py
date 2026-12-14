@@ -524,7 +524,7 @@ class TestObjectiveSupervisor(unittest.TestCase):
 
             # 2. Supervisor fails -> miner still runs, Stop falls back to {"decision": "stop"}
             with patch.object(universal_stop_miner, "run_stop_mine_with_stats", return_value=(0, {"workspace": str(self.ws_a), "staged_count": 1})) as m_mine, \
-                 patch("agy_toolkit.objective_supervisor.evaluate_objective_progress", side_effect=RuntimeError("sup boom")), \
+                 patch("agy_toolkit.objective_supervisor.evaluate_outcome", side_effect=RuntimeError("sup boom")), \
                  patch("sys.stdin", io.StringIO(payload_str)), \
                  patch.object(universal_stop_miner, "emit_hook_event"):
                 buf = io.StringIO()

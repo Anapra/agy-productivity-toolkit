@@ -154,9 +154,10 @@ def main():
                 from agy_toolkit.objective_supervisor import (
                     ObservationStore,
                     SupervisorState,
-                    evaluate_objective_progress,
+                    evaluate_outcome,
                     to_stop_hook_response,
                 )
+                from agy_toolkit.outcome_store import OutcomeStore
 
                 contract, contract_err, _ = resolve_or_create_session_contract(
                     payload,
@@ -178,27 +179,45 @@ def main():
                         checkpoint_path=cp_path,
                         task_summary=str(contract.get("objective_summary") or ""),
                     )
-                    sup_decision = evaluate_objective_progress(
-                        obs,
+
+                    ostore = OutcomeStore(stats["workspace"])
+                    durable = sync_contract_to_outcome_store(
                         contract,
+                        workspace_dir=stats["workspace"],
+                        session_id=sess_id,
+                        outcome_store=ostore,
+                    )
+                    cont_active = payload.get("continuationActive") is True
+                    sup_decision = evaluate_outcome(
+                        objective_id=obj_id,
                         workspace=stats["workspace"],
                         session_id=sess_id,
-                        store=store,
+                        outcome_store=ostore,
+                        observations=obs,
                         trusted_evidence=trusted_evidence,
+                        fully_idle=True,
+                        continuation_active=cont_active,
                     )
                     non_continue_out = {} if os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip() else {"decision": "stop"}
-                    if payload.get("continuationActive") is True and sup_decision.state == SupervisorState.REDIRECT:
-                        stop_out = non_continue_out
-                    else:
-                        sup_resp = to_stop_hook_response(sup_decision)
-                        stop_out = sup_resp if sup_resp.get("decision") == "continue" else non_continue_out
+                    sup_resp = to_stop_hook_response(sup_decision, continuation_active=cont_active)
+                    stop_out = sup_resp if sup_resp.get("decision") == "continue" else non_continue_out
+                    if sup_decision.state == SupervisorState.REDIRECT:
+                        try:
+                            store.record_redirect(obj_id, sess_id, sup_decision.guidance)
+                        except Exception:
+                            pass
 
                     host_dec = "continue" if stop_out.get("decision") == "continue" else "stop"
+                    refreshed = ostore.get_objective(obj_id) or durable or {}
                     sup_telemetry.update({
                         "objective_id": safe_obj,
+                        "objective_revision": int(refreshed.get("revision", sup_decision.objective_revision or 1)),
                         "contract_available": True,
-                        "criteria_readiness": str(contract.get("criteria_readiness") or "READY"),
+                        "criteria_readiness": str(refreshed.get("criteria_readiness") or contract.get("criteria_readiness") or "READY"),
+                        "criteria_summary": sup_decision.criteria_summary,
                         "evidence_count": len(trusted_evidence) + len(obs),
+                        "change_fingerprint": str(refreshed.get("current_change_fingerprint") or ""),
+                        "capture_completeness": str(refreshed.get("capture_completeness") or "unknown"),
                         "internal_decision": (
                             sup_decision.internal_decision.value
                             if getattr(sup_decision, "internal_decision", None)
@@ -214,32 +233,6 @@ def main():
                             else ""
                         ),
                     })
-
-                    # Best-effort durable sync to OutcomeStore without impacting hook SLA or mock isolation
-                    try:
-                        from agy_toolkit.outcome_store import OutcomeStore
-
-                        ostore = OutcomeStore(stats["workspace"])
-                        durable = sync_contract_to_outcome_store(
-                            contract,
-                            workspace_dir=stats["workspace"],
-                            session_id=sess_id,
-                            outcome_store=ostore,
-                        )
-                        if durable:
-                            sup_telemetry["objective_revision"] = int(durable.get("revision", 1))
-                            sup_telemetry["change_fingerprint"] = str(durable.get("current_change_fingerprint") or "")
-                            sup_telemetry["capture_completeness"] = str(durable.get("capture_completeness") or "unknown")
-                            ostore.record_redirect_decision(
-                                obj_id,
-                                decision=str(sup_telemetry["internal_decision"]),
-                                guidance=str(sup_decision.guidance or ""),
-                                host_response=stop_out,
-                                increment_redirect=False,
-                                session_id=sess_id,
-                            )
-                    except Exception as p_exc:
-                        sup_telemetry["persistence_error"] = type(p_exc).__name__
 
                     if sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE):
                         try:

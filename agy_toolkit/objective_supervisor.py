@@ -550,7 +550,7 @@ def evaluate_outcome(
         crit_counts[st] = crit_counts.get(st, 0) + 1
     crit_summary = ",".join(f"{k}={v}" for k, v in sorted(crit_counts.items())) or "none"
 
-    ev_list = list(trusted_evidence or []) + list(observations or [])
+    ev_list = _merge_observations(list(observations or []), trusted_evidence)
     last_ev = ev_list[-1] if ev_list else {}
     last_out = str(last_ev.get("outcome") or "unknown")
     cmd_success = (last_out in ("succeeded", "recovered")) if last_ev else None
@@ -626,30 +626,54 @@ def evaluate_outcome(
             adequate=False,
         )
 
-    # 2. Readiness gate (empty criteria / NEEDS_CRITERIA / VERIFICATION_PLAN_MISSING / AUTHORIZATION_REQUIRED)
+    # 1b. Objective expiration check (fail closed)
+    expires_at = obj.get("expires_at")
+    if expires_at is not None:
+        try:
+            if time.time() > float(expires_at):
+                return _finalize(
+                    state=SupervisorState.PAUSE,
+                    internal=InternalDecision.BLOCK_UNVERIFIED,
+                    reason="Objective contract expired",
+                    adequate=False,
+                )
+        except (TypeError, ValueError):
+            return _finalize(
+                state=SupervisorState.PAUSE,
+                internal=InternalDecision.BLOCK_UNVERIFIED,
+                reason="Invalid objective expires_at",
+                adequate=False,
+            )
+
+    # 1c. Active running operation preserves failure history until terminal outcome
+    if last_out == "running":
+        return _finalize(
+            state=SupervisorState.CONTINUE,
+            internal=InternalDecision.BLOCK_UNVERIFIED,
+            reason="Active operation running; preserving failure history until terminal outcome.",
+            adequate=False,
+        )
+
+    # 2. Readiness gate (AUTHORIZATION_REQUIRED fails closed immediately; other readiness states
+    # still surface environment blockers, contradictions, and repeated execution failures first)
     readiness = str(obj.get("criteria_readiness") or CriteriaReadiness.NEEDS_CRITERIA.value)
     mandatory_criteria = [c for c in criteria if c.get("mandatory", True)]
-    if readiness != CriteriaReadiness.READY.value or not mandatory_criteria:
-        target_lc = (
-            ObjectiveLifecycle.BLOCKED
-            if readiness == CriteriaReadiness.AUTHORIZATION_REQUIRED.value
-            else ObjectiveLifecycle.NEEDS_CRITERIA
-        )
+    if readiness == CriteriaReadiness.AUTHORIZATION_REQUIRED.value:
         return _finalize(
             state=SupervisorState.PAUSE,
             internal=InternalDecision.BLOCK_UNVERIFIED,
             reason=f"Objective cannot complete: criteria_readiness={readiness}",
             adequate=False,
             intervention={
-                "code": readiness if readiness != CriteriaReadiness.READY.value else "NEEDS_CRITERIA",
+                "code": readiness,
                 "objective_id": objective_id,
                 "criterion_id": "objective",
                 "inadequate_or_missing_evidence": "acceptance_criteria",
                 "reason": f"Criteria readiness is {readiness}.",
-                "required_next_action": "Establish concrete acceptance criteria and verification plan.",
-                "expected_evidence": "Ready criteria with valid verification plan.",
+                "required_next_action": "Obtain explicit structured authorization from the user before proceeding.",
+                "expected_evidence": "Valid structured authorization bound to action, scope, and objective.",
             },
-            target_lifecycle=target_lc,
+            target_lifecycle=ObjectiveLifecycle.BLOCKED,
         )
 
     # 3. Environmental / platform blockers (distinguish from implementation defects)
@@ -704,28 +728,11 @@ def evaluate_outcome(
             target_lifecycle=ObjectiveLifecycle.NEEDS_WORK,
         )
 
-    # 4. Incomplete write/change capture
-    if str(obj.get("capture_completeness") or "") == "incomplete":
-        return _redirect_or_escalate(
-            internal=InternalDecision.REDIRECT_VERIFICATION,
-            reason="Change capture is incomplete; cannot certify verification against current workspace changes.",
-            intervention={
-                "code": "INCOMPLETE_CAPTURE",
-                "objective_id": objective_id,
-                "criterion_id": "capture",
-                "inadequate_or_missing_evidence": "native_write_or_diff_capture",
-                "reason": "Workspace changes occurred without complete write/diff observation.",
-                "required_next_action": "Record full change-set snapshot and re-verify against current implementation.",
-                "expected_evidence": "Complete change-set fingerprint matching valid verification.",
-            },
-        )
-
-    # 5. Unresolved contradictions
+    # 3b. Unresolved contradictions always supersede readiness/incomplete completion
     if open_contradictions:
         c0 = open_contradictions[0]
         prev_method = str(c0.get("previous_method_id") or "")
         crit_id = str(c0.get("criterion_id") or "")
-        # Check if agent recently re-ran the discredited method
         recent_same = [
             v for v in verifs
             if v["criterion_id"] == crit_id and v["method_id"] == prev_method and v["evidence_status"] == EvidenceStatus.INADEQUATE.value
@@ -747,6 +754,79 @@ def evaluate_outcome(
                 ),
                 "required_next_action": str(c0.get("required_reassessment") or "Fix the reported defect and run a distinct adequate verification method."),
                 "expected_evidence": "Fresh VALID verification from a non-discredited method resolving the contradiction.",
+            },
+        )
+
+    # 3c. Issue-scoped trailing failures / scope denials (unrelated inspection commands never clear failures)
+    trailing_failures = 0
+    trailing_denies = 0
+    for o in reversed(ev_list):
+        outcome = str(o.get("outcome", "unknown"))
+        if outcome == "failed":
+            trailing_failures += 1
+        elif outcome == "denied":
+            trailing_denies += 1
+        elif outcome == "recovered":
+            break
+        elif outcome == "succeeded":
+            if _is_unrelated_inspection_command(o):
+                continue
+            break
+        else:
+            continue
+
+    if trailing_failures >= 2 or trailing_denies >= 2:
+        f_reason = (
+            f"Repeated scope denials ({trailing_denies})"
+            if trailing_denies >= 2
+            else f"Repeated unrecovered failures ({trailing_failures})"
+        )
+        return _redirect_or_escalate(
+            internal=InternalDecision.REDIRECT_CORRECTION,
+            reason=f_reason,
+            intervention={
+                "code": "REPEATED_SCOPE_DENIALS" if trailing_denies >= 2 else "REPEATED_ISSUE_FAILURE",
+                "objective_id": objective_id,
+                "criterion_id": "execution",
+                "inadequate_or_missing_evidence": "issue_recovery",
+                "reason": f_reason,
+                "required_next_action": "Pivot strategy and resolve the failing check or scope violation before stopping.",
+                "expected_evidence": "Valid succeeding execution addressing the failed check.",
+            },
+        )
+
+    # 4. Non-authorization readiness gate (empty criteria / NEEDS_CRITERIA / VERIFICATION_PLAN_MISSING)
+    if readiness != CriteriaReadiness.READY.value or not mandatory_criteria:
+        return _finalize(
+            state=SupervisorState.PAUSE,
+            internal=InternalDecision.BLOCK_UNVERIFIED,
+            reason=f"Objective cannot complete: criteria_readiness={readiness}",
+            adequate=False,
+            intervention={
+                "code": readiness if readiness != CriteriaReadiness.READY.value else "NEEDS_CRITERIA",
+                "objective_id": objective_id,
+                "criterion_id": "objective",
+                "inadequate_or_missing_evidence": "acceptance_criteria",
+                "reason": f"Criteria readiness is {readiness}.",
+                "required_next_action": "Establish concrete acceptance criteria and verification plan.",
+                "expected_evidence": "Ready criteria with valid verification plan.",
+            },
+            target_lifecycle=ObjectiveLifecycle.NEEDS_CRITERIA,
+        )
+
+    # 5. Incomplete write/change capture
+    if str(obj.get("capture_completeness") or "") == "incomplete":
+        return _redirect_or_escalate(
+            internal=InternalDecision.REDIRECT_VERIFICATION,
+            reason="Change capture is incomplete; cannot certify verification against current workspace changes.",
+            intervention={
+                "code": "INCOMPLETE_CAPTURE",
+                "objective_id": objective_id,
+                "criterion_id": "capture",
+                "inadequate_or_missing_evidence": "native_write_or_diff_capture",
+                "reason": "Workspace changes occurred without complete write/diff observation.",
+                "required_next_action": "Record full change-set snapshot and re-verify against current implementation.",
+                "expected_evidence": "Complete change-set fingerprint matching valid verification.",
             },
         )
 
@@ -779,9 +859,51 @@ def evaluate_outcome(
             reason = f"Mandatory criterion '{cid}' is {cst}, not VERIFIED."
             action = f"Verify '{c_first.get('description', cid)}' and record valid evidence."
 
-        return _redirect_or_escalate(
-            internal=InternalDecision.REDIRECT_VERIFICATION,
+        has_edits = any(
+            str(e.get("tool_name") or "") in {"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
+            for e in ev_list
+        )
+        has_test_run = bool(verifs) or any(
+            re.search(r"(?:pytest|unittest|npm\s+test|go\s+test|cargo\s+test)", str(e.get("command") or ""), re.I)
+            for e in ev_list
+        )
+        must_redirect = (
+            is_stale
+            or is_discredited
+            or claim_mismatch
+            or cst in (CriterionState.FAILED.value, CriterionState.DISPROVEN.value, CriterionState.BLOCKED.value, CriterionState.NEEDS_REVIEW.value)
+            or str(c_first.get("provenance") or "") in ("USER_EXPLICIT", "PROJECT_SPEC")
+            or (
+                redirect_count > 0
+                and not (
+                    obj.get("last_decision") == InternalDecision.REDIRECT_CORRECTION.value
+                    and has_test_run
+                    and last_out in ("succeeded", "recovered")
+                )
+            )
+            or (has_edits and not has_test_run)
+        )
+        if must_redirect:
+            return _redirect_or_escalate(
+                internal=InternalDecision.REDIRECT_VERIFICATION,
+                reason=reason,
+                intervention={
+                    "code": code,
+                    "objective_id": objective_id,
+                    "criterion_id": cid,
+                    "inadequate_or_missing_evidence": last_v["method_id"] if last_v else "missing_verification",
+                    "previous_method": last_v["method_id"] if last_v else "",
+                    "reason": reason,
+                    "required_next_action": action,
+                    "expected_evidence": f"Fresh VALID verification at CRITERION_VERIFIED level for '{cid}'.",
+                },
+            )
+
+        return _finalize(
+            state=SupervisorState.CONTINUE,
+            internal=InternalDecision.BLOCK_UNVERIFIED,
             reason=reason,
+            adequate=False,
             intervention={
                 "code": code,
                 "objective_id": objective_id,
