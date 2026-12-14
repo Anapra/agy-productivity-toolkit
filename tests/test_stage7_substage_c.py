@@ -101,7 +101,14 @@ class TestStage7SubstageC(unittest.TestCase):
         )
         obj_id = contract["objective_id"]
 
-        # Modify app.py and emit PostToolUse edit_file + host transcript test run
+        # Modify app.py + add correlated test_app.py and emit PostToolUse + host transcript test run
+        Path(self.ws, "tests").mkdir(exist_ok=True)
+        Path(self.ws, "tests", "test_app.py").write_text(
+            "from app import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", self.ws, "add", "tests/test_app.py"], check=True)
+        subprocess.run(["git", "-C", self.ws, "commit", "-q", "-m", "add test_app"], check=True)
         Path(self.ws, "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
         with patch("sys.stdin", io.StringIO(json.dumps({
             "conversationId": "sess-10",
@@ -119,7 +126,7 @@ class TestStage7SubstageC(unittest.TestCase):
                 "step_index": 2,
                 "type": "PLANNER_RESPONSE",
                 "created_at": "2099-01-01T00:00:02Z",
-                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q tests/test_basic.py"}}],
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q tests/test_app.py"}}],
             }) + "\n")
             fh.write(json.dumps({
                 "step_index": 3,
@@ -193,6 +200,13 @@ class TestStage7SubstageC(unittest.TestCase):
             }],
         )
         obj_id = contract["objective_id"]
+        Path(self.ws, "tests").mkdir(exist_ok=True)
+        Path(self.ws, "tests", "test_app.py").write_text(
+            "from app import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", self.ws, "add", "tests/test_app.py"], check=True)
+        subprocess.run(["git", "-C", self.ws, "commit", "-q", "-m", "add test_app"], check=True)
         Path(self.ws, "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
         with open(tp, "a", encoding="utf-8") as fh:
             # Test runs BEFORE the final edit in the same turn!
@@ -283,12 +297,24 @@ class TestStage7SubstageC(unittest.TestCase):
             "Fix tax bug",
             criteria=[{
                 "criterion_id": "crit_tests",
+                "description": "Verify tax rounding regression behaviour",
                 "type": "regression_tests",
                 "command_pattern": r"pytest",
+                "watched_paths": ["tax.py"],
                 "expected_exit_code": 0,
             }],
         )
         obj_id = contract["objective_id"]
+        Path(self.ws, "tax.py").write_text("def tax_round(x):\n    return round(x, 2)\n", encoding="utf-8")
+        Path(self.ws, "tests").mkdir(exist_ok=True)
+        Path(self.ws, "tests", "test_tax_smoke.py").write_text(
+            "from tax import tax_round\n\ndef test_tax_basic():\n    assert tax_round(1.234) == 1.23\n",
+            encoding="utf-8",
+        )
+        Path(self.ws, "tests", "test_rounding_regression.py").write_text(
+            "from tax import tax_round\n\ndef test_tax_half_up():\n    assert tax_round(2.345) == 2.35\n",
+            encoding="utf-8",
+        )
         with open(tp, "a", encoding="utf-8") as fh:
             # Model prose claiming fixed (must NOT count as contradiction or verification)
             fh.write(json.dumps({
@@ -296,7 +322,7 @@ class TestStage7SubstageC(unittest.TestCase):
                 "type": "PLANNER_RESPONSE",
                 "source": "MODEL",
                 "content": "The bug still fails if you ask me? No, user confirmed approved and all fixed!",
-                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/test_smoke.py"}}],
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/test_tax_smoke.py"}}],
             }) + "\n")
             fh.write(json.dumps({
                 "step_index": 2,
@@ -350,7 +376,7 @@ class TestStage7SubstageC(unittest.TestCase):
             fh.write(json.dumps({
                 "step_index": 4,
                 "type": "PLANNER_RESPONSE",
-                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/test_smoke.py"}}],
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/test_tax_smoke.py"}}],
             }) + "\n")
             fh.write(json.dumps({
                 "step_index": 5,

@@ -231,6 +231,7 @@ def ingest_runtime_evidence_for_stop(
         TestProvenance,
         VerificationMethodKind,
         compute_change_set,
+        inspect_test_execution,
     )
 
     ledger = EvidenceLedger(ostore)
@@ -400,8 +401,60 @@ def ingest_runtime_evidence_for_stop(
                 else str(cs.get('impl_fingerprint') or '')
             )
             test_fp_for_run = str(cs.get("test_fingerprint") or "")
+
+            # Inspect actual test files, manifest, assertions, mocks, and criterion correlation
+            test_scopes = [
+                str((c.get("spec") if isinstance(c.get("spec"), dict) else c).get("criterion_scope") or "")
+                for c, _mk in matched
+            ]
+            has_multi_scope_pair = (
+                len(matched) > 1
+                and any(s in ("defect_regression", "feature_acceptance") for s in test_scopes)
+                and any(s in ("existing_suite", "regression_suite") for s in test_scopes)
+            )
+
+            # Enforce distinct evidence between acceptance/defect_regression and regression_suite/existing_suite:
+            # A narrow single-file or single-test command cannot simultaneously verify both unless
+            # the sibling criterion already has separate VALID verification evidence.
+            sibling_has_distinct_valid = any(
+                v.get("evidence_status") == EvidenceStatus.VALID.value
+                and v.get("criterion_id") in {
+                    str(c["criterion_id"])
+                    for c in cur_criteria
+                    if str((c.get("spec") if isinstance(c.get("spec"), dict) else c).get("criterion_scope") or "")
+                    in ("defect_regression", "feature_acceptance")
+                }
+                and v.get("evidence_ref") != item["evidence_ref"]
+                for v in ledger.list_verifications(objective_id)
+            )
+
             for crit_dict, method_kind in matched:
                 cid = str(crit_dict["criterion_id"])
+                spec = crit_dict.get("spec") if isinstance(crit_dict.get("spec"), dict) else {}
+                cscope = str(spec.get("criterion_scope") or "")
+                insp = inspect_test_execution(
+                    workspace,
+                    item["command"],
+                    output=item["output"],
+                    criterion=crit_dict,
+                    observed_changed_files=observed_writes,
+                )
+                correlated = bool(insp.get("criterion_correlated"))
+                exec_files = list(insp.get("executed_test_files") or [])
+                exec_manifest = list(insp.get("test_manifest") or [])
+                eff_mock = insp.get("mock_info")
+                eff_assertions = insp.get("relevant_assertions")
+
+                if (
+                    correlated
+                    and has_multi_scope_pair
+                    and cscope in ("existing_suite", "regression_suite")
+                    and not sibling_has_distinct_valid
+                    and len(exec_files) < 2
+                    and len(exec_manifest) < 2
+                ):
+                    correlated = False
+
                 mid = _normalize_method_id(method_kind, item["command"])
                 idem = f"ver:{objective_id}:{cid}:{item['evidence_ref']}:{impl_fp_for_run}"
                 vrec = ledger.record_verification(
@@ -413,6 +466,10 @@ def ingest_runtime_evidence_for_stop(
                     exit_status=item["exit_code"],
                     command=item["command"],
                     output=item["output"],
+                    test_manifest=exec_manifest,
+                    relevant_assertions=eff_assertions,
+                    criterion_correlated=correlated,
+                    mock_info=eff_mock,
                     impl_fingerprint=impl_fp_for_run,
                     test_fingerprint=test_fp_for_run,
                     provenance=item["provenance"],

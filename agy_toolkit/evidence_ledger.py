@@ -1,10 +1,12 @@
 """Verification Evidence Ledger, Change-Set Fingerprinting & Provenance Engine (Stage 2, stdlib-only)."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 import uuid
@@ -254,16 +256,350 @@ def parse_test_counts(output: str) -> tuple[int, int, int, int]:
     return 0, 0, 0, 0
 
 
+_GENERIC_CRIT_WORDS = frozenset({
+    "and", "the", "for", "with", "that", "this", "from", "into", "when", "where",
+    "unit", "test", "tests", "suite", "regression", "affected", "existing", "pass",
+    "passes", "passing", "verify", "verified", "requested", "expected", "behaviour",
+    "behavior", "defect", "bug", "fix", "add", "check", "file", "code", "target",
+    "targeted", "run", "current", "final", "edit", "relevant", "feature", "acceptance",
+    "cover", "covering", "minimal", "without", "breaking", "assert", "assertions",
+    "manifest", "execution", "execute", "command", "after", "only", "using", "smoke",
+    "basic", "other", "project", "user", "spec", "criteria", "criterion", "mandatory",
+    "real", "live", "e2e", "integration", "via", "against", "before", "all",
+})
+
+
+def extract_test_manifest_from_command(command: str) -> list[str]:
+    """Extract explicit test files/nodes or unittest targets mentioned in a command string."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return []
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+
+    targets: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-k" and i + 1 < len(tokens):
+            i += 2
+            continue
+        base_tok = tok.split("::", 1)[0]
+        if base_tok.endswith((".py", ".js", ".ts", ".go", ".rs")) and not tok.startswith("-"):
+            clean = tok.lstrip("./")
+            if clean not in targets:
+                targets.append(clean)
+        elif i >= 2 and tokens[i - 2] == "-m" and tokens[i - 1] == "unittest" and not tok.startswith("-") and tok != "discover":
+            mod_path = tok.replace(".", "/") + ".py"
+            if mod_path not in targets:
+                targets.append(mod_path)
+        i += 1
+    return targets
+
+
+def _extract_k_expr(command: str) -> str:
+    try:
+        tokens = shlex.split(command or "", posix=True)
+    except ValueError:
+        tokens = (command or "").split()
+    for i, tok in enumerate(tokens[:-1]):
+        if tok == "-k":
+            return tokens[i + 1].strip()
+    return ""
+
+
+def _parse_python_test_file(
+    full_path: str,
+    rel_path: str,
+    *,
+    node_filter: str = "",
+    k_expr: str = "",
+    impl_stems: set[str] | None = None,
+) -> dict[str, Any]:
+    """Inspect a Python test file with AST for functions, genuine assertions, imports, and target-bypass mocks."""
+    try:
+        src = Path(full_path).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel_path)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return {"manifest": [], "assertions": 0, "imports": set(), "mock_targets": [], "bypasses_target": False}
+
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name.split(".")[0].lower())
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module.split(".")[0].lower())
+            imports.add(node.module.lower())
+
+    manifest: list[str] = []
+    total_assertions = 0
+    mock_targets: list[str] = []
+    wanted_parts = [p for p in node_filter.split("::") if p] if node_filter else []
+    k_low = k_expr.lower().strip()
+
+    def _matches_filter(func_name: str, cls_name: str = "") -> bool:
+        if wanted_parts:
+            if len(wanted_parts) == 1 and func_name != wanted_parts[0] and cls_name != wanted_parts[0]:
+                return False
+            if len(wanted_parts) >= 2 and not (cls_name == wanted_parts[0] and func_name == wanted_parts[1]):
+                return False
+        if k_low and k_low not in func_name.lower() and k_low not in cls_name.lower():
+            return False
+        return True
+
+    def _analyze_func(fnode: ast.FunctionDef | ast.AsyncFunctionDef, qual: str) -> None:
+        nonlocal total_assertions
+        manifest.append(f"{rel_path}::{qual}")
+        for sub in ast.walk(fnode):
+            if isinstance(sub, ast.Assert):
+                if not isinstance(sub.test, ast.Constant):
+                    total_assertions += 1
+            elif isinstance(sub, ast.Call):
+                fn = sub.func
+                attr_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                if attr_name.startswith("assert") or attr_name in {"raises", "warns", "fail"}:
+                    total_assertions += 1
+                if attr_name in {"patch", "setattr"} and sub.args:
+                    arg0 = sub.args[0]
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        mock_targets.append(arg0.value)
+        for dec in fnode.decorator_list:
+            if isinstance(dec, ast.Call):
+                dfn = dec.func
+                dattr = dfn.attr if isinstance(dfn, ast.Attribute) else (dfn.id if isinstance(dfn, ast.Name) else "")
+                if dattr in {"patch", "object"} and dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                    mock_targets.append(dec.args[0].value)
+
+    for top in tree.body:
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and top.name.startswith("test"):
+            if _matches_filter(top.name):
+                _analyze_func(top, top.name)
+        elif isinstance(top, ast.ClassDef) and ("Test" in top.name or _is_test_path(rel_path)):
+            for item in top.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
+                    if _matches_filter(item.name, top.name):
+                        _analyze_func(item, f"{top.name}.{item.name}")
+
+    stems = impl_stems or set()
+    bypasses_target = False
+    if stems and mock_targets:
+        for mt in mock_targets:
+            root_mod = mt.split(".", 1)[0].lower()
+            if root_mod in stems:
+                bypasses_target = True
+                break
+
+    return {
+        "manifest": manifest,
+        "assertions": total_assertions,
+        "imports": imports,
+        "mock_targets": mock_targets,
+        "bypasses_target": bypasses_target,
+    }
+
+
+def _evaluate_criterion_correlation(
+    *,
+    command: str,
+    test_manifest: list[str],
+    criterion: dict[str, Any] | None = None,
+    observed_changed_files: list[str] | None = None,
+    imported_modules: set[str] | None = None,
+    explicit_targets_only: bool = False,
+) -> tuple[bool, str]:
+    """Determine whether the executed command/manifest demonstrably correlates with the criterion."""
+    crit = criterion or {}
+    spec = crit.get("spec") if isinstance(crit.get("spec"), dict) else crit
+    ctype = str(crit.get("criterion_type") or spec.get("type") or "").strip()
+    cscope = str(spec.get("criterion_scope") or "").strip()
+    desc = str(crit.get("description") or "") + " " + str(spec.get("expected_behaviour") or "")
+    cid = str(crit.get("criterion_id") or "")
+
+    eff_manifest = list(test_manifest or []) or extract_test_manifest_from_command(command)
+    if not eff_manifest:
+        # Non-test shell command criteria can match explicit command_pattern without a test manifest
+        if ctype == "command_exit_code" and not re.search(r"\b(?:pytest|py\.test|unittest)\b", command or "", re.I):
+            return True, "non_test_command_criterion"
+        return False, "empty_test_manifest"
+
+    manifest_files = [m.split("::", 1)[0].lstrip("./") for m in eff_manifest]
+    manifest_text = " ".join(eff_manifest).lower()
+    if any("unrelated" in os.path.basename(f).lower() for f in manifest_files):
+        return False, "explicitly_unrelated_test_target"
+
+    impl_paths = [
+        p for p in list(spec.get("relevant_impl_paths") or []) + list(spec.get("watched_paths") or []) + list(observed_changed_files or [])
+        if isinstance(p, str) and p.strip() and not _is_test_path(p)
+    ]
+    test_paths = [
+        p.lstrip("./") for p in list(spec.get("relevant_test_paths") or [])
+        if isinstance(p, str) and p.strip()
+    ]
+    impl_stems = {os.path.splitext(os.path.basename(p))[0].lower() for p in impl_paths if p}
+    imports_l = {m.lower() for m in (imported_modules or set())}
+
+    # 1. Explicit test path anchor match
+    if test_paths:
+        tp_stems = {os.path.splitext(os.path.basename(p))[0].lower() for p in test_paths}
+        for mf in manifest_files:
+            mf_l = mf.lower()
+            mf_stem = os.path.splitext(os.path.basename(mf))[0].lower()
+            if mf in test_paths or mf_stem in tp_stems:
+                return True, "matched_relevant_test_path"
+
+    # 2. Implementation path / AST import correlation
+    if impl_stems:
+        if imports_l & impl_stems:
+            return True, "test_imports_relevant_impl"
+        for mf in manifest_files:
+            mf_stem = os.path.splitext(os.path.basename(mf))[0].lower()
+            for ist in impl_stems:
+                if ist in mf_stem or mf_stem in (f"test_{ist}", f"{ist}_test"):
+                    return True, "test_filename_matches_impl"
+        if cscope == "defect_regression" and any(k in manifest_text for k in ("repro", "regress", "bug", "defect")):
+            # Regression file must still overlap impl or criterion if impl stems exist
+            if imports_l & impl_stems:
+                return True, "regression_test_imports_impl"
+
+    # 3. Domain keyword correlation against criterion description / id
+    kw_tokens = {
+        w for w in re.findall(r"[a-z0-9_]{3,}", f"{desc} {cid}".lower())
+        if w not in _GENERIC_CRIT_WORDS
+    }
+    if kw_tokens:
+        for kw in kw_tokens:
+            if kw in manifest_text or any(kw in imp for imp in imports_l):
+                return True, f"matched_criterion_keyword:{kw}"
+
+    # Defect regression / feature acceptance without positive path or keyword evidence fails closed
+    if cscope in ("defect_regression", "feature_acceptance") or ctype in ("regression_tests",):
+        return False, "no_defect_or_feature_correlation"
+
+    # If impl/test anchors were specified and none matched, reject correlation
+    if impl_stems or test_paths:
+        return False, "manifest_does_not_cover_relevant_paths"
+
+    # Unscoped synthetic call where explicit_targets_only is False and non-unrelated test file was passed
+    if not explicit_targets_only and manifest_files:
+        return True, "explicit_criterion_test_file"
+    return False, "insufficient_criterion_correlation"
+
+
+def inspect_test_execution(
+    workspace_dir: str,
+    command: str,
+    *,
+    output: str = "",
+    criterion: dict[str, Any] | None = None,
+    observed_changed_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Inspect executed test files in workspace to extract real manifest, assertions, mocks, and correlation."""
+    ws_real = os.path.realpath(workspace_dir) if workspace_dir else ""
+    cmd_targets = extract_test_manifest_from_command(command)
+    k_expr = _extract_k_expr(command)
+
+    crit = criterion or {}
+    spec = crit.get("spec") if isinstance(crit.get("spec"), dict) else crit
+    impl_paths = [
+        p for p in list(spec.get("relevant_impl_paths") or []) + list(spec.get("watched_paths") or []) + list(observed_changed_files or [])
+        if isinstance(p, str) and p.strip() and not _is_test_path(p)
+    ]
+    impl_stems = {os.path.splitext(os.path.basename(p))[0].lower() for p in impl_paths if p}
+
+    is_broad_suite = not cmd_targets and bool(re.search(r"\b(?:pytest|py\.test|unittest)\b", command or "", re.I))
+    candidate_targets: list[tuple[str, str]] = []  # (rel_path, node_filter)
+    for t in cmd_targets:
+        parts = t.split("::", 1)
+        candidate_targets.append((parts[0], parts[1] if len(parts) > 1 else ""))
+
+    if is_broad_suite and ws_real and os.path.isdir(ws_real):
+        found_tests: list[str] = []
+        tests_sub = os.path.join(ws_real, "tests")
+        if os.path.isdir(tests_sub):
+            for rel in _walk_workspace_files(tests_sub, max_files=30):
+                if rel.endswith(".py") and _is_test_path(f"tests/{rel}"):
+                    found_tests.append(f"tests/{rel}")
+        for name in sorted(os.listdir(ws_real)):
+            if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
+                if os.path.isfile(os.path.join(ws_real, name)):
+                    found_tests.append(name)
+        for ft in found_tests[:30]:
+            candidate_targets.append((ft, ""))
+
+    all_manifest: list[str] = []
+    all_imports: set[str] = set()
+    all_mock_targets: list[str] = []
+    executed_files: list[str] = []
+    inspected_assertions = 0
+    inspected_file_count = 0
+    bypasses_target = False
+
+    for rel_path, nfilter in candidate_targets:
+        full_p = os.path.realpath(os.path.join(ws_real, rel_path)) if ws_real else ""
+        if ws_real and full_p.startswith(ws_real + os.sep) and os.path.isfile(full_p):
+            inspected_file_count += 1
+            if rel_path not in executed_files:
+                executed_files.append(rel_path)
+            parsed = _parse_python_test_file(
+                full_p,
+                rel_path,
+                node_filter=nfilter,
+                k_expr=k_expr,
+                impl_stems=impl_stems,
+            )
+            all_manifest.extend(parsed["manifest"])
+            inspected_assertions += int(parsed["assertions"])
+            all_imports |= set(parsed["imports"])
+            all_mock_targets.extend(parsed["mock_targets"])
+            if parsed["bypasses_target"]:
+                bypasses_target = True
+        else:
+            all_manifest.append(f"{rel_path}::{nfilter}" if nfilter else rel_path)
+            if rel_path not in executed_files:
+                executed_files.append(rel_path)
+
+    rel_assertions: int | None = inspected_assertions if inspected_file_count > 0 else None
+    mock_info = (
+        {"has_mocks": bool(all_mock_targets), "bypasses_target": bypasses_target, "mocked_targets": sorted(set(all_mock_targets))[:10]}
+        if all_mock_targets
+        else None
+    )
+
+    correlated, corr_reason = _evaluate_criterion_correlation(
+        command=command,
+        test_manifest=all_manifest,
+        criterion=crit,
+        observed_changed_files=observed_changed_files,
+        imported_modules=all_imports,
+        explicit_targets_only=(inspected_file_count == 0),
+    )
+    return {
+        "test_manifest": all_manifest,
+        "executed_test_files": executed_files,
+        "relevant_assertions": rel_assertions,
+        "mock_info": mock_info,
+        "imported_modules": sorted(all_imports),
+        "criterion_correlated": correlated,
+        "correlation_reason": corr_reason,
+        "inspected_file_count": inspected_file_count,
+    }
+
+
 def assess_verification_adequacy(
     *,
     method_kind: str,
     exit_status: int | None,
     command: str = "",
     output: str = "",
+    test_manifest: list[str] | None = None,
     tests_executed: int | None = None,
     passed_count: int | None = None,
     failed_count: int | None = None,
     relevant_assertions: int | None = None,
+    criterion_correlated: bool | None = None,
     mock_info: dict[str, Any] | None = None,
     provenance: str = TestProvenance.HOST_TRANSCRIPT.value,
     is_dry_run: bool = False,
@@ -300,6 +636,7 @@ def assess_verification_adequacy(
     t_exec = tests_executed if tests_executed is not None else parsed_exec
     t_pass = passed_count if passed_count is not None else parsed_pass
     t_fail = failed_count if failed_count is not None else parsed_fail
+    eff_manifest = list(test_manifest) if test_manifest is not None else extract_test_manifest_from_command(command)
 
     if is_test_method:
         if t_exec <= 0:
@@ -308,6 +645,18 @@ def assess_verification_adequacy(
             return VerificationLevel.TESTS_EXECUTED, EvidenceStatus.INADEQUATE, f"Tests did not pass cleanly (passed={t_pass}, failed={t_fail})"
         if relevant_assertions is not None and relevant_assertions <= 0:
             return VerificationLevel.TESTS_EXECUTED, EvidenceStatus.INADEQUATE, "Test run executed zero relevant assertions"
+        if criterion_correlated is False:
+            return (
+                VerificationLevel.TESTS_EXECUTED,
+                EvidenceStatus.INADEQUATE,
+                "Executed tests do not demonstrably exercise the target criterion or relevant paths",
+            )
+        if relevant_assertions is None and (not eff_manifest or criterion_correlated is not True):
+            return (
+                VerificationLevel.TESTS_EXECUTED,
+                EvidenceStatus.INADEQUATE,
+                "Missing test manifest, assertion evidence, and criterion correlation; cannot certify CRITERION_VERIFIED",
+            )
         if provenance == TestProvenance.AGENT_CREATED_TEST.value and method_kind == VerificationMethodKind.PROJECT_ACCEPTANCE_TESTS.value:
             return VerificationLevel.BEHAVIOUR_EXERCISED, EvidenceStatus.INADEQUATE, "Agent-created test alone cannot substitute for project/user acceptance oracle"
         if method_kind in (VerificationMethodKind.E2E_TESTS.value, VerificationMethodKind.PROJECT_ACCEPTANCE_TESTS.value, VerificationMethodKind.REGRESSION_TESTS.value):
@@ -477,6 +826,7 @@ class EvidenceLedger:
         failed_count: int | None = None,
         skipped_count: int = 0,
         relevant_assertions: int | None = None,
+        criterion_correlated: bool | None = None,
         result_summary: str = "",
         input_expected: dict[str, Any] | None = None,
         mock_info: dict[str, Any] | None = None,
@@ -534,15 +884,34 @@ class EvidenceLedger:
                 (objective_id,),
             ).fetchone()
 
+            crit_spec = json.loads(crow["spec_json"] or "{}")
+            crit_meta = {
+                "criterion_id": str(crow["criterion_id"]),
+                "description": str(crow["description"]),
+                "criterion_type": str(crow["criterion_type"]),
+                "spec": crit_spec,
+            }
+            eff_manifest = list(test_manifest) if test_manifest is not None else extract_test_manifest_from_command(command)
+            eff_corr = criterion_correlated
+            if eff_corr is None:
+                eff_corr, _ = _evaluate_criterion_correlation(
+                    command=command,
+                    test_manifest=eff_manifest,
+                    criterion=crit_meta,
+                    explicit_targets_only=False,
+                )
+
             level, status, summary_reason = assess_verification_adequacy(
                 method_kind=method_kind,
                 exit_status=exit_status,
                 command=command,
                 output=output,
+                test_manifest=eff_manifest,
                 tests_executed=tests_executed,
                 passed_count=passed_count,
                 failed_count=failed_count,
                 relevant_assertions=relevant_assertions,
+                criterion_correlated=eff_corr,
                 mock_info=mock_info,
                 provenance=provenance,
                 is_dry_run=is_dry_run,
@@ -551,7 +920,6 @@ class EvidenceLedger:
             )
 
             # Check if verification was executed against an outdated implementation fingerprint
-            crit_spec = json.loads(crow["spec_json"] or "{}")
             crit_watched = crit_spec.get("watched_paths") or []
             latest_cs_row = conn.execute(
                 "SELECT changed_files_json, capture_completeness FROM change_sets "
@@ -571,10 +939,12 @@ class EvidenceLedger:
                     for rel in cs_files
                 )
 
-            if status == EvidenceStatus.VALID and latest_cs_row:
-                if str(latest_cs_row["capture_completeness"]) == "incomplete" and _cs_intersects_criterion(latest_cs_row):
+            if latest_cs_row and str(latest_cs_row["capture_completeness"]) == "incomplete" and _cs_intersects_criterion(latest_cs_row):
+                if status == EvidenceStatus.VALID:
                     status = EvidenceStatus.INADEQUATE
                     summary_reason = "Change-capture coverage is incomplete; cannot certify evidence"
+                elif exit_status == 0 and "incomplete" not in summary_reason.lower():
+                    summary_reason = f"Change-capture coverage is incomplete ({summary_reason})"
 
             if status == EvidenceStatus.VALID and discredited:
                 status = EvidenceStatus.INADEQUATE
@@ -626,7 +996,7 @@ class EvidenceLedger:
                     criterion_id,
                     method_id,
                     method_kind,
-                    json.dumps(list(test_manifest or [])),
+                    json.dumps(list(eff_manifest)),
                     evidence_ref,
                     seq_num,
                     now,

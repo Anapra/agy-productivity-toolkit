@@ -878,6 +878,7 @@ def evaluate_outcome(
         last_v = crit_verifs[-1] if crit_verifs else None
         is_stale = cst == CriterionState.STALE.value or (last_v and last_v["evidence_status"] == EvidenceStatus.STALE.value)
         is_discredited = any(d["criterion_id"] == cid and d["status"] != "ACCEPTED" for d in discredited)
+        is_inadequate = bool(last_v and last_v["evidence_status"] == EvidenceStatus.INADEQUATE.value)
         claim_mismatch = bool(_COMPLETION_CLAIM_RE.search(agent_claim_text or ""))
 
         if is_stale:
@@ -888,6 +889,10 @@ def evaluate_outcome(
             code = "REPEATED_VERIFICATION_METHOD"
             reason = f"Prior verification method for '{cid}' is discredited."
             action = "Use an alternative, adequate verification method."
+        elif is_inadequate:
+            code = "INADEQUATE_VERIFICATION"
+            reason = f"Verification for '{cid}' is INADEQUATE: {last_v.get('result_summary') or 'insufficient evidence'}."
+            action = f"Run correlated verification with real assertions for '{cid}'."
         elif claim_mismatch:
             code = "CLAIM_MISMATCH"
             reason = f"Agent prose claimed completion while criterion '{cid}' is {cst}."
@@ -905,20 +910,19 @@ def evaluate_outcome(
             re.search(r"(?:pytest|unittest|npm\s+test|go\s+test|cargo\s+test)", str(e.get("command") or ""), re.I)
             for e in ev_list
         )
+        is_correction_recovery = (
+            obj.get("last_decision") == InternalDecision.REDIRECT_CORRECTION.value
+            and has_test_run
+            and last_out in ("succeeded", "recovered")
+        )
         must_redirect = (
             is_stale
             or is_discredited
+            or (is_inadequate and not is_correction_recovery)
             or claim_mismatch
             or cst in (CriterionState.FAILED.value, CriterionState.DISPROVEN.value, CriterionState.BLOCKED.value, CriterionState.NEEDS_REVIEW.value)
             or str(c_first.get("provenance") or "") in ("USER_EXPLICIT", "PROJECT_SPEC")
-            or (
-                redirect_count > 0
-                and not (
-                    obj.get("last_decision") == InternalDecision.REDIRECT_CORRECTION.value
-                    and has_test_run
-                    and last_out in ("succeeded", "recovered")
-                )
-            )
+            or (redirect_count > 0 and not is_correction_recovery)
             or (has_edits and not has_test_run)
         )
         if must_redirect:

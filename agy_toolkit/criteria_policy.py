@@ -196,7 +196,53 @@ def _detect_test_command(workspace_dir: str) -> str:
             return "pytest"
         if os.path.isfile(os.path.join(ws, "package.json")):
             return "npm test"
+        try:
+            if any(
+                os.path.isfile(os.path.join(ws, n)) and (n.startswith("test_") or n.endswith("_test.py"))
+                for n in os.listdir(ws)
+            ):
+                return r"(?:pytest|unittest)"
+        except OSError:
+            pass
     return "pytest"
+
+
+_MENTIONED_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.(?:py|js|ts|tsx|go|rs|java|yaml|yml|toml|json|sql|sh))\b"
+)
+
+
+def _extract_relevant_paths_from_text(
+    requirements_text: str,
+    workspace_dir: str,
+) -> tuple[list[str], list[str]]:
+    """Return `(relevant_impl_paths, relevant_test_paths)` without fabricating missing paths."""
+    impl_paths: list[str] = []
+    test_paths: list[str] = []
+    ws_real = os.path.realpath(workspace_dir) if workspace_dir else ""
+    for m in _MENTIONED_FILE_RE.finditer(requirements_text or ""):
+        raw = m.group(1).strip("./")
+        base = os.path.basename(raw).lower()
+        is_test = (
+            raw.lower().startswith("tests/")
+            or "/tests/" in raw.lower()
+            or base.startswith("test_")
+            or base.endswith("_test.py")
+            or ".test." in base
+            or ".spec." in base
+        )
+        if is_test:
+            if raw not in test_paths:
+                test_paths.append(raw)
+        else:
+            if raw not in impl_paths:
+                impl_paths.append(raw)
+            if ws_real:
+                stem = os.path.splitext(base)[0]
+                for cand in (f"tests/test_{stem}.py", f"test_{stem}.py", f"tests/{stem}_test.py"):
+                    if os.path.isfile(os.path.join(ws_real, cand)) and cand not in test_paths:
+                        test_paths.append(cand)
+    return impl_paths, test_paths
 
 
 def _extract_explicit_user_criteria(
@@ -267,30 +313,53 @@ def _default_criteria_for_task_type(
         return [], questions, {}
 
     if task_type == TaskType.BUG_FIX:
+        impl_paths, test_paths = _extract_relevant_paths_from_text(text, workspace_dir)
         criteria = [
             {
                 "criterion_id": "bug_repro_and_regression",
-                "description": "Reproduce defect where feasible, add regression check, and verify expected behaviour.",
+                "description": "Verify targeted regression check covering reported defect behaviour and affected paths passes after final edit.",
                 "criterion_type": "regression_tests",
                 "type": "regression_tests",
+                "criterion_scope": "defect_regression",
+                "required_method": "regression_tests",
+                "required_level": 5,
+                "require_live_e2e": False,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": test_paths,
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
-                "expected_behaviour": "Regression test fails before fix or directly covers defect boundary and passes after final edit.",
+                "expected_behaviour": f"Regression test exercising defect behaviour ({text[:140]}) fails before fix or directly asserts fixed behaviour after final edit.",
+                "evidence_needed": "Passing regression test execution with identifiable test manifest, relevant assertions, and defect/path correlation.",
             },
             {
                 "criterion_id": "affected_tests_pass",
-                "description": f"Affected existing test suite passes ({test_cmd}).",
-                "criterion_type": "command_exit_code",
-                "type": "command_exit_code",
+                "description": f"Affected existing project test suite passes ({test_cmd}).",
+                "criterion_type": "unit_tests",
+                "type": "unit_tests",
+                "criterion_scope": "existing_suite",
+                "required_method": "unit_tests",
+                "required_level": 5,
+                "require_live_e2e": False,
                 "command_pattern": test_cmd,
                 "expected_exit_code": 0,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": test_paths,
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
+                "expected_behaviour": "Existing relevant project tests execute and pass against the current implementation.",
+                "evidence_needed": "Passing suite execution covering affected module/tests with non-zero relevant assertions.",
             },
         ]
         plan = {
             "required_methods": ["regression_tests", "unit_tests"],
-            "steps": ["Reproduce defect", "Apply minimal fix", "Run regression and affected unit tests"],
+            "steps": [
+                "Reproduce defect where feasible",
+                "Apply minimal fix",
+                "Run defect-targeted regression check with assertions",
+                "Run affected existing test suite",
+            ],
         }
         return criteria, questions, plan
 
@@ -298,24 +367,43 @@ def _default_criteria_for_task_type(
         if _BEHAVIOUR_CHANGE_HINT_RE.search(text):
             questions.append("Behavioural changes appear implied during refactoring; confirm whether external outputs should change.")
             return [], questions, {}
+        impl_paths, test_paths = _extract_relevant_paths_from_text(text, workspace_dir)
         criteria = [
             {
                 "criterion_id": "preserve_observable_behaviour",
                 "description": f"Preserve externally observable behaviour; existing tests pass ({test_cmd}).",
-                "criterion_type": "command_exit_code",
-                "type": "command_exit_code",
+                "criterion_type": "unit_tests",
+                "type": "unit_tests",
+                "criterion_scope": "existing_suite",
+                "required_method": "unit_tests",
+                "required_level": 5,
+                "require_live_e2e": False,
                 "command_pattern": test_cmd,
                 "expected_exit_code": 0,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": test_paths,
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
+                "expected_behaviour": "Externally observable behaviour remains unchanged across existing tests.",
+                "evidence_needed": "Passing relevant unit tests with non-zero assertions after final edit.",
             },
             {
                 "criterion_id": "verify_structural_change",
                 "description": "Verify intended structural change and static checks without regression.",
                 "criterion_type": "static_analysis",
                 "type": "static_analysis",
+                "criterion_scope": "static_analysis",
+                "required_method": "static_analysis",
+                "required_level": 2,
+                "require_live_e2e": False,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": [],
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
+                "expected_behaviour": "Static analysis / lint / type checks pass cleanly after refactoring.",
+                "evidence_needed": "Passing static check invocation against current implementation.",
             },
         ]
         plan = {
@@ -328,31 +416,48 @@ def _default_criteria_for_task_type(
         if len(text.split()) < 4:
             questions.append("Feature scope, inputs/outputs, and acceptance conditions are underspecified.")
             return [], questions, {}
+        impl_paths, test_paths = _extract_relevant_paths_from_text(text, workspace_dir)
         criteria = [
             {
                 "criterion_id": "feature_acceptance_tests",
-                "description": "Verify requested inputs, outputs, and acceptance behaviour via targeted tests.",
+                "description": "Verify requested feature inputs, outputs, and acceptance behaviour via targeted tests.",
                 "criterion_type": "unit_tests",
                 "type": "unit_tests",
-                "command_pattern": test_cmd,
-                "expected_exit_code": 0,
+                "criterion_scope": "feature_acceptance",
+                "required_method": "unit_tests",
+                "required_level": 5,
+                "require_live_e2e": False,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": test_paths,
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
+                "expected_behaviour": f"Targeted acceptance tests verify requested behaviour ({text[:140]}) with concrete assertions.",
+                "evidence_needed": "Passing feature-specific tests exercising new/modified behaviour with non-zero assertions.",
             },
             {
                 "criterion_id": "feature_regression_suite",
-                "description": f"Existing relevant regression tests pass ({test_cmd}).",
-                "criterion_type": "command_exit_code",
-                "type": "command_exit_code",
+                "description": f"Existing relevant regression tests pass ({test_cmd}) without breaking existing behaviour.",
+                "criterion_type": "regression_tests",
+                "type": "regression_tests",
+                "criterion_scope": "regression_suite",
+                "required_method": "regression_tests",
+                "required_level": 5,
+                "require_live_e2e": False,
                 "command_pattern": test_cmd,
                 "expected_exit_code": 0,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": test_paths,
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
+                "expected_behaviour": "Existing project regression suite runs separately or across full suite and passes.",
+                "evidence_needed": "Separate regression suite execution or full multi-file suite evidence with assertions.",
             },
         ]
         plan = {
             "required_methods": ["unit_tests", "regression_tests"],
-            "steps": ["Implement feature", "Add acceptance tests", "Run test suite"],
+            "steps": ["Implement feature", "Add and run targeted feature acceptance tests", "Run existing regression test suite"],
         }
         return criteria, questions, plan
 
