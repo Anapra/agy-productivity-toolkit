@@ -388,7 +388,8 @@ class OutcomeStore:
                 finally:
                     if conn is not None:
                         conn.close()
-                    self._fix_db_perms()
+                    if write:
+                        self._fix_db_perms()
                     fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
         except sqlite3.Error as exc:
             raise PersistenceUnavailableError(f"SQLite persistence error: {exc}") from exc
@@ -983,8 +984,10 @@ class OutcomeStore:
         increment_redirect: bool = False,
         session_id: str = "",
         expected_revision: int | None = None,
+        target_lifecycle: str | ObjectiveLifecycle | None = None,
+        transition_reason: str = "",
     ) -> dict[str, Any]:
-        """Persist supervisor decision and host response without conflating them."""
+        """Atomically persist supervisor decision, host response, and optional lifecycle transition."""
         now = time.time()
         with self._tx(write=True) as conn:
             obj = self._load_objective_conn(conn, objective_id)
@@ -993,17 +996,57 @@ class OutcomeStore:
             cur_rev = int(obj["revision"])
             if expected_revision is not None and cur_rev != expected_revision:
                 raise RevisionConflictError(f"Objective {objective_id} revision conflict")
+
+            cur_state = ObjectiveLifecycle(obj["lifecycle_state"])
+            next_state = cur_state
+            comp_reason = obj["completion_reason"]
+            block_reason = obj["blockage_reason"]
+
+            if target_lifecycle is not None:
+                target = ObjectiveLifecycle(target_lifecycle)
+                if target != cur_state:
+                    if cur_state == ObjectiveLifecycle.COMPLETED and target != ObjectiveLifecycle.SUPERSEDED:
+                        # Enforce COMPLETED -> REOPENED -> target transition invariant atomically
+                        if target not in LEGAL_OBJECTIVE_TRANSITIONS.get(ObjectiveLifecycle.REOPENED, frozenset()):
+                            raise InvalidTransitionError(f"Illegal objective transition: REOPENED -> {target.value}")
+                        comp_reason = ""
+                        block_reason = transition_reason
+                    elif target not in LEGAL_OBJECTIVE_TRANSITIONS.get(cur_state, frozenset()):
+                        raise InvalidTransitionError(f"Illegal objective transition: {cur_state.value} -> {target.value}")
+
+                    if target == ObjectiveLifecycle.COMPLETED:
+                        readiness = obj["criteria_readiness"]
+                        if readiness != "READY":
+                            raise InvalidTransitionError(f"Cannot complete objective with criteria_readiness={readiness}")
+                        mandatory_criteria = [c for c in obj["criteria"] if c.get("mandatory", True)]
+                        if not mandatory_criteria:
+                            raise InvalidTransitionError("Cannot complete objective with zero mandatory criteria")
+                        unmet = [c["criterion_id"] for c in mandatory_criteria if c["state"] != CriterionState.VERIFIED.value]
+                        if unmet:
+                            raise InvalidTransitionError(f"Cannot complete objective with unverified mandatory criteria: {unmet}")
+                        comp_reason = transition_reason
+                    elif target in (ObjectiveLifecycle.BLOCKED, ObjectiveLifecycle.NEEDS_WORK):
+                        block_reason = transition_reason
+                    elif target == ObjectiveLifecycle.REOPENED:
+                        comp_reason = ""
+                        block_reason = transition_reason
+                    next_state = target
+
             new_rc = int(obj["redirect_count"]) + (1 if increment_redirect else 0)
             new_guidance = guidance if guidance else obj["last_guidance"]
             new_rev = cur_rev + 1
             conn.execute(
                 """
                 UPDATE objectives
-                SET redirect_count = ?, last_guidance = ?, last_decision = ?,
+                SET lifecycle_state = ?, completion_reason = ?, blockage_reason = ?,
+                    redirect_count = ?, last_guidance = ?, last_decision = ?,
                     last_host_response_json = ?, revision = ?, updated_at = ?
                 WHERE objective_id = ? AND revision = ?
                 """,
                 (
+                    next_state.value,
+                    comp_reason,
+                    block_reason,
                     new_rc,
                     new_guidance,
                     decision,
@@ -1014,6 +1057,18 @@ class OutcomeStore:
                     cur_rev,
                 ),
             )
+            if next_state != cur_state:
+                self._append_event(
+                    conn,
+                    objective_id=objective_id,
+                    objective_revision=new_rev,
+                    event_type="OBJECTIVE_TRANSITION",
+                    from_state=cur_state.value,
+                    to_state=next_state.value,
+                    session_id=session_id,
+                    payload={"reason": transition_reason},
+                    created_at=now,
+                )
             self._append_event(
                 conn,
                 objective_id=objective_id,

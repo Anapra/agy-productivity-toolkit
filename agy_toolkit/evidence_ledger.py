@@ -91,6 +91,14 @@ def _is_test_path(rel_path: str) -> bool:
     )
 
 
+_INTERNAL_GIT_IGNORE_PREFIXES = (
+    ".agy/",
+    ".agents/staging/",
+    ".agents/telemetry/",
+    ".antigravitycli/",
+)
+
+
 def _git_modified_files(ws_real: str) -> tuple[bool, dict[str, str]]:
     """Return `(is_git_repo, {rel_path: status_code})` for tracked/untracked changes."""
     if not os.path.exists(os.path.join(ws_real, ".git")):
@@ -114,8 +122,10 @@ def _git_modified_files(ws_real: str) -> tuple[bool, dict[str, str]]:
             if " -> " in rel:
                 rel = rel.split(" -> ", 1)[1].strip()
             rel = rel.strip('"')
-            if rel:
-                changes[rel] = status
+            norm_rel = rel.replace("\\", "/")
+            if not rel or norm_rel.startswith(_INTERNAL_GIT_IGNORE_PREFIXES):
+                continue
+            changes[rel] = status
         return True, changes
     except Exception:
         return False, {}

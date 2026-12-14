@@ -3,8 +3,10 @@
 Universal Stop Hook: Candidate Pattern Miner
 Thin wrapper over agy_toolkit.miner_core with zero-PII latency telemetry.
 """
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 from typing import Any
@@ -94,6 +96,445 @@ def _run_or_defer_efficiency_advisory(workspace_dir: str, new_steps_delta: int =
     return 0
 
 
+_WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"})
+_TEST_CMD_RE = re.compile(r"\b(?:pytest|py\.test|unittest|npm\s+test|go\s+test|cargo\s+test|vitest|jest)\b", re.I)
+
+
+def _normalize_method_id(method_kind: str, command: str) -> str:
+    compact = re.sub(r"\s+", " ", (command or "").strip())
+    if not compact:
+        return method_kind
+    return f"{method_kind}:{compact[:80]}"
+
+
+def _correlate_post_tool_records(
+    workspace: str,
+    session_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Load, deduplicate, and strictly correlate PostToolUse records for the session."""
+    from agy_toolkit.post_tool_use import load_post_tool_records
+
+    raw = load_post_tool_records(workspace, session_id)
+    correlated: list[dict[str, Any]] = []
+    obs_items: list[dict[str, Any]] = []
+    gaps: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for rec in raw:
+        if not isinstance(rec, dict):
+            continue
+        rec_sess = str(rec.get("session_id") or "").strip()
+        if rec_sess and session_id and rec_sess != session_id:
+            if "ambiguous_post_tool_correlation" not in gaps:
+                gaps.append("ambiguous_post_tool_correlation")
+            continue
+        tcid = str(rec.get("tool_call_id") or "").strip()
+        step_idx = rec.get("step_idx")
+        ts = rec.get("ts")
+        tname = str(rec.get("tool_name") or "").strip()
+        if not tcid and step_idx is None:
+            if "ambiguous_post_tool_correlation" not in gaps:
+                gaps.append("ambiguous_post_tool_correlation")
+            continue
+        dedup_key = (tcid or f"step:{step_idx}:{ts}", tname)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        correlated.append(rec)
+
+        outcome = str(rec.get("outcome") or "unknown")
+        if outcome == "unknown":
+            if tname == "run_command" and "unclassified_command_outcome" not in gaps:
+                gaps.append("unclassified_command_outcome")
+            elif tname.startswith("mcp_") and "mcp_capture_incomplete" not in gaps:
+                gaps.append("mcp_capture_incomplete")
+            elif tname in _WRITE_TOOLS and "unverified_write_outcome" not in gaps:
+                gaps.append("unverified_write_outcome")
+
+        obs_entry: dict[str, Any] = {
+            "source": "post_tool_use",
+            "trusted_host_verified": True,
+            "tool_name": tname,
+            "tool_call_id": tcid,
+            "outcome": outcome,
+            "command": str(rec.get("command_summary") or ""),
+            "exit_code": rec.get("command_exit_code"),
+            "output_excerpt": str(rec.get("result_summary") or ""),
+            "changed_paths": list(rec.get("changed_paths") or []),
+            "ts": float(ts) if isinstance(ts, (int, float)) else 0.0,
+        }
+        if step_idx is not None:
+            obs_entry["step_index"] = step_idx
+        obs_items.append(obs_entry)
+
+    return correlated, obs_items, gaps
+
+
+def _match_command_to_criteria(cmd: str, criteria: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
+    """Return `[(criterion_dict, method_kind)]` matched by a command invocation."""
+    from agy_toolkit.evidence_ledger import VerificationMethodKind
+
+    is_test_cmd = bool(_TEST_CMD_RE.search(cmd or ""))
+    matches: list[tuple[dict[str, Any], str]] = []
+    for c in criteria:
+        spec = c.get("spec") if isinstance(c.get("spec"), dict) else {}
+        ctype = str(c.get("criterion_type") or spec.get("type") or "").strip()
+        pattern = str(c.get("command_pattern") or spec.get("command_pattern") or "").strip()
+
+        if pattern:
+            try:
+                if not re.search(pattern, cmd):
+                    continue
+            except re.error:
+                if pattern not in cmd:
+                    continue
+            if ctype == "e2e_tests" or spec.get("require_live_e2e") or c.get("require_live_e2e"):
+                matches.append((c, VerificationMethodKind.E2E_TESTS.value))
+            elif ctype in (
+                VerificationMethodKind.UNIT_TESTS.value,
+                VerificationMethodKind.PROJECT_ACCEPTANCE_TESTS.value,
+                VerificationMethodKind.REGRESSION_TESTS.value,
+                VerificationMethodKind.INTEGRATION_TESTS.value,
+                VerificationMethodKind.STATIC_ANALYSIS.value,
+                VerificationMethodKind.SECURITY_CHECKS.value,
+                VerificationMethodKind.DATA_RECONCILIATION.value,
+            ):
+                matches.append((c, ctype))
+            elif is_test_cmd:
+                matches.append((c, VerificationMethodKind.UNIT_TESTS.value))
+            else:
+                matches.append((c, VerificationMethodKind.COMMAND_EXECUTION.value))
+            continue
+
+        if is_test_cmd and ctype in ("regression_tests", "unit_tests", "e2e_tests", "integration_tests", "project_acceptance_tests"):
+            matches.append((c, ctype))
+        elif ctype == "static_analysis" and re.search(r"\b(?:ruff|flake8|mypy|pylint|pyright|eslint|tsc)\b", cmd, re.I):
+            matches.append((c, VerificationMethodKind.STATIC_ANALYSIS.value))
+    return matches
+
+
+def ingest_runtime_evidence_for_stop(
+    *,
+    ostore: Any,
+    objective_id: str,
+    workspace: str,
+    session_id: str,
+    durable_obj: dict[str, Any],
+    trusted_evidence: list[dict[str, Any]],
+    tp_stats: dict[str, Any],
+) -> dict[str, Any]:
+    """Ingest change sets, PostToolUse records, verifications, and user contradictions into OutcomeStore."""
+    from agy_toolkit.contradiction_memory import ContradictionMemory, detect_user_contradiction_from_steps
+    from agy_toolkit.evidence_ledger import (
+        EvidenceLedger,
+        EvidenceStatus,
+        TestProvenance,
+        VerificationMethodKind,
+        compute_change_set,
+    )
+
+    ledger = EvidenceLedger(ostore)
+    cm = ContradictionMemory(ostore)
+    criteria = list(durable_obj.get("criteria") or [])
+
+    correlated_ptu, ptu_obs, capture_gaps = _correlate_post_tool_records(workspace, session_id)
+
+    observed_writes: list[str] = []
+    write_positions: list[tuple[int, float]] = []
+    for ev in trusted_evidence:
+        if ev.get("tool_name") in _WRITE_TOOLS and ev.get("outcome") != "failed":
+            tp = str(ev.get("target_path") or "").strip()
+            if tp:
+                observed_writes.append(tp)
+            write_positions.append((int(ev.get("step_index") or 0), float(ev.get("ts") or 0.0)))
+    for rec in correlated_ptu:
+        if rec.get("tool_name") in _WRITE_TOOLS and rec.get("outcome") != "failed":
+            for cp in rec.get("changed_paths") or []:
+                s_cp = str(cp or "").strip()
+                if s_cp and not s_cp.startswith("["):
+                    observed_writes.append(s_cp)
+            write_positions.append((int(rec.get("step_idx") or 0), float(rec.get("ts") or 0.0)))
+
+    # Scoped watched paths: criterion watched paths + observed writes (never full-repo non-git walk)
+    scoped_paths: list[str] = list(observed_writes)
+    for c in criteria:
+        spec = c.get("spec") if isinstance(c.get("spec"), dict) else {}
+        for wp in spec.get("watched_paths") or []:
+            if isinstance(wp, str) and wp.strip():
+                scoped_paths.append(wp.strip())
+        if spec.get("type") == "path_exists" and spec.get("path"):
+            scoped_paths.append(str(spec["path"]).strip())
+    scoped_paths = sorted(set(scoped_paths))
+
+    is_git_ws = os.path.exists(os.path.join(os.path.realpath(workspace), ".git"))
+    if scoped_paths:
+        cs = compute_change_set(
+            workspace,
+            watched_paths=scoped_paths,
+            observed_writes=observed_writes,
+            require_write_observation=is_git_ws,
+        )
+    elif is_git_ws:
+        cs = compute_change_set(
+            workspace,
+            watched_paths=None,
+            observed_writes=observed_writes,
+            require_write_observation=True,
+        )
+    else:
+        cs = {
+            "workspace": os.path.realpath(workspace),
+            "is_git": False,
+            "files": {},
+            "impl_fingerprint": "",
+            "test_fingerprint": "",
+            "fingerprint": "unwatched_empty",
+            "capture_completeness": "complete",
+            "missing_sources": [],
+        }
+
+    if capture_gaps:
+        merged_missing = sorted(set(list(cs.get("missing_sources") or []) + capture_gaps))
+        cs["missing_sources"] = merged_missing
+        cs["capture_completeness"] = "incomplete"
+
+    prev_fp = str(durable_obj.get("current_change_fingerprint") or "")
+    prev_comp = str(durable_obj.get("capture_completeness") or "unknown")
+    cs_res: dict[str, Any] = {}
+    has_material_cs = cs["fingerprint"] != "unwatched_empty" or bool(capture_gaps) or bool(observed_writes)
+    if has_material_cs and (cs["fingerprint"] != prev_fp or cs["capture_completeness"] != prev_comp or observed_writes or capture_gaps):
+        cs_key = f"cs:{objective_id}:{cs['fingerprint']}:{cs['capture_completeness']}"
+        cs_res = ledger.record_change_set(
+            objective_id,
+            cs,
+            session_id=session_id,
+            source="stop_ingestion",
+            idempotency_key=cs_key,
+        )
+
+    latest_write_pos = max(write_positions) if write_positions else (0, 0.0)
+
+    # Build chronological event timeline: (step_index, ts, order_bias, kind, data)
+    timeline: list[tuple[int, float, int, str, dict[str, Any]]] = []
+    for cd in detect_user_contradiction_from_steps(list(tp_stats.get("new_user_steps") or [])):
+        s_idx = int(cd.get("step_index") or 0)
+        timeline.append((s_idx, 0.0, 0, "contradiction", cd))
+
+    # Command evidence from host transcript (preferred) + non-duplicate PostToolUse
+    transcript_cmd_keys: set[tuple[int, str]] = set()
+    for ev in trusted_evidence:
+        if ev.get("tool_name") == "run_command" and ev.get("command"):
+            s_idx = int(ev.get("step_index") or 0)
+            t_val = float(ev.get("ts") or 0.0)
+            cmd_str = str(ev["command"])
+            transcript_cmd_keys.add((s_idx, cmd_str))
+            timeline.append((s_idx, t_val, 1, "verification_cmd", {
+                "command": cmd_str,
+                "exit_code": ev.get("exit_code"),
+                "output": str(ev.get("output_excerpt") or ""),
+                "provenance": TestProvenance.HOST_TRANSCRIPT.value,
+                "evidence_ref": f"transcript:{objective_id}:step:{s_idx}:{hashlib.sha256(cmd_str.encode()).hexdigest()[:8]}",
+                "step_index": s_idx,
+                "ts": t_val,
+            }))
+    for rec in correlated_ptu:
+        if rec.get("tool_name") == "run_command" and rec.get("command_summary"):
+            s_idx = int(rec.get("step_idx") or 0) if rec.get("step_idx") is not None else 0
+            cmd_s = str(rec["command_summary"])
+            if (s_idx, cmd_s) in transcript_cmd_keys and rec.get("command_exit_code") is not None:
+                continue
+            t_val = float(rec.get("ts") or 0.0)
+            tcid = str(rec.get("tool_call_id") or f"step_{s_idx}")
+            timeline.append((s_idx, t_val, 1, "verification_cmd", {
+                "command": cmd_s,
+                "exit_code": rec.get("command_exit_code"),
+                "output": str(rec.get("result_summary") or ""),
+                "provenance": TestProvenance.POST_TOOL_USE.value,
+                "evidence_ref": f"ptu:{tcid}",
+                "step_index": s_idx,
+                "ts": t_val,
+            }))
+
+    timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    latest_claim = str(tp_stats.get("latest_agent_claim") or "")
+    verifs_recorded = 0
+    contradictions_recorded = 0
+
+    for step_idx, _t_val, _bias, kind, item in timeline:
+        if kind == "contradiction":
+            cur_obj = ostore.get_objective(objective_id) or durable_obj
+            cur_criteria = list(cur_obj.get("criteria") or [])
+            cur_verifs = ledger.list_verifications(objective_id)
+            verified_cids = [c["criterion_id"] for c in cur_criteria if c.get("state") == "VERIFIED"]
+            if not verified_cids:
+                verified_cids = list({v["criterion_id"] for v in cur_verifs})
+            if not verified_cids and cur_criteria:
+                verified_cids = [str(cur_criteria[0]["criterion_id"])]
+            text_sig = hashlib.sha256(str(item["text"]).encode("utf-8")).hexdigest()[:12]
+            for cid in verified_cids:
+                idem = f"ctr:{objective_id}:{cid}:{step_idx}:{text_sig}"
+                cm.record_user_contradiction(
+                    objective_id=objective_id,
+                    criterion_id=cid,
+                    user_correction=str(item["text"]),
+                    source="USER_REJECTED_VERIFICATION",
+                    previous_claim=latest_claim or str(cur_obj.get("completion_reason") or ""),
+                    user_supplied_repro=bool(item.get("has_repro")),
+                    repro_evidence_ref=f"transcript:{objective_id}:step:{step_idx}",
+                    session_id=session_id,
+                    idempotency_key=idem,
+                )
+                contradictions_recorded += 1
+        elif kind == "verification_cmd":
+            cur_obj = ostore.get_objective(objective_id) or durable_obj
+            cur_criteria = list(cur_obj.get("criteria") or [])
+            matched = _match_command_to_criteria(item["command"], cur_criteria)
+            if not matched:
+                continue
+            ev_pos = (int(item.get("step_index") or 0), float(item.get("ts") or 0.0))
+            edited_after = bool(write_positions and (latest_write_pos[0] > ev_pos[0] or (latest_write_pos[0] == ev_pos[0] and latest_write_pos[1] > ev_pos[1])))
+            impl_fp_for_run = (
+                f"pre_final_edit:{cs.get('impl_fingerprint') or '0'}"
+                if edited_after
+                else str(cs.get('impl_fingerprint') or '')
+            )
+            test_fp_for_run = str(cs.get("test_fingerprint") or "")
+            for crit_dict, method_kind in matched:
+                cid = str(crit_dict["criterion_id"])
+                mid = _normalize_method_id(method_kind, item["command"])
+                idem = f"ver:{objective_id}:{cid}:{item['evidence_ref']}:{impl_fp_for_run}"
+                vrec = ledger.record_verification(
+                    objective_id=objective_id,
+                    criterion_id=cid,
+                    method_id=mid,
+                    method_kind=method_kind,
+                    evidence_ref=item["evidence_ref"],
+                    exit_status=item["exit_code"],
+                    command=item["command"],
+                    output=item["output"],
+                    impl_fingerprint=impl_fp_for_run,
+                    test_fingerprint=test_fp_for_run,
+                    provenance=item["provenance"],
+                    session_id=session_id,
+                    idempotency_key=idem,
+                )
+                verifs_recorded += 1
+                if vrec.get("evidence_status") == EvidenceStatus.VALID.value:
+                    for open_ctr in cm.list_contradictions(objective_id, unresolved_only=True):
+                        if open_ctr.get("criterion_id") != cid:
+                            continue
+                        try:
+                            cm.resolve_contradiction(
+                                contradiction_id=open_ctr["contradiction_id"],
+                                resolving_verification_id=vrec["verification_id"],
+                                session_id=session_id,
+                            )
+                        except Exception:
+                            pass
+                elif item["exit_code"] not in (None, 0) and not edited_after:
+                    for open_ctr in cm.list_contradictions(objective_id, unresolved_only=True):
+                        if open_ctr.get("criterion_id") != cid:
+                            continue
+                        if not open_ctr.get("user_supplied_repro") and not open_ctr.get("agy_reproduced"):
+                            try:
+                                cm.record_agy_reproduction(
+                                    contradiction_id=open_ctr["contradiction_id"],
+                                    repro_evidence_ref=item["evidence_ref"],
+                                    session_id=session_id,
+                                )
+                            except Exception:
+                                pass
+
+    # Check safe workspace path_exists criteria that weren't verified by a command
+    cur_obj = ostore.get_objective(objective_id) or durable_obj
+    ws_real = os.path.realpath(workspace)
+    for c in cur_obj.get("criteria") or []:
+        spec = c.get("spec") if isinstance(c.get("spec"), dict) else {}
+        if str(c.get("criterion_type") or spec.get("type") or "") != "path_exists":
+            continue
+        raw_p = str(spec.get("path") or "").strip()
+        if not raw_p:
+            continue
+        cand = os.path.realpath(raw_p if os.path.isabs(raw_p) else os.path.join(ws_real, raw_p))
+        if not (cand == ws_real or cand.startswith(ws_real + os.sep)):
+            continue
+        if os.path.exists(cand) and c.get("state") != "VERIFIED":
+            cid = str(c["criterion_id"])
+            fp_tag = cs.get("fingerprint") or "exists"
+            ledger.record_verification(
+                objective_id=objective_id,
+                criterion_id=cid,
+                method_id=f"path_exists:{os.path.relpath(cand, ws_real)}",
+                method_kind=VerificationMethodKind.COMMAND_EXECUTION.value,
+                evidence_ref=f"path_exists:{os.path.relpath(cand, ws_real)}",
+                exit_status=0,
+                impl_fingerprint=str(cs.get("impl_fingerprint") or ""),
+                test_fingerprint=str(cs.get("test_fingerprint") or ""),
+                provenance=TestProvenance.HOST_TRANSCRIPT.value,
+                session_id=session_id,
+                idempotency_key=f"ver_path:{objective_id}:{cid}:{fp_tag}",
+            )
+            verifs_recorded += 1
+
+    # Deduplicate PTU observations already represented identically in trusted_evidence
+    dedup_ptu_obs = [
+        p for p in ptu_obs
+        if not (
+            p.get("tool_name") == "run_command"
+            and p.get("command")
+            and (int(p.get("step_index") or 0), str(p.get("command") or "")) in transcript_cmd_keys
+            and p.get("exit_code") is not None
+        )
+    ]
+
+    # Summarize ledger / contradiction state in a single read transaction
+    freshness = "none"
+    ctr_status = "none"
+    is_fresh_empty = int(durable_obj.get("revision") or 1) == 1 and verifs_recorded == 0 and contradictions_recorded == 0 and not cs_res
+    if not is_fresh_empty:
+        try:
+            with ostore._tx(write=False) as conn:
+                v_statuses = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT evidence_status FROM verification_records WHERE objective_id = ?",
+                        (objective_id,),
+                    ).fetchall()
+                }
+                c_rows = conn.execute(
+                    "SELECT dispute_status, repro_state FROM contradictions WHERE objective_id = ? ORDER BY rowid DESC",
+                    (objective_id,),
+                ).fetchall()
+            if EvidenceStatus.STALE.value in v_statuses:
+                freshness = "stale"
+            elif EvidenceStatus.DISPUTED.value in v_statuses:
+                freshness = "disputed"
+            elif EvidenceStatus.INADEQUATE.value in v_statuses:
+                freshness = "inadequate"
+            elif EvidenceStatus.VALID.value in v_statuses:
+                freshness = "valid"
+            open_repros = [str(r[1]) for r in c_rows if str(r[0]) == "UNRESOLVED"]
+            if open_repros:
+                ctr_status = f"unresolved:{open_repros[0]}"
+            elif c_rows:
+                ctr_status = "resolved"
+        except Exception:
+            pass
+    return {
+        "ptu_obs": dedup_ptu_obs,
+        "ptu_count": len(correlated_ptu),
+        "verifications_recorded": verifs_recorded,
+        "contradictions_recorded": contradictions_recorded,
+        "stale_verifications": list(cs_res.get("stale_verifications") or []),
+        "verification_freshness": freshness,
+        "contradiction_status": ctr_status,
+        "capture_completeness": cs.get("capture_completeness", "unknown"),
+        "missing_sources": list(cs.get("missing_sources") or []),
+        "latest_agent_claim": latest_claim,
+    }
+
+
 def main():
     if os.environ.get("AGY_DISABLE_HOOKS") == "1":
         print(json.dumps({"decision": "stop"}))
@@ -164,6 +605,7 @@ def main():
                     stats["workspace"],
                     private_dir=config.get_private_dir(),
                     create=True,
+                    sync_store=False,
                 )
                 if contract and not contract_err:
                     obj_id = str(contract.get("objective_id", "default"))
@@ -174,9 +616,11 @@ def main():
                     obs = store.load(objective_id=obj_id, session_id=sess_id)
                     tp_path = str(payload.get("transcriptPath", "") or "").strip()
                     cp_path = str(store.auth_dir / f"tp_cp_{safe_obj}_{safe_sess}.json")
+                    tp_stats: dict[str, Any] = {}
                     trusted_evidence = extract_trusted_evidence_from_transcript(
                         tp_path,
                         checkpoint_path=cp_path,
+                        stats_out=tp_stats,
                         task_summary=str(contract.get("objective_summary") or ""),
                     )
 
@@ -187,14 +631,25 @@ def main():
                         session_id=sess_id,
                         outcome_store=ostore,
                     )
+                    ingest_summary = ingest_runtime_evidence_for_stop(
+                        ostore=ostore,
+                        objective_id=obj_id,
+                        workspace=stats["workspace"],
+                        session_id=sess_id,
+                        durable_obj=durable,
+                        trusted_evidence=trusted_evidence,
+                        tp_stats=tp_stats,
+                    )
+                    all_obs = list(obs) + list(ingest_summary.get("ptu_obs") or [])
                     cont_active = payload.get("continuationActive") is True
                     sup_decision = evaluate_outcome(
                         objective_id=obj_id,
                         workspace=stats["workspace"],
                         session_id=sess_id,
                         outcome_store=ostore,
-                        observations=obs,
+                        observations=all_obs,
                         trusted_evidence=trusted_evidence,
+                        agent_claim_text=str(ingest_summary.get("latest_agent_claim") or ""),
                         fully_idle=True,
                         continuation_active=cont_active,
                     )
@@ -215,9 +670,12 @@ def main():
                         "contract_available": True,
                         "criteria_readiness": str(refreshed.get("criteria_readiness") or contract.get("criteria_readiness") or "READY"),
                         "criteria_summary": sup_decision.criteria_summary,
-                        "evidence_count": len(trusted_evidence) + len(obs),
+                        "evidence_count": len(trusted_evidence) + len(all_obs),
+                        "ptu_records_loaded": int(ingest_summary.get("ptu_count", 0)),
                         "change_fingerprint": str(refreshed.get("current_change_fingerprint") or ""),
-                        "capture_completeness": str(refreshed.get("capture_completeness") or "unknown"),
+                        "capture_completeness": str(refreshed.get("capture_completeness") or ingest_summary.get("capture_completeness") or "unknown"),
+                        "verification_freshness": str(ingest_summary.get("verification_freshness") or "none"),
+                        "contradiction_status": str(ingest_summary.get("contradiction_status") or "none"),
                         "internal_decision": (
                             sup_decision.internal_decision.value
                             if getattr(sup_decision, "internal_decision", None)
@@ -370,6 +828,9 @@ def extract_trusted_evidence_from_transcript(
 
     if stats_out is not None:
         stats_out["records_read"] = 0
+        stats_out["new_user_steps"] = []
+        stats_out["new_evidence"] = []
+        stats_out["latest_agent_claim"] = ""
     root = allowed_root or os.environ.get("AGY_CLI_HOME", "").strip() or os.path.expanduser("~/.gemini/antigravity-cli")
     tp_real = validate_transcript_path(tp_path, root)
     if not tp_real:
@@ -437,6 +898,17 @@ def extract_trusted_evidence_from_transcript(
         if is_initial_read and task_summary:
             steps = _slice_steps_to_current_task(steps, task_summary)
 
+        if stats_out is not None:
+            stats_out["new_user_steps"] = [s for s in steps if s.get("type") in ("USER_INPUT", "user")]
+            for s in reversed(steps):
+                if s.get("type") in ("PLANNER_RESPONSE", "assistant", "model"):
+                    raw_resp = str(s.get("content") or s.get("text") or "").strip()
+                    if not raw_resp and isinstance(s.get("plannerResponse"), dict):
+                        raw_resp = str(s["plannerResponse"].get("response") or "").strip()
+                    if raw_resp:
+                        stats_out["latest_agent_claim"] = raw_resp[:800]
+                        break
+
         new_evidence: list[dict] = []
         _WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
         for inv, res_step in _pair_invocations_with_results(steps):
@@ -483,6 +955,8 @@ def extract_trusted_evidence_from_transcript(
             new_evidence.append(ev_item)
 
         combined = _bound_evidence_list(cached_evidence + new_evidence)
+        if stats_out is not None:
+            stats_out["new_evidence"] = new_evidence
         if checkpoint_path:
             import tempfile
 

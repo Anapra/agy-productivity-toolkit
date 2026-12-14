@@ -585,22 +585,18 @@ def evaluate_outcome(
         host_resp = to_stop_hook_response(dec, continuation_active=continuation_active)
         dec.host_response = host_resp
         try:
-            if target_lifecycle is not None and obj["lifecycle_state"] != target_lifecycle.value:
-                ostore.transition_objective(
-                    objective_id,
-                    target_lifecycle,
-                    expected_revision=rev,
-                    reason=reason,
-                    session_id=session_id,
-                )
-            ostore.record_redirect_decision(
+            updated_obj = ostore.record_redirect_decision(
                 objective_id,
                 decision=internal.value,
                 guidance=guidance,
                 host_response=host_resp,
                 increment_redirect=increment_redirect,
                 session_id=session_id,
+                expected_revision=rev,
+                target_lifecycle=target_lifecycle,
+                transition_reason=reason,
             )
+            dec.objective_revision = int(updated_obj.get("revision") or rev)
         except Exception as exc:
             # Never fabricate completion on persistence failure
             if internal == InternalDecision.ALLOW_COMPLETION:
@@ -699,9 +695,28 @@ def evaluate_outcome(
 
     ledger = EvidenceLedger(ostore)
     cm = ContradictionMemory(ostore)
-    open_contradictions = cm.list_contradictions(objective_id, unresolved_only=True)
-    verifs = ledger.list_verifications(objective_id)
-    discredited = cm.list_discredited_methods(objective_id)
+    with ostore._tx(write=False) as conn:
+        open_contradictions = [
+            cm._row_to_contra(r)
+            for r in conn.execute(
+                "SELECT * FROM contradictions WHERE objective_id = ? AND dispute_status = 'UNRESOLVED' ORDER BY correction_ts ASC, rowid ASC",
+                (objective_id,),
+            ).fetchall()
+        ]
+        verifs = [
+            ledger._row_to_verif(r)
+            for r in conn.execute(
+                "SELECT * FROM verification_records WHERE objective_id = ? ORDER BY sequence_num ASC",
+                (objective_id,),
+            ).fetchall()
+        ]
+        discredited = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM discredited_methods WHERE objective_id = ?",
+                (objective_id,),
+            ).fetchall()
+        ]
 
     def _redirect_or_escalate(
         *,

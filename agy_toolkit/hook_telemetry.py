@@ -74,6 +74,7 @@ ALLOWED_HOOK_KEYS: dict[str, frozenset[str]] = {
         "criteria_readiness",
         "criteria_summary",
         "evidence_count",
+        "ptu_records_loaded",
         "change_fingerprint",
         "capture_completeness",
         "verification_freshness",
