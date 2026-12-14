@@ -235,12 +235,26 @@ def resolve_or_create_session_contract(
 
     next_seq = prev_seq + 1
     obj_id = _build_task_objective_id(safe_sess, next_seq)
+
+    from agy_toolkit.criteria_policy import derive_acceptance_criteria
+
+    ws_target = targets[0] if targets else workspace_dir
+    derived = derive_acceptance_criteria(user_obj, workspace_dir=ws_target)
     contract: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "source": "host_session_context",
         "task_seq": next_seq,
         "objective_id": obj_id,
         "objective_summary": user_obj[:200],
+        "original_requirements": user_obj,
+        "task_type": derived["task_type"],
+        "requirement_provenance": derived["requirement_provenance"],
+        "criteria_readiness": derived["readiness"],
+        "verification_plan": derived["verification_plan"],
+        "require_live_e2e": derived["require_live_e2e"],
+        "requires_authorization": derived["requires_authorization"],
+        "clarification_questions": derived["clarification_questions"],
+        "derived_criteria": derived["criteria"],
         "permitted_targets": targets,
         "on_ask": "ask",
         "max_redirects": 2,
@@ -270,7 +284,78 @@ def resolve_or_create_session_contract(
     except Exception:
         return None, None, None
 
+    try:
+        sync_contract_to_outcome_store(contract, workspace_dir=ws_target, session_id=raw_sess)
+    except Exception:
+        pass
+
     return contract, None, sess_contract_path
+
+
+def sync_contract_to_outcome_store(
+    contract: dict[str, Any],
+    *,
+    workspace_dir: str,
+    session_id: str = "",
+) -> dict[str, Any] | None:
+    """Persist or bind a contract dict into the durable OutcomeStore."""
+    from agy_toolkit.criteria_policy import CriteriaReadiness, derive_acceptance_criteria
+    from agy_toolkit.outcome_store import ObjectiveLifecycle, OutcomeStore
+
+    obj_id = str(contract.get("objective_id") or "").strip()
+    if not obj_id:
+        return None
+    store = OutcomeStore(workspace_dir)
+    existing = store.get_objective(obj_id)
+    if existing is not None:
+        if session_id and session_id not in existing.get("associated_sessions", []):
+            return store.associate_session(obj_id, session_id)
+        return existing
+
+    reqs = str(contract.get("original_requirements") or contract.get("objective_summary") or obj_id)
+    explicit_sc = contract.get("success_criteria") if isinstance(contract.get("success_criteria"), list) else None
+    derived_list = contract.get("derived_criteria") if isinstance(contract.get("derived_criteria"), list) else None
+    if explicit_sc:
+        derived = derive_acceptance_criteria(reqs, workspace_dir=workspace_dir, explicit_criteria=explicit_sc)
+    elif derived_list is not None:
+        derived = {
+            "task_type": contract.get("task_type", "unknown"),
+            "readiness": contract.get("criteria_readiness", CriteriaReadiness.NEEDS_CRITERIA.value),
+            "requirement_provenance": contract.get("requirement_provenance", "AGENT_PROPOSED"),
+            "require_live_e2e": bool(contract.get("require_live_e2e", False)),
+            "requires_authorization": bool(contract.get("requires_authorization", False)),
+            "criteria": derived_list,
+            "verification_plan": contract.get("verification_plan") or {},
+        }
+    else:
+        derived = derive_acceptance_criteria(reqs, workspace_dir=workspace_dir)
+
+    readiness = str(derived["readiness"])
+    if readiness == CriteriaReadiness.AUTHORIZATION_REQUIRED.value:
+        lc_state = ObjectiveLifecycle.BLOCKED
+    elif readiness in (CriteriaReadiness.NEEDS_CRITERIA.value, CriteriaReadiness.VERIFICATION_PLAN_MISSING.value):
+        lc_state = ObjectiveLifecycle.NEEDS_CRITERIA
+    else:
+        lc_state = ObjectiveLifecycle.ACTIVE
+
+    return store.create_objective(
+        objective_id=obj_id,
+        title=str(contract.get("objective_summary") or reqs)[:240],
+        original_requirements=reqs,
+        explicit_constraints=list(contract.get("explicit_constraints") or []),
+        requirement_provenance=str(derived["requirement_provenance"]),
+        task_type=str(derived["task_type"]),
+        lifecycle_state=lc_state,
+        criteria_readiness=readiness,
+        criteria=list(derived["criteria"]),
+        verification_plan=dict(derived["verification_plan"]),
+        permitted_targets=list(contract.get("permitted_targets") or [os.path.realpath(workspace_dir)]),
+        max_redirects=int(contract.get("max_redirects", 2)),
+        session_id=session_id,
+        require_live_e2e=bool(derived["require_live_e2e"]),
+        requires_authorization=bool(derived["requires_authorization"]),
+        expires_at=contract.get("expires_at"),
+    )
 
 
 def _resolve_path(raw_path: str, cwd: str) -> str:
