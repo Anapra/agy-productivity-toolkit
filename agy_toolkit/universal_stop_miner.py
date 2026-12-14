@@ -783,7 +783,7 @@ def main():
                         "evidence_count": len(trusted_evidence) + len(all_obs),
                         "ptu_records_loaded": int(ingest_summary.get("ptu_count", 0)),
                         "change_fingerprint": eff_fp,
-                        "capture_completeness": str(refreshed.get("capture_completeness") or ingest_summary.get("capture_completeness") or "unknown"),
+                        "capture_completeness": str(ingest_summary.get("capture_completeness") or refreshed.get("capture_completeness") or "unknown"),
                         "verification_freshness": str(ingest_summary.get("verification_freshness") or "none"),
                         "contradiction_status": str(ingest_summary.get("contradiction_status") or "none"),
                         "env_classification": str((top_env_signal or {}).get("env_class") or (top_env_signal or {}).get("category") or "none"),

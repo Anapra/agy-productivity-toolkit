@@ -1,11 +1,11 @@
 # Stage 0 — Antigravity Host Contract Matrix, Architecture Map, and Migration Assessment
 
-**Date:** 2026-12-14  
-**Repository Base:** `origin/main` (`86c433d15f5c37ec63522b46f155e1c0726aeb60`)  
-**Release Tag (Preserved):** `v2.1.0` (`daeecac7f4a563c283d554aea1d61666d19063f8`)  
-**Installed Antigravity CLI:** `agy` `1.5.30` (`~/.local/bin/agy`)  
-**Installed Production Toolkit:** `agy-productivity-toolkit` `2.1.0` in `~/.local/share/agy-toolkit/venv` (built from wheel matching `86c433d`, untouched and isolated)  
-**Development Worktree / Branch:** `<worktree>/agy-outcome-supervisor` on `feat/outcome-supervisor`
+- **Date:** 2026-12-14
+- **Repository Base:** `origin/main` (`86c433d15f5c37ec63522b46f155e1c0726aeb60`)
+- **Release Tag (Preserved):** `v2.1.0` (`daeecac7f4a563c283d554aea1d61666d19063f8`)
+- **Installed Antigravity CLI:** `agy` `1.5.30` (`~/.local/bin/agy`)
+- **Installed Production Toolkit:** `agy-productivity-toolkit` `2.1.0` in `~/.local/share/agy-toolkit/venv` (built from wheel matching `86c433d`, untouched and isolated)
+- **Development Worktree / Branch:** `<worktree>/agy-outcome-supervisor` on `feat/outcome-supervisor`
 
 ---
 
