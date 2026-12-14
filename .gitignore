@@ -30,3 +30,4 @@ history/
 telemetry/
 tmp/
 agy_eval_*/
+.agy-eval/

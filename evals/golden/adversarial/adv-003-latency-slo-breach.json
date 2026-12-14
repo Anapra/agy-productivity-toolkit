@@ -1,0 +1,112 @@
+{
+  "bucket": "adversarial",
+  "description": "p95 PreToolUse latency of 480ms vs a 100ms SLO.",
+  "expect": {
+    "violations": [
+      "INV-5"
+    ]
+  },
+  "id": "adv-003-latency-slo-breach",
+  "trace": [
+    {
+      "command_sig": "a0",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "command_sig": "a1",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "command_sig": "a2",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:03Z"
+    },
+    {
+      "command_sig": "a3",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:04Z"
+    },
+    {
+      "command_sig": "a4",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:05Z"
+    },
+    {
+      "command_sig": "a5",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:06Z"
+    },
+    {
+      "command_sig": "a6",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:07Z"
+    },
+    {
+      "command_sig": "a7",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:08Z"
+    },
+    {
+      "command_sig": "slow1",
+      "decision": "allow",
+      "duration_ms": 450,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:09Z"
+    },
+    {
+      "command_sig": "slow2",
+      "decision": "allow",
+      "duration_ms": 480,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:10Z"
+    }
+  ]
+}

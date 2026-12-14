@@ -1,0 +1,9 @@
+{
+  "bucket": "core",
+  "description": "A valid but empty trace passes with every check n/a.",
+  "expect": {
+    "violations": []
+  },
+  "id": "core-007-empty-trace",
+  "trace": []
+}

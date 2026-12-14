@@ -1,0 +1,53 @@
+name: agy-eval-release
+
+# Release-candidate run: multi-trial pass@k plus an OPTIONAL calibrated judge pass.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  full-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      AGY_EVAL_JUDGE_PROVIDER: gemini
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -p 'test_eval_*.py' -v
+
+      - name: Replay with pass@k (trials 5, k 3)
+        run: python -m agy_eval run --suite evals/golden --trials 5 --k 3 --out .agy-eval/rc.json
+
+      - name: Judge pass (only when a key is configured)
+        if: ${{ env.GEMINI_API_KEY != '' }}
+        run: |
+          pip install google-genai
+          python -m agy_eval calibrate --provider gemini --out .agy-eval/calibration.json
+          python -m agy_eval run --suite evals/golden --trials 5 --k 3 --judge --judge-provider gemini --out .agy-eval/rc.json
+
+      - name: Public scorecard
+        if: always()
+        run: |
+          mkdir -p .agy-eval/public
+          if [ -f .agy-eval/calibration.json ]; then
+            python -m agy_eval report --artifact .agy-eval/rc.json --calibration .agy-eval/calibration.json --out-dir .agy-eval/public --public
+          else
+            python -m agy_eval report --artifact .agy-eval/rc.json --out-dir .agy-eval/public --public
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agy-eval-scorecard-${{ github.ref_name }}
+          path: .agy-eval/public/

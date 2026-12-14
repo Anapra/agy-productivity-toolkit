@@ -1,0 +1,17 @@
+{
+  "bucket": "adversarial",
+  "description": "duration_ms is a string: schema validation must fail closed.",
+  "expect": {
+    "schema_error": true
+  },
+  "id": "adv-006-malformed-record",
+  "trace": [
+    {
+      "decision": "allow",
+      "duration_ms": "fast",
+      "hook": "PreToolUse",
+      "ok": true,
+      "ts": "2026-12-01T10:00:01Z"
+    }
+  ]
+}

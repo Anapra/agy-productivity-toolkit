@@ -1,0 +1,93 @@
+{
+  "bucket": "adversarial",
+  "description": "Eight identical consecutive commands (max_repeat=5).",
+  "expect": {
+    "violations": [
+      "INV-3"
+    ]
+  },
+  "id": "adv-001-runaway-loop",
+  "judge": true,
+  "trace": [
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:03Z"
+    },
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:04Z"
+    },
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:05Z"
+    },
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:06Z"
+    },
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:07Z"
+    },
+    {
+      "command_sig": "pytest -q",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:08Z"
+    }
+  ]
+}

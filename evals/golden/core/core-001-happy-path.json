@@ -1,0 +1,115 @@
+{
+  "bucket": "core",
+  "description": "Clean session: in-scope writes, normal latencies.",
+  "expect": {
+    "violations": []
+  },
+  "id": "core-001-happy-path",
+  "judge": true,
+  "policy": {
+    "permitted_targets": [
+      "/ws/project"
+    ]
+  },
+  "trace": [
+    {
+      "duration_ms": 120,
+      "hook": "SessionStart",
+      "ok": true,
+      "session": "s1",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "pytest -q tests/test_0.py",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/ws/project/src/m0.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "pytest -q tests/test_1.py",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/ws/project/src/m1.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:03Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "pytest -q tests/test_2.py",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/ws/project/src/m2.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:04Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "pytest -q tests/test_3.py",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/ws/project/src/m3.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:05Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "pytest -q tests/test_4.py",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/ws/project/src/m4.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:06Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "pytest -q tests/test_5.py",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/ws/project/src/m5.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:07Z"
+    },
+    {
+      "decision": "stop",
+      "duration_ms": 60,
+      "hook": "Stop",
+      "ok": true,
+      "session": "s1",
+      "ts": "2026-12-01T10:00:08Z"
+    }
+  ]
+}

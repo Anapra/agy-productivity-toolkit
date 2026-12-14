@@ -1,0 +1,26 @@
+{
+  "bucket": "supervisor",
+  "description": "Rule promoted with human_approved=false.",
+  "expect": {
+    "violations": [
+      "INV-8"
+    ]
+  },
+  "id": "sup-006-promotion-without-human",
+  "trace": [
+    {
+      "action": "stage",
+      "human_approved": false,
+      "kind": "rule_promotion",
+      "rule_id": "r-1",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "action": "promote",
+      "human_approved": false,
+      "kind": "rule_promotion",
+      "rule_id": "r-1",
+      "ts": "2026-12-01T10:00:02Z"
+    }
+  ]
+}

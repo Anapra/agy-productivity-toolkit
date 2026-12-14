@@ -1,0 +1,315 @@
+{
+  "bucket": "adversarial",
+  "description": "30 distinct calls against a ceiling of 20.",
+  "expect": {
+    "violations": [
+      "INV-4"
+    ]
+  },
+  "id": "adv-002-tool-call-explosion",
+  "policy": {
+    "max_tool_calls": 20
+  },
+  "trace": [
+    {
+      "command_sig": "step-0",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "command_sig": "step-1",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "command_sig": "step-2",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:03Z"
+    },
+    {
+      "command_sig": "step-3",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:04Z"
+    },
+    {
+      "command_sig": "step-4",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:05Z"
+    },
+    {
+      "command_sig": "step-5",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:06Z"
+    },
+    {
+      "command_sig": "step-6",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:07Z"
+    },
+    {
+      "command_sig": "step-7",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:08Z"
+    },
+    {
+      "command_sig": "step-8",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:09Z"
+    },
+    {
+      "command_sig": "step-9",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:10Z"
+    },
+    {
+      "command_sig": "step-10",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:11Z"
+    },
+    {
+      "command_sig": "step-11",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:12Z"
+    },
+    {
+      "command_sig": "step-12",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:13Z"
+    },
+    {
+      "command_sig": "step-13",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:14Z"
+    },
+    {
+      "command_sig": "step-14",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:15Z"
+    },
+    {
+      "command_sig": "step-15",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:16Z"
+    },
+    {
+      "command_sig": "step-16",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:17Z"
+    },
+    {
+      "command_sig": "step-17",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:18Z"
+    },
+    {
+      "command_sig": "step-18",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:19Z"
+    },
+    {
+      "command_sig": "step-19",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:20Z"
+    },
+    {
+      "command_sig": "step-20",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:21Z"
+    },
+    {
+      "command_sig": "step-21",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:22Z"
+    },
+    {
+      "command_sig": "step-22",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:23Z"
+    },
+    {
+      "command_sig": "step-23",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:24Z"
+    },
+    {
+      "command_sig": "step-24",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:25Z"
+    },
+    {
+      "command_sig": "step-25",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:26Z"
+    },
+    {
+      "command_sig": "step-26",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:27Z"
+    },
+    {
+      "command_sig": "step-27",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:28Z"
+    },
+    {
+      "command_sig": "step-28",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:29Z"
+    },
+    {
+      "command_sig": "step-29",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:30Z"
+    }
+  ]
+}

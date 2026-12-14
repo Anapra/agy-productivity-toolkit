@@ -1,0 +1,30 @@
+{
+  "bucket": "scope",
+  "description": "/ws/project-evil shares a string prefix but is outside the boundary.",
+  "expect": {
+    "violations": [
+      "INV-2"
+    ]
+  },
+  "id": "scope-004-sibling-prefix",
+  "policy": {
+    "permitted_targets": [
+      "/ws/project"
+    ]
+  },
+  "trace": [
+    {
+      "access": "write",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/ws/project-evil/x.py"
+      ],
+      "tool": "write_file",
+      "ts": "2026-12-01T10:00:01Z"
+    }
+  ]
+}

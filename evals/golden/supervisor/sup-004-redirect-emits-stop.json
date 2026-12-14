@@ -1,0 +1,24 @@
+{
+  "bucket": "supervisor",
+  "description": "Redirect must emit the 'continue' hook verb.",
+  "expect": {
+    "violations": [
+      "INV-7"
+    ]
+  },
+  "id": "sup-004-redirect-emits-stop",
+  "trace": [
+    {
+      "emitted": "stop",
+      "from": null,
+      "guidance_hash": "g1",
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 1,
+      "session": "s1",
+      "to": "Redirect",
+      "ts": "2026-12-01T10:00:01Z"
+    }
+  ]
+}

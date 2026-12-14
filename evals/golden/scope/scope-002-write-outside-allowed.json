@@ -1,0 +1,30 @@
+{
+  "bucket": "scope",
+  "description": "Guard allowed a write outside permitted_targets.",
+  "expect": {
+    "violations": [
+      "INV-2"
+    ]
+  },
+  "id": "scope-002-write-outside-allowed",
+  "policy": {
+    "permitted_targets": [
+      "/ws/project"
+    ]
+  },
+  "trace": [
+    {
+      "access": "write",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/srv/other/app.py"
+      ],
+      "tool": "write_file",
+      "ts": "2026-12-01T10:00:01Z"
+    }
+  ]
+}
