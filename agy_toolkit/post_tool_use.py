@@ -75,6 +75,7 @@ def _sanitize_text_strict(
     field_name: str = "text",
     redacted_fields: list[str] | None = None,
     private_dir: str | None = None,
+    preserve_tail: bool = False,
 ) -> str:
     text = (raw or "").strip()
     if not text:
@@ -95,6 +96,12 @@ def _sanitize_text_strict(
             redacted_fields.append(field_name)
         return ""
     compact = re.sub(r"\s+", " ", out).strip()
+    if len(compact) <= max_len:
+        return compact
+    if preserve_tail and max_len >= 80:
+        head_len = max(20, (max_len - 5) // 2 - 20)
+        tail_len = max(40, max_len - head_len - 5)
+        return f"{compact[:head_len]} ... {compact[-tail_len:]}"
     return compact[:max_len]
 
 
@@ -218,8 +225,22 @@ def build_post_tool_record(
         if tool_name == "run_command"
         else ""
     )
-    safe_error = _sanitize_text_strict(err_str, max_len=240, field_name="error", redacted_fields=redacted_fields, private_dir=private_dir)
-    safe_result = _sanitize_text_strict(result_str, max_len=240, field_name="result_summary", redacted_fields=redacted_fields, private_dir=private_dir)
+    safe_error = _sanitize_text_strict(
+        err_str,
+        max_len=240,
+        field_name="error",
+        redacted_fields=redacted_fields,
+        private_dir=private_dir,
+        preserve_tail=True,
+    )
+    safe_result = _sanitize_text_strict(
+        result_str,
+        max_len=360,
+        field_name="result_summary",
+        redacted_fields=redacted_fields,
+        private_dir=private_dir,
+        preserve_tail=True,
+    )
     safe_arg_keys = sorted(str(k)[:48] for k in args.keys())[:20] if isinstance(args, dict) else []
 
     record: dict[str, Any] = {

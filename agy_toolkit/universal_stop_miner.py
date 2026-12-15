@@ -1114,7 +1114,7 @@ def extract_trusted_evidence_from_transcript(
                 "outcome": "succeeded" if code == 0 else "failed",
                 "command": str(inv["command"]),
                 "exit_code": code,
-                "output_excerpt": _excerpt(content_str, max_len=400),
+                "output_excerpt": _excerpt(content_str, max_len=600, preserve_tail=True),
             }
             if res_step.get("step_index") is not None:
                 ev_item["step_index"] = res_step.get("step_index")

@@ -339,16 +339,22 @@ def evaluate_turn_text(unwrapped, patterns=None, min_len=DEFAULT_MIN_LEN, max_le
     return hits, False
 
 
-def _excerpt_with_redaction_flag(text, max_len=160):
+def _excerpt_with_redaction_flag(text, max_len=160, *, preserve_tail=False):
     raw = text or ""
     if has_secret_content(raw):
         return "[REDACTED: credential/secret]", True
     compact = re.sub(r"\s+", " ", raw.strip())
+    if len(compact) <= max_len:
+        return compact, False
+    if preserve_tail and max_len >= 80:
+        head_len = max(20, (max_len - 5) // 2 - 40)
+        tail_len = max(40, max_len - head_len - 5)
+        return f"{compact[:head_len]} ... {compact[-tail_len:]}", False
     return compact[:max_len], False
 
 
-def _excerpt(text, max_len=160):
-    excerpt_text, _ = _excerpt_with_redaction_flag(text, max_len=max_len)
+def _excerpt(text, max_len=160, *, preserve_tail=False):
+    excerpt_text, _ = _excerpt_with_redaction_flag(text, max_len=max_len, preserve_tail=preserve_tail)
     return excerpt_text
 
 

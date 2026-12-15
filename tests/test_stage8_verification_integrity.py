@@ -332,6 +332,105 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
         self.assertEqual(v_stale2["evidence_status"], EvidenceStatus.STALE.value)
         _ = v_stale
 
+    def test_verbose_pytest_tail_summary_preserved_in_post_tool_and_transcript(self) -> None:
+        from agy_toolkit.evidence_ledger import parse_test_counts
+        from agy_toolkit.post_tool_use import build_post_tool_record
+
+        long_pytest_stdout = (
+            "Command exited with code 0.\n\nCommand output:\n"
+            + "=" * 60 + " test session starts " + "=" * 60 + "\n"
+            + "platform linux -- Python 3.12.3, pytest-9.0.2, pluggy-1.6.0 -- /usr/bin/python3\n"
+            + ("cachedir: .pytest_cache\nrootdir: /tmp/demo_repo\ncollecting ... " + "x" * 350 + "\n")
+            + "collected 3 items\n\n"
+            + "tests/test_calc.py::test_add_positive PASSED [ 33%]\n"
+            + "tests/test_calc.py::test_add_negative PASSED [ 66%]\n"
+            + "tests/test_unrelated.py::test_truth PASSED [100%]\n\n"
+            + "=" * 30 + " 3 passed in 0.05s " + "=" * 30 + "\n"
+        )
+        # 1) PostToolUse record keeps trailing passed summary within strict cap
+        rec = build_post_tool_record(
+            {
+                "conversationId": "sess-tail",
+                "stepIdx": 4,
+                "toolCall": {
+                    "id": "tc-tail-1",
+                    "name": "run_command",
+                    "arguments": {"CommandLine": "python3 -m pytest -v"},
+                },
+                "result": long_pytest_stdout,
+            },
+            workspace_dir=self.ws,
+            private_dir=self.priv,
+        )
+        self.assertEqual(rec["outcome"], "succeeded")
+        self.assertEqual(rec["command_exit_code"], 0)
+        self.assertIn("3 passed", rec["result_summary"])
+        executed, passed, failed, skipped = parse_test_counts(rec["result_summary"])
+        self.assertEqual((executed, passed, failed, skipped), (3, 3, 0, 0))
+
+        # 2) Transcript extraction keeps trailing passed summary
+        tp = Path(self.tmp) / "transcript_tail.jsonl"
+        tp.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Fix add bug in calc.py"}),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {"name": "run_command", "args": {"CommandLine": "python3 -m pytest -v"}}
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "content": long_pytest_stdout,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        evs = universal_stop_miner.extract_trusted_evidence_from_transcript(
+            str(tp),
+            allowed_root=self.tmp,
+            checkpoint_path=os.path.join(self.tmp, "tail_cache.json"),
+            task_summary="Fix add bug in calc.py",
+        )
+        cmd_evs = [e for e in evs if e.get("tool_name") == "run_command"]
+        self.assertEqual(len(cmd_evs), 1)
+        self.assertIn("3 passed", cmd_evs[0]["output_excerpt"])
+        t_executed, t_passed, t_failed, t_skipped = parse_test_counts(cmd_evs[0]["output_excerpt"])
+        self.assertEqual((t_executed, t_passed, t_failed, t_skipped), (3, 3, 0, 0))
+
+    def test_tail_secret_canary_still_redacted_with_preserve_tail(self) -> None:
+        from agy_toolkit.miner_core import _excerpt
+        from agy_toolkit.post_tool_use import build_post_tool_record
+
+        canary = "AIzaSyStage8TailCanarySecret9999999999"
+        long_with_tail_secret = ("prefix " * 120) + f" token={canary}\n=== 1 passed in 0.01s ==="
+        rec = build_post_tool_record(
+            {
+                "conversationId": "sess-tail-sec",
+                "toolCall": {
+                    "id": "tc-sec-1",
+                    "name": "run_command",
+                    "arguments": {"CommandLine": "pytest -v"},
+                },
+                "result": f"Command exited with code 0.\n{long_with_tail_secret}",
+            },
+            workspace_dir=self.ws,
+            private_dir=self.priv,
+        )
+        self.assertNotIn(canary, json.dumps(rec))
+        excerpt_val = _excerpt(long_with_tail_secret, max_len=600, preserve_tail=True)
+        self.assertNotIn(canary, excerpt_val)
+        self.assertIn("REDACTED", excerpt_val)
+
 
 if __name__ == "__main__":
     unittest.main()
