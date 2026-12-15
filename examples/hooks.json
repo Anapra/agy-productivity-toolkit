@@ -20,6 +20,20 @@
       }
     ]
   },
+  "post-tool-evidence": {
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -m agy_toolkit.post_tool_use",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
   "pattern-reinforcement": {
     "Stop": [
       {

@@ -277,16 +277,25 @@ def _extract_explicit_user_criteria(
                 })
 
     if require_e2e and not any(c.get("criterion_type") == "e2e_tests" or c.get("require_live_e2e") for c in criteria):
+        impl_paths, test_paths = _extract_relevant_paths_from_text(requirements_text, workspace_dir)
         criteria.append({
             "criterion_id": "user_e2e_verification",
             "description": "Execute explicit end-to-end verification against live/realistic target (dry-run insufficient).",
             "criterion_type": "e2e_tests",
             "type": "e2e_tests",
+            "criterion_scope": "live_e2e",
+            "required_method": "e2e_tests",
+            "required_level": 5,
             "require_live_e2e": True,
             "allow_dry_run": False,
+            "relevant_impl_paths": impl_paths,
+            "relevant_test_paths": test_paths,
+            "watched_paths": impl_paths,
             "provenance": RequirementProvenance.USER_EXPLICIT.value,
             "mandatory": True,
             "command_pattern": _detect_test_command(workspace_dir),
+            "expected_behaviour": "Live end-to-end test exercises real behaviour end-to-end (no dry-run or bypassing mocks).",
+            "evidence_needed": "Live E2E test execution with assertions covering target behaviour.",
         })
 
     return criteria, require_e2e
@@ -586,18 +595,29 @@ def derive_acceptance_criteria(
     questions: list[str] = []
     derived_plan: dict[str, Any] = {}
 
-    if not user_criteria and not spec_list and not explicit_empty:
-        proposed_criteria, questions, derived_plan = _default_criteria_for_task_type(task_type, text, workspace_dir)
-    elif user_criteria or spec_list:
-        # User or spec criteria take precedence; build plan if none supplied
+    if explicit_criteria is None and not spec_list:
+        proposed_criteria, questions, base_plan = _default_criteria_for_task_type(task_type, text, workspace_dir)
+    else:
+        base_plan = {}
+
+    if user_criteria or spec_list:
+        # User or spec criteria take precedence; combine with non-conflicting task defaults when explicit_criteria wasn't supplied
         req_methods = []
-        for c in user_criteria + spec_list:
+        for c in user_criteria + spec_list + proposed_criteria:
             ct = str(c.get("criterion_type") or c.get("type") or "command_execution")
             if ct not in req_methods:
                 req_methods.append(ct)
+        for rm in list(base_plan.get("required_methods") or []):
+            if rm not in req_methods:
+                req_methods.append(rm)
         if require_e2e and "e2e_tests" not in req_methods:
             req_methods.append("e2e_tests")
-        derived_plan = {"required_methods": req_methods, "steps": ["Verify explicit user/spec criteria"]}
+        steps = list(base_plan.get("steps") or ["Verify explicit user/spec criteria"])
+        if require_e2e and "Run live E2E verification" not in steps:
+            steps.append("Run live E2E verification")
+        derived_plan = {"required_methods": req_methods, "steps": steps}
+    else:
+        derived_plan = base_plan
 
     combined_criteria = user_criteria + spec_list + proposed_criteria
     verification_plan = explicit_verification_plan if explicit_verification_plan is not None else derived_plan
@@ -606,7 +626,7 @@ def derive_acceptance_criteria(
         readiness = CriteriaReadiness.AUTHORIZATION_REQUIRED
         if not questions:
             questions.append("High-risk security, data-loss, IAM, billing, or production change requires explicit user authorization.")
-    elif not combined_criteria:
+    elif not combined_criteria or (questions and explicit_criteria is None and not spec_list):
         readiness = CriteriaReadiness.NEEDS_CRITERIA
         if not questions:
             questions.append("No verifiable acceptance criteria defined; specify testable success criteria.")

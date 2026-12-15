@@ -190,7 +190,17 @@ See [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) for the narration script synced t
 
 ### 3. Configure Live Lifecycle Hooks
 
-Copy [examples/hooks.json](examples/hooks.json) to `~/.gemini/config/hooks.json` (updating `/path/to/agy-productivity-toolkit`) and set optional overrides:
+Safely register all required lifecycle hooks — including `PostToolUse` evidence capture (`python3 -m agy_toolkit.post_tool_use` with `"matcher": ""`) — without overwriting existing custom hooks:
+
+```bash
+# Preview merge safely first (writes nothing):
+python3 -m agy_toolkit.rule_registry --install-hooks ~/.gemini/config/hooks.json --dry-run
+
+# Apply non-destructive merge (creates ~/.gemini/config/hooks.json.bak if modified):
+python3 -m agy_toolkit.rule_registry --install-hooks ~/.gemini/config/hooks.json
+```
+
+Or copy [examples/hooks.json](examples/hooks.json) into `~/.gemini/config/hooks.json` (or workspace `.agents/hooks.json`), updating `/path/to/agy-productivity-toolkit` for script-path entries while keeping `PostToolUse` registered via `python3 -m agy_toolkit.post_tool_use` (`"matcher": ""`), and set optional overrides:
 
 ```bash
 export AGY_WORKSPACE_ROOT="$HOME"
@@ -198,6 +208,11 @@ export AGY_PRIVATE_DIR="$HOME/private-workspace"
 export AGY_CLI_HOME="$HOME/.gemini/antigravity-cli"
 export AGY_ROUTING_POLICY_PATH="$(pwd)/benchmarks/routing_policy.json"
 ```
+
+#### Verify `PostToolUse` Fires in Live Sessions
+1. Confirm registration in one command: `bash scripts/agy-status` (`PostToolUse` should show `REGISTERED_UNVERIFIED` before the first tool run and `OBSERVED` afterward).
+2. Trigger a tool call in an active session (`write_file`, `edit_file`, or an approved `run_command`), then check `~/.gemini/antigravity-cli/telemetry/hooks.jsonl` for `"hook":"PostToolUse"` entries and verify secret-redacted capture records exist under `$AGY_SUPERVISOR_STATE_DIR` (or `~/.local/share/agy-toolkit/supervisor/<ws_hash>/post_tool_events_<session>.jsonl`).
+3. **PostToolUse limitations:** Headless `--print --mode accept-edits` sessions auto-deny unsandboxed `run_command` calls before execution, so `PostToolUse` fires for `write_file`/`edit_file` but only fires for `run_command` when command execution is permitted. MCP `PostToolUse` capture depends on host payload exposure and remains `UNVERIFIED` until exercised against an attached MCP server.
 
 ---
 

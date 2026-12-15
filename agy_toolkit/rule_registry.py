@@ -5,9 +5,14 @@ Imported by promote_candidate.py, universal_session_start.py, and learning_quali
 """
 from __future__ import annotations
 
+import argparse
+import copy
 import json
 import os
 import re
+import shlex
+import sys
+import tempfile
 from datetime import datetime, timezone
 from typing import Any
 
@@ -262,44 +267,80 @@ def has_always_on_frontmatter(workspace_dir: str) -> bool:
         return False
 
 
-def _is_session_start_command(cmd: str) -> bool:
-    import shlex
+def _is_command_for(cmd: str, script_name: str, module_name: str) -> bool:
     try:
         tokens = shlex.split(cmd, posix=True)
     except ValueError:
         tokens = cmd.split()
     for i, tok in enumerate(tokens):
-        if os.path.basename(tok) == "universal_session_start.py":
+        if os.path.basename(tok) == script_name:
             return True
-        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "agy_toolkit.universal_session_start":
+        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] == module_name:
             return True
     return False
 
 
-def has_session_start_hook(workspace_dir: str) -> bool:
-    candidate_paths = [
-        os.path.join(os.path.realpath(workspace_dir), ".agents", "hooks.json"),
-        os.path.expanduser(GLOBAL_HOOKS_PATH),
-    ]
+def _is_session_start_command(cmd: str) -> bool:
+    return _is_command_for(cmd, "universal_session_start.py", "agy_toolkit.universal_session_start")
+
+
+def _is_pre_tool_use_command(cmd: str) -> bool:
+    return _is_command_for(cmd, "auto_approve_command.py", "agy_toolkit.auto_approve_command")
+
+
+def _is_post_tool_use_command(cmd: str) -> bool:
+    return _is_command_for(cmd, "post_tool_use.py", "agy_toolkit.post_tool_use")
+
+
+def _is_stop_command(cmd: str) -> bool:
+    return _is_command_for(cmd, "universal_stop_miner.py", "agy_toolkit.universal_stop_miner")
+
+
+def _has_registered_hook(
+    candidate_paths: list[str],
+    event_name: str,
+    cmd_predicate: Any,
+) -> bool:
     for hpath in candidate_paths:
         if not hpath or not os.path.exists(hpath):
             continue
         try:
             with open(hpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                continue
             for group in data.values():
-                if isinstance(group, dict) and "SessionStart" in group:
-                    for entry in group["SessionStart"]:
-                        if not isinstance(entry, dict):
-                            continue
-                        if _is_session_start_command(str(entry.get("command", ""))):
+                if not isinstance(group, dict) or group.get("enabled") is False:
+                    continue
+                if event_name not in group or not isinstance(group[event_name], list):
+                    continue
+                for entry in group[event_name]:
+                    if not isinstance(entry, dict):
+                        continue
+                    if cmd_predicate(str(entry.get("command", ""))):
+                        return True
+                    for sub in entry.get("hooks", []) if isinstance(entry.get("hooks"), list) else []:
+                        if isinstance(sub, dict) and cmd_predicate(str(sub.get("command", ""))):
                             return True
-                        for sub in entry.get("hooks", []) if isinstance(entry.get("hooks"), list) else []:
-                            if isinstance(sub, dict) and _is_session_start_command(str(sub.get("command", ""))):
-                                return True
         except Exception:
             pass
     return False
+
+
+def has_session_start_hook(workspace_dir: str, global_hooks_path: str | None = None) -> bool:
+    candidate_paths = [
+        os.path.join(os.path.realpath(workspace_dir), ".agents", "hooks.json"),
+        os.path.expanduser(global_hooks_path or GLOBAL_HOOKS_PATH),
+    ]
+    return _has_registered_hook(candidate_paths, "SessionStart", _is_session_start_command)
+
+
+def has_post_tool_use_hook(workspace_dir: str, global_hooks_path: str | None = None) -> bool:
+    candidate_paths = [
+        os.path.join(os.path.realpath(workspace_dir), ".agents", "hooks.json"),
+        os.path.expanduser(global_hooks_path or GLOBAL_HOOKS_PATH),
+    ]
+    return _has_registered_hook(candidate_paths, "PostToolUse", _is_post_tool_use_command)
 
 
 def detect_delivery_mode(workspace_dir: str, for_session_start: bool = False) -> str:
@@ -430,4 +471,178 @@ def validate_basm_boundary(
         return False, f"BASM error: capability approval is {entry.get('approval')}"
 
     return True, "ok"
+
+
+def build_canonical_hooks_config(python_exe: str = "python3") -> dict[str, Any]:
+    """Return canonical AGY hooks.json dictionary aligned with Antigravity 1.5.30 host schema."""
+    py = shlex.quote(python_exe) if " " in python_exe else python_exe
+    return {
+        "session-init": {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": f"{py} -m agy_toolkit.universal_session_start",
+                    "timeout": 15,
+                }
+            ]
+        },
+        "global-command-auto-approver": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{py} -m agy_toolkit.auto_approve_command",
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        },
+        "post-tool-evidence": {
+            "PostToolUse": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{py} -m agy_toolkit.post_tool_use",
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        },
+        "pattern-reinforcement": {
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": f"{py} -m agy_toolkit.universal_stop_miner",
+                    "timeout": 15,
+                }
+            ]
+        },
+    }
+
+
+def _config_has_event_cmd(data: dict[str, Any], event_name: str, cmd_predicate: Any) -> bool:
+    for group in data.values():
+        if not isinstance(group, dict) or group.get("enabled") is False:
+            continue
+        entries = group.get(event_name)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if cmd_predicate(str(entry.get("command", ""))):
+                return True
+            for sub in entry.get("hooks", []) if isinstance(entry.get("hooks"), list) else []:
+                if isinstance(sub, dict) and cmd_predicate(str(sub.get("command", ""))):
+                    return True
+    return False
+
+
+def merge_hooks_config(
+    existing: dict[str, Any] | None,
+    *,
+    python_exe: str = "python3",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Safely merge canonical AGY hooks into an existing hooks.json mapping without dropping custom hooks."""
+    base = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+    canonical = build_canonical_hooks_config(python_exe=python_exe)
+    predicates = {
+        "session-init": ("SessionStart", _is_session_start_command),
+        "global-command-auto-approver": ("PreToolUse", _is_pre_tool_use_command),
+        "post-tool-evidence": ("PostToolUse", _is_post_tool_use_command),
+        "pattern-reinforcement": ("Stop", _is_stop_command),
+    }
+
+    added: list[str] = []
+    preserved_existing: list[str] = list(base.keys())
+    for group_name, group_spec in canonical.items():
+        ev_name, pred = predicates[group_name]
+        if _config_has_event_cmd(base, ev_name, pred):
+            continue
+        if group_name not in base:
+            base[group_name] = group_spec
+            added.append(group_name)
+        elif isinstance(base[group_name], dict):
+            existing_list = base[group_name].get(ev_name)
+            if not isinstance(existing_list, list):
+                base[group_name][ev_name] = group_spec[ev_name]
+                added.append(group_name)
+
+    return base, {
+        "added_groups": added,
+        "preserved_groups": preserved_existing,
+    }
+
+
+def install_hooks_config(
+    target_path: str | None = None,
+    *,
+    python_exe: str = "python3",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Install or safely merge AGY hooks (including PostToolUse) into `target_path`."""
+    dest = os.path.realpath(os.path.expanduser(target_path or GLOBAL_HOOKS_PATH))
+    existing: dict[str, Any] = {}
+    if os.path.exists(dest):
+        with open(dest, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Existing hooks config must be a JSON object: {dest}")
+        existing = loaded
+
+    merged, meta = merge_hooks_config(existing, python_exe=python_exe)
+    backup_path = ""
+    if not dry_run:
+        parent = os.path.dirname(dest)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        if os.path.exists(dest) and meta["added_groups"]:
+            backup_path = f"{dest}.bak"
+            with open(dest, "r", encoding="utf-8") as orig, open(backup_path, "w", encoding="utf-8") as bkp:
+                bkp.write(orig.read())
+            os.chmod(backup_path, 0o600)
+        payload = json.dumps(merged, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".hooks_", dir=parent, text=True)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tfh:
+                tfh.write(payload)
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, dest)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    return {
+        "target_path": dest,
+        "dry_run": dry_run,
+        "backup_path": backup_path,
+        "has_post_tool_use": _config_has_event_cmd(merged, "PostToolUse", _is_post_tool_use_command),
+        **meta,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="AGY Rule Registry & safe hooks.json installer.")
+    parser.add_argument("--install-hooks", nargs="?", const=GLOBAL_HOOKS_PATH, metavar="PATH", help="Safely merge AGY hooks (including PostToolUse) into hooks.json")
+    parser.add_argument("--python-exe", default="python3", help="Python interpreter for hook commands")
+    parser.add_argument("--dry-run", action="store_true", help="Preview merge without modifying files")
+    args = parser.parse_args(argv)
+    if args.install_hooks:
+        res = install_hooks_config(args.install_hooks, python_exe=args.python_exe, dry_run=bool(args.dry_run))
+        print(json.dumps(res, indent=2))
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
