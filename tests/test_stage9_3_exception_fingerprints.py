@@ -17,6 +17,7 @@ from agy_toolkit.evidence_ledger import (
     inspect_test_execution,
 )
 from agy_toolkit.outcome_store import (
+    CriterionState,
     InvalidTransitionError,
     ObjectiveLifecycle,
     OutcomeStore,
@@ -327,6 +328,49 @@ class TestStage93ExceptionAndFingerprintEvidence(unittest.TestCase):
             session_id="session-stage9-3-exception",
         )
         self.assertEqual(verification["evidence_status"], EvidenceStatus.INADEQUATE.value)
+
+    def test_ambiguous_analysis_cannot_issue_or_persist_completion_authority(self) -> None:
+        (self.workspace / "tests" / "test_calc.py").write_text(
+            "import pytest\n"
+            "from calc import fail\n\n"
+            "def test_fail():\n"
+            "    if True:\n"
+            "        with pytest.raises(RuntimeError):\n"
+            "            fail()\n",
+            encoding="utf-8",
+        )
+        command, runtime_evidence = self._run_instrumented_test()
+        inspection = self._inspect(command, runtime_evidence)
+        evidence = inspection["behavioural_evidence"]
+
+        self.assertEqual(evidence["analysis_status"], "AMBIGUOUS_REQUIRES_REVIEW")
+        self.assertFalse(evidence["expected_behavior_verified"])
+        self.assertIsNone(inspection["evidence_envelope"])
+
+        verification = EvidenceLedger(self.store).record_verification(
+            objective_id=self.objective["objective_id"],
+            criterion_id=self.criterion["criterion_id"],
+            method_id="ambiguous_test",
+            method_kind=VerificationMethodKind.UNIT_TESTS.value,
+            evidence_ref="post_tool:ambiguous-test",
+            exit_status=0,
+            command=command,
+            output="1 passed",
+            test_manifest=inspection["test_manifest"],
+            relevant_assertions=inspection["relevant_assertions"],
+            criterion_correlated=inspection["criterion_correlated"],
+            behavioural_evidence=evidence,
+            evidence_envelope=inspection["evidence_envelope"],
+            provenance="POST_TOOL_USE",
+            session_id="session-stage9-3-exception",
+        )
+        self.assertEqual(verification["evidence_status"], EvidenceStatus.INADEQUATE.value)
+        with self.assertRaises(InvalidTransitionError):
+            self.store.update_criterion_state(
+                self.objective["objective_id"],
+                self.criterion["criterion_id"],
+                CriterionState.VERIFIED,
+            )
 
 
 if __name__ == "__main__":

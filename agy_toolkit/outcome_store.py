@@ -394,6 +394,10 @@ def _has_authoritative_verification(
             != stable_fingerprint(envelope.get("test_file_fingerprints") or {})
             or row["impl_fingerprint"] != envelope.get("implementation_fingerprint")
             or row["test_fingerprint"] != envelope.get("test_fingerprint")
+            or derived.get("ambiguous_requires_review") is not False
+            or behavioural.get("ambiguous_requires_review") is not False
+            or behavioural.get("analysis_status") == "AMBIGUOUS_REQUIRES_REVIEW"
+            or behavioural.get("ambiguous_indirect") is True
             or derived.get("runtime_execution_observed") is not True
             or derived.get("assertion_observed") is not True
             or derived.get("behavior_linked") is not True

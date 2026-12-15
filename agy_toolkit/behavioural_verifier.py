@@ -1994,6 +1994,10 @@ def evaluate_behavioural_evidence(
             and behavior_linked
         )
 
+    if ambiguous:
+        behavior_linked = False
+        expected_behavior_verified = False
+
     defect_discriminated = None
     baseline_failed = False
     baseline_source = "none"
@@ -2097,6 +2101,7 @@ def evaluate_behavioural_evidence(
         "proof_method": "original_instrumented_pytest_invocation" if runtime_trace else "static_inspection_only",
         "analysis_status": analysis_status,
         "ambiguous_indirect": ambiguous,
+        "ambiguous_requires_review": ambiguous,
         "evidence_states": states,
         "notes": (
             ["Runtime evidence is unavailable; aggregate counts and static source do not prove execution."]

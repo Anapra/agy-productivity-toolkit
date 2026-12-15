@@ -677,6 +677,7 @@ def inspect_test_execution(
     if (
         inspected_file_count > 0
         and behavioural_evidence.get("runtime_evidence_status") == "COMPLETE"
+        and behavioural_evidence.get("ambiguous_requires_review") is False
         and isinstance(runtime_evidence, dict)
         and objective_id
         and objective_revision > 0
@@ -729,6 +730,7 @@ def inspect_test_execution(
                         "behavior_linked",
                         "expected_behavior_verified",
                         "defect_discriminated",
+                        "ambiguous_requires_review",
                     )
                 },
             )
@@ -864,6 +866,7 @@ def assess_verification_adequacy(
             )
         if (
             be.get("ambiguous_indirect")
+            or be.get("ambiguous_requires_review") is True
             or be.get("analysis_status") in ("NEEDS_REVIEW", "AMBIGUOUS_REQUIRES_REVIEW")
             or "AMBIGUOUS_REQUIRES_REVIEW" in (be.get("evidence_states") or [])
         ):
@@ -1303,6 +1306,8 @@ class EvidenceLedger:
                     and impl_fingerprint == envelope.implementation_fingerprint
                     and envelope.oracle_id == oracle_id
                     and envelope.oracle_revision == (int(crow["revision"]) if oracle_id else 0)
+                    and derived.get("ambiguous_requires_review") is False
+                    and evidence_payload.get("ambiguous_requires_review") is False
                     and bool(envelope.test_identity)
                     and bool(envelope.observed_events)
                     and all(
@@ -1313,6 +1318,7 @@ class EvidenceLedger:
                             "behavior_linked",
                             "expected_behavior_verified",
                             "defect_discriminated",
+                            "ambiguous_requires_review",
                         )
                     )
                 )
