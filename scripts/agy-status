@@ -775,7 +775,9 @@ add_hook_attention() {
 }
 
 add_hook_attention "PreToolUse" "$pre_state" "$pre_scopes_str" "$pre_counts_str" "$pre_overlap" "$pre_total" "$pre_bad_bin"
-add_hook_attention "PostToolUse" "$post_state" "$post_scopes_str" "$post_counts_str" "$post_overlap" "$post_total" "$post_bad_bin"
+if [[ "$post_state" != "MISSING" ]]; then
+  add_hook_attention "PostToolUse" "$post_state" "$post_scopes_str" "$post_counts_str" "$post_overlap" "$post_total" "$post_bad_bin"
+fi
 add_hook_attention "SessionStart" "$ss_state" "$ss_scopes_str" "$ss_counts_str" "$ss_overlap" "$ss_total" "$ss_bad_bin"
 add_hook_attention "Stop" "$stop_state" "$stop_scopes_str" "$stop_counts_str" "$stop_overlap" "$stop_total" "$stop_bad_bin"
 
