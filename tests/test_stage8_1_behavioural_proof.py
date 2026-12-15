@@ -203,6 +203,11 @@ class TestStage81BehaviouralProof(unittest.TestCase):
                 False,
             ),
             (
+                "module_metadata_assertion",
+                "import calc\n\ndef test_module_metadata():\n    calc.add(1, 2)\n    assert calc.__name__ == 'calc'\n",
+                True,
+            ),
+            (
                 "called_return_ignored_assert_true",
                 "from calc import add\n\ndef test_ignored():\n    add(1, 2)\n    assert True\n",
                 True,

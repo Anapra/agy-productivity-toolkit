@@ -450,8 +450,6 @@ def analyze_python_test_file_behaviour(
             return False
 
         def _record_call_side_effects(call: ast.Call) -> None:
-            if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
-                side_effect_objs.add(call.func.value.id)
             for a in list(call.args) + [kw.value for kw in call.keywords]:
                 for nm in _extract_names_and_roots(a):
                     if nm not in {"True", "False", "None"}:
@@ -470,7 +468,7 @@ def analyze_python_test_file_behaviour(
             names = _extract_names_and_roots(expr)
             if names & target_tainted:
                 return True
-            if target_called and (names & (side_effect_objs | target_module_names)):
+            if target_called and (names & side_effect_objs):
                 return True
             return False
 
