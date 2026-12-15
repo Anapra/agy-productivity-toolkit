@@ -127,6 +127,8 @@ class TestStage4OutcomeAndConcurrency(unittest.TestCase):
             exit_status=0,
             command="pytest tests/test_math.py",
             output="4 passed in 0.05s",
+            relevant_assertions=2,
+            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
             impl_fingerprint=cs["impl_fingerprint"],
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
             session_id="s-23",

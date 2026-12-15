@@ -958,10 +958,17 @@ def evaluate_outcome(
             },
         )
 
-    # 7. Check that every mandatory criterion actually has at least one VALID non-stale verification record
+    # 7. Check that every mandatory criterion actually has at least one VALID non-stale verification record meeting required level
     for c in mandatory_criteria:
         cid = str(c["criterion_id"])
-        valid_vs = [v for v in verifs if v["criterion_id"] == cid and v["evidence_status"] == EvidenceStatus.VALID.value]
+        cspec = c.get("spec") if isinstance(c.get("spec"), dict) else {}
+        req_lvl = int(cspec.get("required_level") or 2)
+        valid_vs = [
+            v for v in verifs
+            if v["criterion_id"] == cid
+            and v["evidence_status"] == EvidenceStatus.VALID.value
+            and int(v.get("verification_level") or 0) >= req_lvl
+        ]
         if not valid_vs:
             return _redirect_or_escalate(
                 internal=InternalDecision.REDIRECT_VERIFICATION,

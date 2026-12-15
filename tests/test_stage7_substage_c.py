@@ -297,8 +297,8 @@ class TestStage7SubstageC(unittest.TestCase):
             "Fix tax bug",
             criteria=[{
                 "criterion_id": "crit_tests",
-                "description": "Verify tax rounding regression behaviour",
-                "type": "regression_tests",
+                "description": "Verify tax rounding unit behaviour",
+                "type": "unit_tests",
                 "command_pattern": r"pytest",
                 "watched_paths": ["tax.py"],
                 "expected_exit_code": 0,

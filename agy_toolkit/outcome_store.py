@@ -14,7 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class ObjectiveLifecycle(str, Enum):
@@ -237,7 +237,8 @@ CREATE TABLE IF NOT EXISTS verification_records (
     provenance TEXT NOT NULL,
     verification_level INTEGER NOT NULL,
     evidence_status TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 1
+    revision INTEGER NOT NULL DEFAULT 1,
+    behavioural_evidence_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS contradictions (
@@ -398,12 +399,25 @@ class OutcomeStore:
     def _init_db(self) -> None:
         with self._tx(write=True, init_wal=True) as conn:
             conn.executescript(_DDL)
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(verification_records)").fetchall()
+            }
+            if "behavioural_evidence_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE verification_records ADD COLUMN behavioural_evidence_json TEXT NOT NULL DEFAULT '{}'"
+                )
             row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
             cur_v = int(row["v"]) if row and row["v"] is not None else 0
+            if cur_v < 1:
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_migrations (version, applied_at, notes) VALUES (?, ?, ?)",
+                    (1, time.time(), "Initial Outcome Supervisor schema v1"),
+                )
             if cur_v < SCHEMA_VERSION:
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_migrations (version, applied_at, notes) VALUES (?, ?, ?)",
-                    (SCHEMA_VERSION, time.time(), "Initial Outcome Supervisor schema v1"),
+                    (SCHEMA_VERSION, time.time(), "Add behavioural_evidence_json to verification_records"),
                 )
 
     def _append_event(

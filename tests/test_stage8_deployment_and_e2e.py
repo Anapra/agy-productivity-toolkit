@@ -172,7 +172,7 @@ class TestStage8DeploymentAndE2E(unittest.TestCase):
             encoding="utf-8",
         )
         Path(self.ws, "tests", "test_pricing_e2e.py").write_text(
-            "from pricing import round_price\n\ndef test_live_e2e_checkout():\n    assert round_price(10.005) == 10.01\n",
+            "from pricing import round_price\n\ndef test_live_e2e_checkout():\n    assert round_price(1.005) == 1.01\n",
             encoding="utf-8",
         )
         subprocess.run(["git", "-C", self.ws, "add", "."], check=True)
@@ -262,7 +262,7 @@ class TestStage8DeploymentAndE2E(unittest.TestCase):
             encoding="utf-8",
         )
         Path(self.ws, "tests", "test_pricing_regression.py").write_text(
-            "from pricing import round_price\n\ndef test_half_up_regression():\n    assert round_price(2.345) == 2.35\n",
+            "from pricing import round_price\n\ndef test_half_up_regression():\n    assert round_price(2.675) == 2.68\n",
             encoding="utf-8",
         )
         # Emit PostToolUse events for writes

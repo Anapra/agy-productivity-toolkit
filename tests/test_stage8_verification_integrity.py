@@ -92,7 +92,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
         # test_calc.py does not exist yet -> must not fabricate non-existent test paths
         self.assertEqual(cids["bug_repro_and_regression"]["relevant_test_paths"], [])
         self.assertTrue(cids["bug_repro_and_regression"]["evidence_needed"])
-        self.assertEqual(cids["bug_repro_and_regression"]["required_level"], 5)
+        self.assertEqual(cids["bug_repro_and_regression"]["required_level"], int(VerificationLevel.DEFECT_DISCRIMINATED))
         self.assertNotEqual(
             cids["bug_repro_and_regression"]["required_method"],
             cids["affected_tests_pass"]["required_method"],
@@ -306,6 +306,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             test_manifest=["tests/test_calc.py::test_x"],
             relevant_assertions=1,
             criterion_correlated=True,
+            behavioural_evidence={"target_exercised": True, "behaviour_checked": True, "defect_discriminated": True},
             impl_fingerprint="old_impl_hash_v0",
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
@@ -326,6 +327,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             test_manifest=["tests/test_calc.py::test_x"],
             relevant_assertions=1,
             criterion_correlated=True,
+            behavioural_evidence={"target_exercised": True, "behaviour_checked": True, "defect_discriminated": True},
             impl_fingerprint="stale_hash_differs",
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )

@@ -428,22 +428,50 @@ def ingest_runtime_evidence_for_stop(
                 for v in ledger.list_verifications(objective_id)
             )
 
-            for crit_dict, method_kind in matched:
+            # Process primary defect/acceptance criteria before existing/regression suites
+            def _crit_order(pair: tuple[dict[str, Any], str]) -> int:
+                sc = str(((pair[0].get("spec") if isinstance(pair[0].get("spec"), dict) else pair[0]).get("criterion_scope")) or "")
+                if sc in ("defect_regression", "feature_acceptance"):
+                    return 0
+                if sc in ("existing_suite", "regression_suite"):
+                    return 2
+                return 1
+
+            ordered_matched = sorted(matched, key=_crit_order)
+            for crit_dict, method_kind in ordered_matched:
                 cid = str(crit_dict["criterion_id"])
                 spec = crit_dict.get("spec") if isinstance(crit_dict.get("spec"), dict) else {}
                 cscope = str(spec.get("criterion_scope") or "")
+                mid = _normalize_method_id(method_kind, item["command"])
+                idem = f"ver:{objective_id}:{cid}:{item['evidence_ref']}:{impl_fp_for_run}"
+
+                # Fast-path: avoid re-running subprocess trace/baseline probes when idempotency key already recorded
+                with ostore._tx(write=False) as conn:
+                    existing_v = conn.execute(
+                        "SELECT verification_id FROM verification_records WHERE idempotency_key = ?",
+                        (idem,),
+                    ).fetchone()
+                if existing_v:
+                    continue
+
+                prior_crit_verifs = ledger.list_verifications(objective_id, criterion_id=cid)
                 insp = inspect_test_execution(
                     workspace,
                     item["command"],
                     output=item["output"],
+                    exit_status=item["exit_code"],
                     criterion=crit_dict,
                     observed_changed_files=observed_writes,
+                    prior_verifications=prior_crit_verifs,
+                    current_impl_fp=str(cs.get("impl_fingerprint") or ""),
+                    run_runtime_probes=(not edited_after),
                 )
                 correlated = bool(insp.get("criterion_correlated"))
                 exec_files = list(insp.get("executed_test_files") or [])
                 exec_manifest = list(insp.get("test_manifest") or [])
                 eff_mock = insp.get("mock_info")
                 eff_assertions = insp.get("relevant_assertions")
+                eff_behav = insp.get("behavioural_evidence")
 
                 if (
                     correlated
@@ -455,8 +483,6 @@ def ingest_runtime_evidence_for_stop(
                 ):
                     correlated = False
 
-                mid = _normalize_method_id(method_kind, item["command"])
-                idem = f"ver:{objective_id}:{cid}:{item['evidence_ref']}:{impl_fp_for_run}"
                 vrec = ledger.record_verification(
                     objective_id=objective_id,
                     criterion_id=cid,
@@ -470,6 +496,7 @@ def ingest_runtime_evidence_for_stop(
                     relevant_assertions=eff_assertions,
                     criterion_correlated=correlated,
                     mock_info=eff_mock,
+                    behavioural_evidence=eff_behav,
                     impl_fingerprint=impl_fp_for_run,
                     test_fingerprint=test_fp_for_run,
                     provenance=item["provenance"],

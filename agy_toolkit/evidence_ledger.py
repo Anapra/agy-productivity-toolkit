@@ -20,9 +20,15 @@ from agy_toolkit.outcome_store import CriterionState, OutcomeStore, OutcomeStore
 class VerificationLevel(IntEnum):
     COMMAND_EXECUTED = 1
     COMMAND_EXITED_ZERO = 2
-    TESTS_EXECUTED = 3
-    BEHAVIOUR_EXERCISED = 4
-    CRITERION_VERIFIED = 5
+    TEST_EXECUTED = 3
+    TARGET_EXERCISED = 4
+    BEHAVIOUR_CHECKED = 5
+    DEFECT_DISCRIMINATED = 6
+
+    # Backwards-compatible aliases preserving strict monotonic hierarchy
+    TESTS_EXECUTED = TEST_EXECUTED
+    BEHAVIOUR_EXERCISED = TARGET_EXERCISED
+    CRITERION_VERIFIED = BEHAVIOUR_CHECKED
 
 
 class EvidenceStatus(str, Enum):
@@ -498,10 +504,20 @@ def inspect_test_execution(
     command: str,
     *,
     output: str = "",
+    exit_status: int | None = 0,
     criterion: dict[str, Any] | None = None,
     observed_changed_files: list[str] | None = None,
+    prior_verifications: list[dict[str, Any]] | None = None,
+    current_impl_fp: str = "",
+    run_runtime_probes: bool = True,
 ) -> dict[str, Any]:
-    """Inspect executed test files in workspace to extract real manifest, assertions, mocks, and correlation."""
+    """Inspect executed test files + runtime trace/discrimination to extract behavioural evidence."""
+    from agy_toolkit.behavioural_verifier import (
+        analyze_python_test_file_behaviour,
+        evaluate_behavioural_evidence,
+        extract_target_symbols,
+    )
+
     ws_real = os.path.realpath(workspace_dir) if workspace_dir else ""
     cmd_targets = extract_test_manifest_from_command(command)
     k_expr = _extract_k_expr(command)
@@ -513,6 +529,7 @@ def inspect_test_execution(
         if isinstance(p, str) and p.strip() and not _is_test_path(p)
     ]
     impl_stems = {os.path.splitext(os.path.basename(p))[0].lower() for p in impl_paths if p}
+    target_symbols = extract_target_symbols(workspace_dir, impl_paths, crit)
 
     is_broad_suite = not cmd_targets and bool(re.search(r"\b(?:pytest|py\.test|unittest)\b", command or "", re.I))
     candidate_targets: list[tuple[str, str]] = []  # (rel_path, node_filter)
@@ -538,6 +555,7 @@ def inspect_test_execution(
     all_imports: set[str] = set()
     all_mock_targets: list[str] = []
     executed_files: list[str] = []
+    file_analyses: list[dict[str, Any]] = []
     inspected_assertions = 0
     inspected_file_count = 0
     bypasses_target = False
@@ -548,13 +566,16 @@ def inspect_test_execution(
             inspected_file_count += 1
             if rel_path not in executed_files:
                 executed_files.append(rel_path)
-            parsed = _parse_python_test_file(
+            parsed = analyze_python_test_file_behaviour(
                 full_p,
                 rel_path,
+                impl_paths=impl_paths,
+                impl_stems=impl_stems,
+                target_symbols=target_symbols,
                 node_filter=nfilter,
                 k_expr=k_expr,
-                impl_stems=impl_stems,
             )
+            file_analyses.append(parsed)
             all_manifest.extend(parsed["manifest"])
             inspected_assertions += int(parsed["assertions"])
             all_imports |= set(parsed["imports"])
@@ -581,6 +602,46 @@ def inspect_test_execution(
         imported_modules=all_imports,
         explicit_targets_only=(inspected_file_count == 0),
     )
+
+    behavioural_evidence: dict[str, Any] = {}
+    if inspected_file_count > 0:
+        behavioural_evidence = evaluate_behavioural_evidence(
+            workspace_dir=ws_real,
+            command=command,
+            exit_status=exit_status,
+            test_files=executed_files,
+            test_manifest=all_manifest,
+            criterion=crit,
+            observed_changed_files=observed_changed_files,
+            file_analyses=file_analyses,
+            bypasses_target=bypasses_target,
+            prior_verifications=prior_verifications,
+            current_impl_fp=current_impl_fp,
+            k_expr=k_expr,
+            run_runtime_probes=run_runtime_probes,
+        )
+        if not behavioural_evidence.get("target_exercised") and correlated:
+            corr_reason = "target_not_exercised"
+        elif not behavioural_evidence.get("behaviour_checked") and correlated:
+            corr_reason = "behaviour_not_asserted"
+    else:
+        behavioural_evidence = {
+            "test_identified": bool(all_manifest),
+            "test_executed": bool(all_manifest and exit_status == 0),
+            "target_exercised": None,
+            "behaviour_checked": None,
+            "defect_discriminated": None,
+            "target_symbols": target_symbols,
+            "exercised_symbols": [],
+            "checked_expressions": [],
+            "baseline_failure_observed": False,
+            "corrected_pass_observed": exit_status == 0,
+            "baseline_source": "none",
+            "proof_method": "no_inspected_test_file",
+            "analysis_status": "INADEQUATE",
+            "notes": ["No inspectable workspace test files matched the executed command."],
+        }
+
     return {
         "test_manifest": all_manifest,
         "executed_test_files": executed_files,
@@ -590,7 +651,25 @@ def inspect_test_execution(
         "criterion_correlated": correlated,
         "correlation_reason": corr_reason,
         "inspected_file_count": inspected_file_count,
+        "behavioural_evidence": behavioural_evidence,
     }
+
+
+def _policy_requires_defect_discrimination(criterion: dict[str, Any] | None, method_kind: str) -> bool:
+    crit = criterion or {}
+    spec = crit.get("spec") if isinstance(crit.get("spec"), dict) else crit
+    cscope = str(spec.get("criterion_scope") or "")
+    if "require_defect_discrimination" in spec:
+        return bool(spec.get("require_defect_discrimination"))
+    if spec.get("required_level") is not None:
+        try:
+            if int(spec["required_level"]) >= int(VerificationLevel.DEFECT_DISCRIMINATED):
+                return True
+        except (TypeError, ValueError):
+            pass
+    if cscope == "defect_regression":
+        return True
+    return method_kind == VerificationMethodKind.REGRESSION_TESTS.value and cscope not in ("regression_suite", "existing_suite")
 
 
 def assess_verification_adequacy(
@@ -606,6 +685,9 @@ def assess_verification_adequacy(
     relevant_assertions: int | None = None,
     criterion_correlated: bool | None = None,
     mock_info: dict[str, Any] | None = None,
+    behavioural_evidence: dict[str, Any] | None = None,
+    require_defect_discrimination: bool = False,
+    required_level: int | None = None,
     provenance: str = TestProvenance.HOST_TRANSCRIPT.value,
     is_dry_run: bool = False,
     require_live_e2e: bool = False,
@@ -627,7 +709,7 @@ def assess_verification_adequacy(
 
     mock_d = mock_info or {}
     if mock_d.get("bypasses_target") or mock_d.get("bypasses_behaviour"):
-        return VerificationLevel.TESTS_EXECUTED, EvidenceStatus.INADEQUATE, "Mock bypasses the target behaviour under verification"
+        return VerificationLevel.TEST_EXECUTED, EvidenceStatus.INADEQUATE, "Mock bypasses the target behaviour under verification"
 
     is_test_method = method_kind in {
         VerificationMethodKind.UNIT_TESTS.value,
@@ -635,6 +717,8 @@ def assess_verification_adequacy(
         VerificationMethodKind.REGRESSION_TESTS.value,
         VerificationMethodKind.INTEGRATION_TESTS.value,
         VerificationMethodKind.E2E_TESTS.value,
+        VerificationMethodKind.DATA_RECONCILIATION.value,
+        VerificationMethodKind.SECURITY_CHECKS.value,
     }
 
     parsed_exec, parsed_pass, parsed_fail, _ = parse_test_counts(output)
@@ -647,29 +731,74 @@ def assess_verification_adequacy(
         if t_exec <= 0:
             return VerificationLevel.COMMAND_EXITED_ZERO, EvidenceStatus.INADEQUATE, "Test command exited 0 with zero tests executed"
         if t_fail > 0 or t_pass <= 0:
-            return VerificationLevel.TESTS_EXECUTED, EvidenceStatus.INADEQUATE, f"Tests did not pass cleanly (passed={t_pass}, failed={t_fail})"
+            return VerificationLevel.TEST_EXECUTED, EvidenceStatus.INADEQUATE, f"Tests did not pass cleanly (passed={t_pass}, failed={t_fail})"
         if relevant_assertions is not None and relevant_assertions <= 0:
-            return VerificationLevel.TESTS_EXECUTED, EvidenceStatus.INADEQUATE, "Test run executed zero relevant assertions"
+            if isinstance(behavioural_evidence, dict) and behavioural_evidence.get("target_exercised") is True:
+                return (
+                    VerificationLevel.TARGET_EXERCISED,
+                    EvidenceStatus.INADEQUATE,
+                    "Target implementation executed, but assertions did not verify its returned value or observable side effects",
+                )
+            return VerificationLevel.TEST_EXECUTED, EvidenceStatus.INADEQUATE, "Test run executed zero non-trivial behaviour assertions"
         if criterion_correlated is False:
             return (
-                VerificationLevel.TESTS_EXECUTED,
+                VerificationLevel.TEST_EXECUTED,
                 EvidenceStatus.INADEQUATE,
                 "Executed tests do not demonstrably exercise the target criterion or relevant paths",
             )
         if relevant_assertions is None and (not eff_manifest or criterion_correlated is not True):
             return (
-                VerificationLevel.TESTS_EXECUTED,
+                VerificationLevel.TEST_EXECUTED,
                 EvidenceStatus.INADEQUATE,
-                "Missing test manifest, assertion evidence, and criterion correlation; cannot certify CRITERION_VERIFIED",
+                "Missing test manifest, assertion evidence, and criterion correlation; cannot certify verification",
+            )
+
+        be = behavioural_evidence or {}
+        target_exercised = be.get("target_exercised")
+        behaviour_checked = be.get("behaviour_checked")
+        defect_discriminated = be.get("defect_discriminated")
+        disc_needed = (
+            require_defect_discrimination
+            or bool(be.get("require_defect_discrimination"))
+            or (required_level is not None and int(required_level) >= int(VerificationLevel.DEFECT_DISCRIMINATED))
+        )
+
+        # Fail closed unless target execution & assertion on target output/side-effect are established
+        if target_exercised is not True:
+            return (
+                VerificationLevel.TEST_EXECUTED,
+                EvidenceStatus.INADEQUATE,
+                "Target implementation was not shown to be executed (import, manifest, or exit 0 alone is insufficient)",
+            )
+        if be.get("ambiguous_indirect") or be.get("analysis_status") == "NEEDS_REVIEW":
+            return (
+                VerificationLevel.TARGET_EXERCISED,
+                EvidenceStatus.INADEQUATE,
+                "Indirect helper/callback behavioural check is ambiguous and requires review",
+            )
+        if behaviour_checked is not True:
+            return (
+                VerificationLevel.TARGET_EXERCISED,
+                EvidenceStatus.INADEQUATE,
+                "Target implementation executed, but assertions do not verify its returned value or observable side effects",
             )
         if provenance == TestProvenance.AGENT_CREATED_TEST.value and method_kind == VerificationMethodKind.PROJECT_ACCEPTANCE_TESTS.value:
-            return VerificationLevel.BEHAVIOUR_EXERCISED, EvidenceStatus.INADEQUATE, "Agent-created test alone cannot substitute for project/user acceptance oracle"
+            return VerificationLevel.TARGET_EXERCISED, EvidenceStatus.INADEQUATE, "Agent-created test alone cannot substitute for project/user acceptance oracle"
+        if disc_needed:
+            if defect_discriminated is not True:
+                msg = (
+                    "Test passed even on pre-fix/defective baseline; cannot verify bug fix"
+                    if defect_discriminated is False
+                    else "Missing defect-discriminating failure on pre-fix/known-bad implementation"
+                )
+                return VerificationLevel.BEHAVIOUR_CHECKED, EvidenceStatus.INADEQUATE, msg
+            return VerificationLevel.DEFECT_DISCRIMINATED, EvidenceStatus.VALID, "Relevant target behaviour exercised, checked, and discriminated from defective baseline"
         if method_kind in (VerificationMethodKind.E2E_TESTS.value, VerificationMethodKind.PROJECT_ACCEPTANCE_TESTS.value, VerificationMethodKind.REGRESSION_TESTS.value):
-            return VerificationLevel.CRITERION_VERIFIED, EvidenceStatus.VALID, "Relevant verification behaviour passed"
-        return VerificationLevel.CRITERION_VERIFIED, EvidenceStatus.VALID, "Targeted tests executed and passed"
+            return VerificationLevel.BEHAVIOUR_CHECKED, EvidenceStatus.VALID, "Relevant verification behaviour exercised and checked"
+        return VerificationLevel.BEHAVIOUR_CHECKED, EvidenceStatus.VALID, "Targeted tests exercised implementation and checked expected behaviour"
 
     if method_kind == VerificationMethodKind.USER_VERIFICATION.value:
-        return VerificationLevel.CRITERION_VERIFIED, EvidenceStatus.VALID, "Structured user verification recorded"
+        return VerificationLevel.BEHAVIOUR_CHECKED, EvidenceStatus.VALID, "Structured user verification recorded"
 
     return VerificationLevel.COMMAND_EXITED_ZERO, EvidenceStatus.VALID, "Command exited 0"
 
@@ -737,6 +866,18 @@ class EvidenceLedger:
             stale_verifs: list[str] = []
             stale_criteria: list[str] = []
             changed_rel_paths = set(files_map.keys())
+            prev_cs_row = conn.execute(
+                "SELECT changed_files_json FROM change_sets "
+                "WHERE objective_id = ? AND change_set_id != ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (objective_id, cs_id),
+            ).fetchone()
+            prev_cs_files = json.loads(prev_cs_row["changed_files_json"] or "{}") if prev_cs_row else {}
+            changed_test_files = {
+                rel.lstrip("./")
+                for rel, meta in files_map.items()
+                if meta.get("is_test")
+                and (not prev_cs_files or prev_cs_files.get(rel, {}).get("sha256") != meta.get("sha256"))
+            }
 
             # Check existing VALID verification records against new fingerprints / criterion boundaries
             vrows = conn.execute(
@@ -762,7 +903,27 @@ class EvidenceLedger:
 
                 old_impl = str(vr["impl_fingerprint"] or "")
                 old_test = str(vr["test_fingerprint"] or "")
-                if (impl_fp and old_impl and impl_fp != old_impl) or (test_fp and old_test and test_fp != old_test) or (
+                vr_manifest_files = {
+                    m.split("::", 1)[0].lstrip("./")
+                    for m in json.loads(vr["test_manifest_json"] or "[]")
+                    if isinstance(m, str) and m.strip()
+                }
+                crit_test_boundary = {
+                    os.path.normpath(p).lstrip("./")
+                    for p in list(watched) + list(spec.get("relevant_test_paths") or [])
+                    if isinstance(p, str) and p.strip()
+                } | vr_manifest_files
+                test_changed_relevant = bool(
+                    test_fp
+                    and old_test
+                    and test_fp != old_test
+                    and (
+                        not crit_test_boundary
+                        or not changed_test_files
+                        or bool(changed_test_files & crit_test_boundary)
+                    )
+                )
+                if (impl_fp and old_impl and impl_fp != old_impl) or test_changed_relevant or (
                     not old_impl and fp
                 ):
                     vid = str(vr["verification_id"])
@@ -835,6 +996,7 @@ class EvidenceLedger:
         result_summary: str = "",
         input_expected: dict[str, Any] | None = None,
         mock_info: dict[str, Any] | None = None,
+        behavioural_evidence: dict[str, Any] | None = None,
         impl_fingerprint: str = "",
         test_fingerprint: str = "",
         verification_scope: str = "",
@@ -906,6 +1068,18 @@ class EvidenceLedger:
                     explicit_targets_only=False,
                 )
 
+            req_disc = _policy_requires_defect_discrimination(crit_meta, method_kind)
+            is_cmd_only = method_kind in (
+                VerificationMethodKind.COMMAND_EXECUTION.value,
+                VerificationMethodKind.STATIC_ANALYSIS.value,
+            )
+            default_req_level = (
+                int(VerificationLevel.COMMAND_EXITED_ZERO)
+                if is_cmd_only
+                else (int(VerificationLevel.DEFECT_DISCRIMINATED) if req_disc else int(VerificationLevel.BEHAVIOUR_CHECKED))
+            )
+            crit_req_level = int(crit_spec.get("required_level") or default_req_level)
+
             level, status, summary_reason = assess_verification_adequacy(
                 method_kind=method_kind,
                 exit_status=exit_status,
@@ -918,6 +1092,9 @@ class EvidenceLedger:
                 relevant_assertions=relevant_assertions,
                 criterion_correlated=eff_corr,
                 mock_info=mock_info,
+                behavioural_evidence=behavioural_evidence,
+                require_defect_discrimination=req_disc,
+                required_level=crit_req_level,
                 provenance=provenance,
                 is_dry_run=is_dry_run,
                 require_live_e2e=bool(obj.get("require_live_e2e")),
@@ -991,8 +1168,8 @@ class EvidenceLedger:
                     passed_count, failed_count, skipped_count, result_summary,
                     input_expected_json, mock_info_json, impl_fingerprint,
                     test_fingerprint, verification_scope, provenance,
-                    verification_level, evidence_status, revision
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    verification_level, evidence_status, revision, behavioural_evidence_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
                 (
                     ver_id,
@@ -1019,6 +1196,7 @@ class EvidenceLedger:
                     provenance,
                     int(level),
                     status.value,
+                    json.dumps(behavioural_evidence or {}),
                 ),
             )
 
@@ -1034,8 +1212,9 @@ class EvidenceLedger:
             if ver_id not in refs:
                 refs.append(ver_id)
 
+            be_status = str((behavioural_evidence or {}).get("analysis_status") or "")
             next_cstate = cur_cstate
-            if status == EvidenceStatus.VALID and not open_contradictions and level >= VerificationLevel.CRITERION_VERIFIED:
+            if status == EvidenceStatus.VALID and not open_contradictions and int(level) >= int(crit_req_level):
                 # Agent-created test alone on a user/project acceptance criterion needs review or independent check
                 if provenance == TestProvenance.AGENT_CREATED_TEST.value and str(crow["provenance"]) == "USER_EXPLICIT":
                     next_cstate = CriterionState.NEEDS_REVIEW.value
@@ -1043,8 +1222,13 @@ class EvidenceLedger:
                     next_cstate = CriterionState.VERIFIED.value
             elif status == EvidenceStatus.STALE:
                 next_cstate = CriterionState.STALE.value
+            elif be_status == "NEEDS_REVIEW" and cur_cstate not in (CriterionState.DISPROVEN.value, CriterionState.BLOCKED.value, CriterionState.VERIFIED.value):
+                next_cstate = CriterionState.NEEDS_REVIEW.value
             elif cur_cstate not in (CriterionState.DISPROVEN.value, CriterionState.BLOCKED.value):
-                next_cstate = CriterionState.FAILED.value if exit_status not in (0, None) else CriterionState.IN_PROGRESS.value
+                if exit_status not in (0, None):
+                    next_cstate = CriterionState.FAILED.value
+                elif cur_cstate != CriterionState.VERIFIED.value:
+                    next_cstate = CriterionState.IN_PROGRESS.value
 
             conn.execute(
                 """
@@ -1123,4 +1307,5 @@ class EvidenceLedger:
             "verification_level": int(r["verification_level"]),
             "evidence_status": r["evidence_status"],
             "revision": int(r["revision"]),
+            "behavioural_evidence": json.loads(r["behavioural_evidence_json"] or "{}") if "behavioural_evidence_json" in r.keys() else {},
         }

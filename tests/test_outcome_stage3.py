@@ -61,6 +61,8 @@ class TestStage3ContradictionMemory(unittest.TestCase):
             exit_status=0,
             command="pytest tests/test_smoke.py",
             output="2 passed in 0.05s",
+            relevant_assertions=1,
+            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
         self.ledger.record_verification(
@@ -72,6 +74,8 @@ class TestStage3ContradictionMemory(unittest.TestCase):
             exit_status=0,
             command="pytest tests/test_other.py",
             output="4 passed in 0.05s",
+            relevant_assertions=1,
+            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
         self.store.transition_objective(
@@ -168,6 +172,8 @@ class TestStage3ContradictionMemory(unittest.TestCase):
             exit_status=0,
             command="pytest tests/test_cli.py",
             output="3 passed in 0.04s",
+            relevant_assertions=1,
+            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
         self.assertEqual(v_unrelated["evidence_status"], EvidenceStatus.VALID.value)
@@ -182,6 +188,8 @@ class TestStage3ContradictionMemory(unittest.TestCase):
             exit_status=0,
             command="pytest tests/test_rounding_boundaries.py",
             output="8 passed in 0.08s",
+            relevant_assertions=4,
+            behavioural_evidence={"target_exercised": True, "behaviour_checked": True, "defect_discriminated": True},
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
             session_id="sess-3",
         )

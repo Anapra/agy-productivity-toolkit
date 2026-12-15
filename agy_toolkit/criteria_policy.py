@@ -331,7 +331,8 @@ def _default_criteria_for_task_type(
                 "type": "regression_tests",
                 "criterion_scope": "defect_regression",
                 "required_method": "regression_tests",
-                "required_level": 5,
+                "required_level": 6,
+                "require_defect_discrimination": True,
                 "require_live_e2e": False,
                 "relevant_impl_paths": impl_paths,
                 "relevant_test_paths": test_paths,
@@ -339,7 +340,7 @@ def _default_criteria_for_task_type(
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
                 "expected_behaviour": f"Regression test exercising defect behaviour ({text[:140]}) fails before fix or directly asserts fixed behaviour after final edit.",
-                "evidence_needed": "Passing regression test execution with identifiable test manifest, relevant assertions, and defect/path correlation.",
+                "evidence_needed": "Passing regression test demonstrating target execution, assertion on target output/side-effect, and defect-discriminating failure on pre-fix/defective baseline.",
             },
             {
                 "criterion_id": "affected_tests_pass",
@@ -474,16 +475,24 @@ def _default_criteria_for_task_type(
         if not re.search(r"[=/._-]", text):
             questions.append("Clarify target environment, expected config values, and rollback scope.")
             return [], questions, {}
+        impl_paths, test_paths = _extract_relevant_paths_from_text(text, workspace_dir)
         criteria = [
             {
                 "criterion_id": "config_effective_state",
                 "description": "Validate configuration syntax and effective resulting state within allowed scope.",
                 "criterion_type": "command_exit_code",
                 "type": "command_exit_code",
+                "criterion_scope": "config_verification",
+                "required_level": 2,
                 "command_pattern": test_cmd,
                 "expected_exit_code": 0,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": test_paths,
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
+                "expected_behaviour": "Effective configuration validates cleanly and operational state matches requested change.",
+                "evidence_needed": "Validation command exiting 0 with concrete operational output within scope.",
             },
         ]
         plan = {
@@ -516,14 +525,22 @@ def _default_criteria_for_task_type(
         if not re.search(r"\b(?:schema|idempoten|reconcil|count|partition|transform|test|threshold)\b", text, re.I):
             questions.append("Specify data schemas, quality thresholds, idempotency, or publication/retention policy.")
             return [], questions, {}
+        impl_paths, test_paths = _extract_relevant_paths_from_text(text, workspace_dir)
         criteria = [
             {
                 "criterion_id": "pipeline_reconciliation",
                 "description": "Verify schema, transformation correctness, idempotency, and data reconciliation.",
                 "criterion_type": "data_reconciliation",
                 "type": "data_reconciliation",
+                "criterion_scope": "data_pipeline",
+                "required_level": 5,
+                "relevant_impl_paths": impl_paths,
+                "relevant_test_paths": test_paths,
+                "watched_paths": impl_paths,
                 "provenance": RequirementProvenance.AGENT_PROPOSED.value,
                 "mandatory": True,
+                "expected_behaviour": "Pipeline tests exercise transformation and assert input/output schema and count reconciliation.",
+                "evidence_needed": "Executed tests or reconciliation checks demonstrating transformation and count/schema assertions.",
             },
         ]
         plan = {
