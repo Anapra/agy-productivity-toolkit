@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from agy_toolkit.evidence_envelope import EvidenceEnvelope, EvidenceProvenance
+from agy_toolkit.evidence_envelope import EvidenceEnvelope, EvidenceProvenance, stable_fingerprint
 
 
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", ".agy"})
@@ -462,6 +462,7 @@ def analyze_python_test_file_behaviour(
         target_tainted: set[str] = set()
         return_value_origins: dict[str, frozenset[int]] = {}
         target_invocation_lines: dict[int, int] = {}
+        target_invocation_nodes: dict[int, ast.Call] = {}
         expected_behavior_target_call_lines: dict[int, set[int]] = {}
         target_symbol_instances: set[str] = set()
 
@@ -522,9 +523,34 @@ def analyze_python_test_file_behaviour(
             callee_tail = _call_target_name(call).lower()
             return not any(callee_tail == mt.split(".")[-1].lower() for mt in local_mocks)
 
+        def _is_oracle_target_invocation(call: ast.Call, oracle: dict[str, Any]) -> bool:
+            if not _is_target_invocation(call):
+                return False
+            symbol_parts = str(oracle.get("symbol") or "").strip().lower().split(".")
+            symbol_tail = symbol_parts[-1] if symbol_parts else ""
+            if not symbol_tail:
+                return False
+            expected_module = symbol_parts[-2] if len(symbol_parts) > 1 else ""
+            if isinstance(call.func, ast.Name):
+                imported = imported_symbol_aliases.get(call.func.id.lower())
+                if imported is not None:
+                    return imported[1] == symbol_tail and (
+                        not expected_module or imported[0] == expected_module
+                    )
+                return not expected_module and call.func.id.lower() == symbol_tail
+            if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+                module = imported_module_aliases.get(call.func.value.id.lower())
+                return (
+                    call.func.attr.lower() == symbol_tail
+                    and module is not None
+                    and (not expected_module or module == expected_module)
+                )
+            return False
+
         def _return_value_origin(expr: ast.AST) -> frozenset[int]:
             if isinstance(expr, ast.Call) and _is_target_invocation(expr):
                 target_invocation_lines[id(expr)] = int(expr.lineno)
+                target_invocation_nodes[id(expr)] = expr
                 return frozenset({id(expr)})
             if isinstance(expr, ast.Name):
                 return return_value_origins.get(expr.id, frozenset())
@@ -571,6 +597,12 @@ def analyze_python_test_file_behaviour(
             )
             origins = left_origin or right_origin
             if len(origins) != 1 or _return_value_origin(target_operand) != origins:
+                return False
+            if not all(
+                origin in target_invocation_nodes
+                and _is_oracle_target_invocation(target_invocation_nodes[origin], oracle)
+                for origin in origins
+            ):
                 return False
             if not _is_literal(literal_operand):
                 return False
@@ -636,7 +668,7 @@ def analyze_python_test_file_behaviour(
                 if not (
                     isinstance(call_stmt, ast.Expr)
                     and isinstance(call_stmt.value, ast.Call)
-                    and _is_target_invocation(call_stmt.value)
+                    and _is_oracle_target_invocation(call_stmt.value, oracle)
                 ):
                     continue
                 before = _simple_attribute_assignment(body[index - 1])
@@ -748,6 +780,7 @@ def analyze_python_test_file_behaviour(
                             and len(stmt.targets) == 1
                             and isinstance(stmt.targets[0], ast.Name)
                         ):
+                            target_invocation_nodes[id(stmt.value)] = stmt.value
                             target_invocation_lines[id(stmt.value)] = int(stmt.value.lineno)
                             origin = frozenset({id(stmt.value)})
                             return_value_origins[stmt.targets[0].id] = origin
@@ -776,6 +809,7 @@ def analyze_python_test_file_behaviour(
                             and isinstance(stmt.value, ast.Call)
                             and _is_target_invocation(stmt.value)
                         ):
+                            target_invocation_nodes[id(stmt.value)] = stmt.value
                             target_invocation_lines[id(stmt.value)] = int(stmt.value.lineno)
                             origin = frozenset({id(stmt.value)})
                             return_value_origins[stmt.target.id] = origin
@@ -855,17 +889,28 @@ def analyze_python_test_file_behaviour(
                             target_called = True
                             assertion_present = True
                             behavior_linked = True
+                            assertion_lines.add(int(stmt.lineno))
+                            behavior_linked_assertion_lines.add(int(stmt.lineno))
                             expected_name = ""
                             ctx = raises_contexts[0]
                             if ctx.args and isinstance(ctx.args[0], (ast.Name, ast.Attribute)):
                                 expected_name = ast.unparse(ctx.args[0])
                             spec = expected_behavior_spec or {}
-                            explicit_name = str(spec.get("exception_type") or "")
-                            expected_behavior_assertion = expected_behavior_assertion or (
-                                _matches_raises_oracle(spec, expected_name)
-                            )
-                            if expected_behavior_assertion:
+                            target_calls = [
+                                node
+                                for child in stmt.body
+                                for node in ast.walk(child)
+                                if isinstance(node, ast.Call)
+                                and _is_oracle_target_invocation(node, spec)
+                            ]
+                            if _matches_raises_oracle(spec, expected_name) and len(target_calls) == 1:
+                                expected_behavior_assertion = True
                                 expected_behavior_assertion_lines.add(int(stmt.lineno))
+                                expected_behavior_target_call_lines.setdefault(
+                                    int(stmt.lineno), set()
+                                ).add(int(target_calls[0].lineno))
+                            elif len(target_calls) != 1:
+                                ambiguous_requires_review = True
                             checked_exprs.append(f"with raises({expected_name or 'unknown'})")
                         elif not before:
                             ambiguous_requires_review = True
@@ -1020,12 +1065,13 @@ def _find_historical_defect_evidence(
     current_impl_fp: str,
     current_test_fp: str,
     current_runtime_evidence: dict[str, Any] | None,
+    file_analyses: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Find a provenance-bound failure for the same oracle and unchanged tests."""
     spec_fingerprint = criterion_identity_fingerprint(criterion)
     current_manifest = sorted(set(test_manifest))
     oracle = _authoritative_oracle(criterion)
-    if not oracle or not isinstance(current_runtime_evidence, dict):
+    if not oracle or not isinstance(current_runtime_evidence, dict) or not file_analyses:
         return {
             "defect_discriminated": None,
             "baseline_failure_observed": False,
@@ -1046,6 +1092,18 @@ def _find_historical_defect_evidence(
         or not isinstance(current_test_hashes, dict)
         or not isinstance(current_impl_hashes, dict)
     ):
+        return {
+            "defect_discriminated": None,
+            "baseline_failure_observed": False,
+            "baseline_source": "none",
+        }
+    current_expected_nodes = _verified_expected_assertion_nodes(
+        oracle,
+        current_runtime_evidence,
+        file_analyses,
+        set(current_impl_hashes),
+    )
+    if not current_expected_nodes:
         return {
             "defect_discriminated": None,
             "baseline_failure_observed": False,
@@ -1081,6 +1139,12 @@ def _find_historical_defect_evidence(
             or envelope.oracle_id != oracle.get("oracle_id")
             or envelope.oracle_revision != oracle.get("criterion_revision")
             or envelope.test_identity != tuple(current_test_ids)
+            or envelope.test_file_fingerprints != current_test_hashes
+            or set(envelope.implementation_file_fingerprints) != set(current_impl_hashes)
+            or envelope.test_fingerprint
+            != stable_fingerprint(envelope.test_file_fingerprints)
+            or envelope.implementation_fingerprint
+            != stable_fingerprint(envelope.implementation_file_fingerprints)
             or envelope.derived_attributes.get("runtime_execution_observed") is not True
             or envelope.derived_attributes.get("assertion_observed") is not True
             or envelope.derived_attributes.get("behavior_linked") is not True
@@ -1094,8 +1158,6 @@ def _find_historical_defect_evidence(
             continue
         if sorted(set(verification.get("test_manifest") or [])) != current_manifest:
             continue
-        if envelope.test_file_fingerprints != current_test_hashes:
-            continue
         prior_impl_hashes = envelope.implementation_file_fingerprints
         relevant_paths = relevant_impl_paths or set(prior_impl_hashes) & set(current_impl_hashes)
         compared_paths = {
@@ -1107,22 +1169,45 @@ def _find_historical_defect_evidence(
         ):
             continue
         prior_events = envelope.observed_events
-        if not any(
-            event.get("kind") == "RUNTIME_TARGET_EVENT"
-            and event.get("node_id") in current_runtime_evidence.get("target_nodes", set())
-            for event in prior_events
-        ):
-            continue
         expected_assertion_events = current_runtime_evidence.get("expected_assertion_events", set())
-        if not any(
-            event.get("kind") == "ASSERTION_EVENT"
-            and (event.get("node_id"), event.get("line")) in expected_assertion_events
-            for event in prior_events
+        prior_expected_assertion_events = {
+            (node_id, line)
+            for node_id, line in expected_assertion_events
+            if any(
+                event.get("kind") == "ASSERTION_EVENT"
+                and event.get("node_id") == node_id
+                and event.get("line") == line
+                for event in prior_events
+            )
+        }
+        prior_nodes = _verified_expected_assertion_nodes(
+            oracle,
+            {
+                "expected_assertion_events": prior_expected_assertion_events,
+                "target_events": [
+                    event for event in prior_events
+                    if event.get("kind") == "RUNTIME_TARGET_EVENT"
+                ],
+            },
+            file_analyses,
+            set(prior_impl_hashes),
+        )
+        failure_nodes = set(outcome.get("failure_node_ids") or [])
+        if not (
+            current_expected_nodes
+            & prior_nodes
+            & failure_nodes
         ):
             continue
         if not current_test_fp or str(verification.get("test_fingerprint") or "") != current_test_fp:
             continue
         if not current_impl_fp or not str(verification.get("impl_fingerprint") or ""):
+            continue
+        if (
+            str(verification.get("test_fingerprint") or "") != envelope.test_fingerprint
+            or str(verification.get("impl_fingerprint") or "")
+            != envelope.implementation_fingerprint
+        ):
             continue
         if str(verification.get("impl_fingerprint")) == current_impl_fp:
             continue
@@ -1148,11 +1233,13 @@ def _find_historical_defect_evidence(
 
 def criterion_identity_fingerprint(criterion: dict[str, Any]) -> str:
     """Hash criterion meaning independently of its mutable lifecycle revision."""
-    if isinstance(criterion.get("spec"), dict):
-        spec = json.loads(json.dumps(criterion["spec"], sort_keys=True, default=str))
-    else:
-        outer = {"criterion_id", "description", "criterion_type", "type", "provenance", "revision", "state"}
-        spec = {key: value for key, value in criterion.items() if key not in outer}
+    outer = {"criterion_id", "description", "criterion_type", "type", "provenance", "revision", "state"}
+    raw_spec = criterion.get("spec") if isinstance(criterion.get("spec"), dict) else criterion
+    spec = json.loads(json.dumps(
+        {key: value for key, value in raw_spec.items() if key not in outer},
+        sort_keys=True,
+        default=str,
+    ))
     oracle = spec.get("expected_behavior_spec")
     if isinstance(oracle, dict):
         for key in (
@@ -1289,6 +1376,7 @@ def probe_defect_discrimination(
         current_impl_fp=current_impl_fp,
         current_test_fp=current_test_fp,
         current_runtime_evidence=None,
+        file_analyses=None,
     )
     result.setdefault("reason", "No matching provenance-bound original test failure was found")
     return result
@@ -1360,12 +1448,14 @@ def _validate_original_runtime_evidence(
     normalized_impl = {path.lstrip("./") for path in impl_paths}
     if not impl_fingerprints or not test_fingerprints:
         return None
+    test_paths = {node.split("::", 1)[0].lstrip("./") for node in test_manifest}
+    if set(impl_fingerprints) != normalized_impl or set(test_fingerprints) != test_paths:
+        return None
     if any(
         path not in normalized_impl or value != _current_hash(path)
         for path, value in impl_fingerprints.items()
     ):
         return None
-    test_paths = {node.split("::", 1)[0].lstrip("./") for node in test_manifest}
     if any(
         path not in test_paths or value != _current_hash(path)
         for path, value in test_fingerprints.items()
@@ -1401,6 +1491,7 @@ def _validate_original_runtime_evidence(
     expected_assertion_events: set[tuple[str, int]] = set()
     assertion_events: list[dict[str, Any]] = []
     target_events: list[dict[str, Any]] = []
+    exception_events: list[dict[str, Any]] = []
     observation_events: list[dict[str, Any]] = []
     for event in events:
         if not isinstance(event, dict):
@@ -1413,7 +1504,7 @@ def _validate_original_runtime_evidence(
             isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1
         ):
             return None
-        if event.get("kind") == "RUNTIME_TARGET_EVENT":
+        if event.get("kind") in {"RUNTIME_TARGET_EVENT", "TARGET_EXCEPTION_EVENT"}:
             path, symbol = event.get("path"), event.get("symbol")
             if (path, symbol) not in valid_targets or not static_tests[node_id].get("static_call_present"):
                 return None
@@ -1432,8 +1523,10 @@ def _validate_original_runtime_evidence(
                     or isinstance(callsite_line, bool)
                     or not isinstance(callsite_line, int)
                     or callsite_line < 1
-                    or not isinstance(argument_identities, dict)
-                    or any(
+                    or event.get("kind") == "RUNTIME_TARGET_EVENT"
+                    and not isinstance(argument_identities, dict)
+                    or isinstance(argument_identities, dict)
+                    and any(
                         not isinstance(name, str)
                         or not name
                         or isinstance(identity, bool)
@@ -1443,8 +1536,21 @@ def _validate_original_runtime_evidence(
                     )
                 ):
                     return None
-            target_nodes.add(node_id)
-            target_events.append(dict(event))
+            if event.get("kind") == "TARGET_EXCEPTION_EVENT":
+                exception_type = event.get("exception_type")
+                if (
+                    not isinstance(exception_type, str)
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", exception_type)
+                    or not isinstance(callsite_path, str)
+                    or isinstance(callsite_line, bool)
+                    or not isinstance(callsite_line, int)
+                    or callsite_path != node_id.split("::", 1)[0].lstrip("./")
+                ):
+                    return None
+                exception_events.append(dict(event))
+            else:
+                target_nodes.add(node_id)
+                target_events.append(dict(event))
         elif event.get("kind") == "ASSERTION_EVENT":
             path, line = event.get("path"), event.get("line")
             if isinstance(line, bool) or not isinstance(line, int):
@@ -1520,6 +1626,7 @@ def _validate_original_runtime_evidence(
         "expected_assertion_nodes": expected_assertion_nodes,
         "expected_assertion_events": expected_assertion_events,
         "target_events": target_events,
+        "exception_events": exception_events,
         "assertion_events": assertion_events,
         "observation_events": observation_events,
         "invocation_id": str(report["invocation_id"]),
@@ -1530,10 +1637,27 @@ def _validate_original_runtime_evidence(
     }
 
 
+def _expected_oracle_impl_paths(oracle: dict[str, Any], impl_paths: set[str]) -> set[str]:
+    symbol_parts = str(oracle.get("symbol") or "").strip().lower().split(".")
+    if len(symbol_parts) < 2:
+        return set()
+    module = symbol_parts[-2]
+    return {
+        path
+        for path in impl_paths
+        if Path(path).stem.lower() == module
+    }
+
+
 def _verified_expected_assertion_nodes(
+    oracle: dict[str, Any],
     runtime_trace: dict[str, Any],
     file_analyses: list[dict[str, Any]],
+    impl_paths: set[str],
 ) -> set[str]:
+    expected_impl_paths = _expected_oracle_impl_paths(oracle, impl_paths)
+    if not expected_impl_paths:
+        return set()
     static_tests = {
         test["node_id"]: test
         for analysis in file_analyses
@@ -1550,8 +1674,77 @@ def _verified_expected_assertion_nodes(
         expected_calls = test.get("expected_behavior_target_call_lines", {})
         call_lines = expected_calls.get(line, expected_calls.get(str(line), []))
         test_path = node_id.split("::", 1)[0].lstrip("./")
-        if any((node_id, test_path, call_line) in observed_calls for call_line in call_lines):
+        if any(
+            (node_id, test_path, call_line) in observed_calls
+            and any(
+                event.get("node_id") == node_id
+                and event.get("callsite_path") == test_path
+                and event.get("callsite_line") == call_line
+                and event.get("path") in expected_impl_paths
+                for event in runtime_trace.get("target_events", [])
+                if isinstance(event, dict)
+            )
+            for call_line in call_lines
+        ):
             verified_nodes.add(node_id)
+    return verified_nodes
+
+
+def _verified_expected_exception_nodes(
+    oracle: dict[str, Any],
+    runtime_trace: dict[str, Any],
+    file_analyses: list[dict[str, Any]],
+    impl_paths: set[str],
+) -> set[str]:
+    if oracle.get("kind") != "raises":
+        return set()
+    expected_impl_paths = _expected_oracle_impl_paths(oracle, impl_paths)
+    if not expected_impl_paths:
+        return set()
+    static_tests = {
+        test["node_id"]: test
+        for analysis in file_analyses
+        for test in analysis.get("per_test", [])
+    }
+    expected_assertions = runtime_trace.get("expected_assertion_events", set())
+    assertion_sequences: dict[tuple[Any, Any], int] = {}
+    for event in runtime_trace.get("assertion_events", []):
+        if not isinstance(event, dict):
+            continue
+        key = (event.get("node_id"), event.get("line"))
+        sequence = event.get("sequence")
+        if isinstance(sequence, int) and not isinstance(sequence, bool):
+            assertion_sequences[key] = min(assertion_sequences.get(key, sequence), sequence)
+    verified_nodes: set[str] = set()
+    for event in runtime_trace.get("exception_events", []):
+        if not isinstance(event, dict) or event.get("exception_type") != oracle.get("exception_type"):
+            continue
+        node_id = event.get("node_id")
+        test = static_tests.get(node_id, {})
+        expected_calls = test.get("expected_behavior_target_call_lines", {})
+        for node, assertion_line in expected_assertions:
+            if node != node_id:
+                continue
+            call_lines = expected_calls.get(
+                assertion_line, expected_calls.get(str(assertion_line), [])
+            )
+            test_path = node_id.split("::", 1)[0].lstrip("./")
+            assertion_sequence = assertion_sequences.get((node_id, assertion_line))
+            exception_sequence = event.get("sequence")
+            if (
+                event.get("callsite_path") == test_path
+                and event.get("callsite_line") in call_lines
+                and event.get("path") in expected_impl_paths
+                and str(event.get("symbol") or "").lower()
+                == str(oracle.get("symbol") or "").split(".")[-1].lower()
+                and isinstance(assertion_sequence, int)
+                and not isinstance(assertion_sequence, bool)
+                and isinstance(exception_sequence, int)
+                and not isinstance(exception_sequence, bool)
+                and exception_sequence > assertion_sequence
+            ):
+                verified_nodes.add(node_id)
+                break
     return verified_nodes
 
 
@@ -1559,6 +1752,7 @@ def _side_effect_runtime_verified(
     oracle: dict[str, Any],
     runtime_trace: dict[str, Any],
     file_analyses: list[dict[str, Any]],
+    impl_paths: set[str],
 ) -> bool:
     expected_fingerprint = _scalar_fingerprint(oracle.get("value"))
     if not expected_fingerprint:
@@ -1566,6 +1760,9 @@ def _side_effect_runtime_verified(
     test_results = runtime_trace.get("test_results")
     events = runtime_trace.get("events")
     if not isinstance(test_results, dict) or not isinstance(events, list):
+        return False
+    expected_impl_paths = _expected_oracle_impl_paths(oracle, impl_paths)
+    if not expected_impl_paths:
         return False
     static_tests = {
         test["node_id"]: test
@@ -1582,6 +1779,7 @@ def _side_effect_runtime_verified(
                 if isinstance(event, dict)
                 and event.get("kind") == "RUNTIME_TARGET_EVENT"
                 and event.get("node_id") == node_id
+                and event.get("path") in expected_impl_paths
                 and event.get("callsite_path") == test_path
                 and event.get("callsite_line") == proof.get("target_call_line")
             ]
@@ -1744,8 +1942,17 @@ def evaluate_behavioural_evidence(
     target_nodes = set(runtime_events.get("target_nodes") or [])
     assertion_nodes = set(runtime_events.get("assertion_nodes") or [])
     verified_expected_assertion_nodes = (
-        _verified_expected_assertion_nodes(runtime_events, file_analyses)
+        _verified_expected_assertion_nodes(
+            oracle, runtime_events, file_analyses, normalized_impl_paths
+        )
         if runtime_trace is not None
+        else set()
+    )
+    verified_expected_exception_nodes = (
+        _verified_expected_exception_nodes(
+            oracle, runtime_events, file_analyses, normalized_impl_paths
+        )
+        if oracle is not None and runtime_trace is not None
         else set()
     )
     runtime_execution_observed = bool(target_nodes) and not bypasses_target
@@ -1760,7 +1967,19 @@ def evaluate_behavioural_evidence(
             runtime_trace is not None
             and runtime_execution_observed
             and behavior_linked
-            and _side_effect_runtime_verified(oracle, runtime_events, file_analyses)
+            and _side_effect_runtime_verified(
+                oracle, runtime_events, file_analyses, normalized_impl_paths
+            )
+        )
+    elif oracle is not None and oracle.get("kind") == "raises":
+        expected_behavior_verified = bool(
+            runtime_trace is not None
+            and (target_nodes & verified_expected_exception_nodes)
+            and any(
+                runtime_events.get("test_results", {}).get(node_id) == "PASSED"
+                for node_id in target_nodes & verified_expected_exception_nodes
+            )
+            and behavior_linked
         )
     else:
         expected_behavior_verified = bool(
@@ -1788,6 +2007,7 @@ def evaluate_behavioural_evidence(
             current_impl_fp=current_impl_fp,
             current_test_fp=current_test_fp,
             current_runtime_evidence=runtime_events,
+            file_analyses=file_analyses,
         )
         defect_discriminated = historical.get("defect_discriminated")
         baseline_failed = bool(historical.get("baseline_failure_observed"))

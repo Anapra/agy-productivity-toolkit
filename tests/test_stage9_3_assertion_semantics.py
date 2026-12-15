@@ -269,18 +269,24 @@ class TestStage93AssertionSemantics(unittest.TestCase):
             "expected_assertion_events": {(test["node_id"], assertion_line)},
             "target_events": [{
                 "node_id": test["node_id"],
+                "path": "calc.py",
+                "symbol": "add",
                 "callsite_path": "tests/test_calc.py",
                 "callsite_line": asserted_call_line + 1,
             }],
         }
 
         self.assertEqual(
-            _verified_expected_assertion_nodes(runtime_trace, [analysis]),
+            _verified_expected_assertion_nodes(
+                self._return_oracle(), runtime_trace, [analysis], {"calc.py"}
+            ),
             set(),
         )
         runtime_trace["target_events"][0]["callsite_line"] = asserted_call_line
         self.assertEqual(
-            _verified_expected_assertion_nodes(runtime_trace, [analysis]),
+            _verified_expected_assertion_nodes(
+                self._return_oracle(), runtime_trace, [analysis], {"calc.py"}
+            ),
             {test["node_id"]},
         )
 

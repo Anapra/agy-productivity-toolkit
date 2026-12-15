@@ -1295,6 +1295,12 @@ class EvidenceLedger:
                     and bool(envelope.implementation_fingerprint)
                     and bool(envelope.test_file_fingerprints)
                     and bool(envelope.implementation_file_fingerprints)
+                    and envelope.test_fingerprint
+                    == stable_fingerprint(envelope.test_file_fingerprints)
+                    and envelope.implementation_fingerprint
+                    == stable_fingerprint(envelope.implementation_file_fingerprints)
+                    and test_fingerprint == envelope.test_fingerprint
+                    and impl_fingerprint == envelope.implementation_fingerprint
                     and envelope.oracle_id == oracle_id
                     and envelope.oracle_revision == (int(crow["revision"]) if oracle_id else 0)
                     and bool(envelope.test_identity)

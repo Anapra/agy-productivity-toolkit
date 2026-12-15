@@ -608,14 +608,7 @@ def _bind_approved_behavior_oracles(criteria: list[dict[str, Any]]) -> tuple[dic
         bound_oracle["criterion_id"] = criterion_id
         bound_oracle["criterion_revision"] = 1
         criterion["expected_behavior_spec"] = bound_oracle
-        bound_oracle["criterion_spec_fingerprint"] = criterion_identity_fingerprint({
-            "criterion_id": criterion_id,
-            "description": criterion.get("description"),
-            "criterion_type": criterion_type,
-            "provenance": criterion.get("provenance"),
-            "revision": 1,
-            "spec": dict(criterion),
-        })
+        bound_oracle["criterion_spec_fingerprint"] = criterion_identity_fingerprint(criterion)
         readiness[criterion_id] = "APPROVED"
     return readiness, unresolved
 

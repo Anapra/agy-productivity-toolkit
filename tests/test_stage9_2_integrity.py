@@ -11,6 +11,7 @@ from pathlib import Path
 
 from agy_toolkit.criteria_policy import derive_acceptance_criteria
 from agy_toolkit.behavioural_verifier import criterion_identity_fingerprint
+from agy_toolkit.evidence_envelope import stable_fingerprint
 from agy_toolkit.evidence_ledger import (
     EvidenceLedger,
     EvidenceStatus,
@@ -390,8 +391,12 @@ class TestStage92EvidenceIntegrity(unittest.TestCase):
             mock_info=inspection["mock_info"],
             behavioural_evidence=evidence,
             evidence_envelope=inspection["evidence_envelope"],
-            impl_fingerprint="implementation-fingerprint",
-            test_fingerprint="test-fingerprint",
+            impl_fingerprint=stable_fingerprint(
+                post_tool["runtime_evidence"]["implementation_fingerprints"]
+            ),
+            test_fingerprint=stable_fingerprint(
+                post_tool["runtime_evidence"]["test_fingerprints"]
+            ),
             provenance="POST_TOOL_USE",
             session_id="session-runtime-test",
         )
@@ -419,8 +424,12 @@ class TestStage92EvidenceIntegrity(unittest.TestCase):
                 criterion_correlated=inspection["criterion_correlated"],
                 behavioural_evidence=evidence,
                 evidence_envelope=inspection["evidence_envelope"],
-                impl_fingerprint="implementation-fingerprint",
-                test_fingerprint="test-fingerprint",
+                impl_fingerprint=stable_fingerprint(
+                    post_tool["runtime_evidence"]["implementation_fingerprints"]
+                ),
+                test_fingerprint=stable_fingerprint(
+                    post_tool["runtime_evidence"]["test_fingerprints"]
+                ),
                 provenance="POST_TOOL_USE",
                 session_id="session-runtime-test",
                 idempotency_key="different-replay-key",
@@ -519,6 +528,11 @@ class TestStage92EvidenceIntegrity(unittest.TestCase):
                 str(self.workspace),
             )
             self.assertIn("runtime_evidence", post_tool)
+            runtime_evidence = post_tool["runtime_evidence"]
+            impl_fingerprint = stable_fingerprint(
+                runtime_evidence["implementation_fingerprints"]
+            )
+            test_fingerprint = stable_fingerprint(runtime_evidence["test_fingerprints"])
             inspection = inspect_test_execution(
                 str(self.workspace),
                 command,
@@ -527,17 +541,19 @@ class TestStage92EvidenceIntegrity(unittest.TestCase):
                 criterion=store.get_objective(objective["objective_id"])["criteria"][0],
                 observed_changed_files=["calc.py"],
                 prior_verifications=EvidenceLedger(store).list_verifications(objective["objective_id"]),
-                current_impl_fp=f"impl:{tool_call_id}",
-                current_test_fp="test-files-unchanged",
+                current_impl_fp=impl_fingerprint,
+                current_test_fp=test_fingerprint,
                 objective_id=objective["objective_id"],
-                runtime_evidence=post_tool["runtime_evidence"],
+                runtime_evidence=runtime_evidence,
                 runtime_session_id="session-history-test",
-                runtime_source_event_id=post_tool["runtime_evidence"]["source_event_id"],
+                runtime_source_event_id=runtime_evidence["source_event_id"],
                 objective_revision=int(
                     store.get_objective(objective["objective_id"])["revision"]
                 ),
             )
             inspection["process_output"] = process.stdout
+            inspection["impl_fingerprint"] = impl_fingerprint
+            inspection["test_fingerprint"] = test_fingerprint
             return inspection
 
         (self.workspace / "calc.py").write_text(
@@ -558,8 +574,8 @@ class TestStage92EvidenceIntegrity(unittest.TestCase):
             criterion_correlated=baseline["criterion_correlated"],
             behavioural_evidence=baseline["behavioural_evidence"],
             evidence_envelope=baseline["evidence_envelope"],
-            impl_fingerprint="impl:tool-call-baseline",
-            test_fingerprint="test-files-unchanged",
+            impl_fingerprint=baseline["impl_fingerprint"],
+            test_fingerprint=baseline["test_fingerprint"],
             provenance="POST_TOOL_USE",
             session_id="session-history-test",
         )

@@ -251,7 +251,12 @@ def _extract_runtime_evidence(
         if not isinstance(event, dict):
             return None
         kind, node_id, path = event.get("kind"), event.get("node_id"), event.get("path")
-        if kind not in {"RUNTIME_TARGET_EVENT", "ASSERTION_EVENT", "OBSERVATION_EVENT"} or node_id not in results:
+        if kind not in {
+            "RUNTIME_TARGET_EVENT",
+            "TARGET_EXCEPTION_EVENT",
+            "ASSERTION_EVENT",
+            "OBSERVATION_EVENT",
+        } or node_id not in results:
             return None
         if not isinstance(path, str) or not path or path.startswith(("/", "../")):
             return None
@@ -260,7 +265,7 @@ def _extract_runtime_evidence(
             isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1
         ):
             return None
-        if kind == "RUNTIME_TARGET_EVENT":
+        if kind in {"RUNTIME_TARGET_EVENT", "TARGET_EXCEPTION_EVENT"}:
             symbol = event.get("symbol")
             if not isinstance(symbol, str) or (path, symbol) not in target_pairs:
                 return None
@@ -270,7 +275,12 @@ def _extract_runtime_evidence(
             callsite_path = event.get("callsite_path")
             callsite_line = event.get("callsite_line")
             argument_identities = event.get("argument_identities")
-            if callsite_path is not None or callsite_line is not None or argument_identities is not None:
+            if (
+                kind == "TARGET_EXCEPTION_EVENT"
+                or callsite_path is not None
+                or callsite_line is not None
+                or argument_identities is not None
+            ):
                 if (
                     not isinstance(callsite_path, str)
                     or not callsite_path
@@ -278,8 +288,10 @@ def _extract_runtime_evidence(
                     or isinstance(callsite_line, bool)
                     or not isinstance(callsite_line, int)
                     or callsite_line < 1
-                    or not isinstance(argument_identities, dict)
-                    or any(
+                    or kind == "RUNTIME_TARGET_EVENT"
+                    and not isinstance(argument_identities, dict)
+                    or isinstance(argument_identities, dict)
+                    and any(
                         not isinstance(name, str)
                         or not name
                         or isinstance(identity, bool)
@@ -292,8 +304,25 @@ def _extract_runtime_evidence(
                 validated.update({
                     "callsite_path": callsite_path,
                     "callsite_line": callsite_line,
-                    "argument_identities": dict(argument_identities),
                 })
+                if kind == "RUNTIME_TARGET_EVENT":
+                    if not isinstance(argument_identities, dict) or any(
+                        not isinstance(name, str)
+                        or not name
+                        or isinstance(identity, bool)
+                        or not isinstance(identity, int)
+                        or identity < 1
+                        for name, identity in argument_identities.items()
+                    ):
+                        return None
+                    validated["argument_identities"] = dict(argument_identities)
+            if kind == "TARGET_EXCEPTION_EVENT":
+                exception_type = event.get("exception_type")
+                if not isinstance(exception_type, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*", exception_type
+                ):
+                    return None
+                validated["exception_type"] = exception_type
             if sequence is not None:
                 validated["sequence"] = sequence
             validated_events.append(validated)

@@ -101,6 +101,17 @@ class _RuntimeRecorder:
                     for sub in ast.walk(node):
                         if isinstance(sub, ast.Assert):
                             lines.add(int(sub.lineno))
+                        elif isinstance(sub, (ast.With, ast.AsyncWith)) and any(
+                            isinstance(item.context_expr, ast.Call)
+                            and (
+                                isinstance(item.context_expr.func, ast.Name)
+                                and item.context_expr.func.id == "raises"
+                                or isinstance(item.context_expr.func, ast.Attribute)
+                                and item.context_expr.func.attr == "raises"
+                            )
+                            for item in sub.items
+                        ):
+                            lines.add(int(sub.lineno))
                         elif (
                             isinstance(sub, ast.Assign)
                             and len(sub.targets) == 1
@@ -216,6 +227,21 @@ class _RuntimeRecorder:
                         "callsite_line": callsite_line,
                         "argument_identities": argument_identities,
                     })
+            elif event == "exception" and (relative, frame.f_code.co_name) in self.targets:
+                caller = frame.f_back
+                if caller is not None and isinstance(arg, tuple) and len(arg) == 3:
+                    caller_path = Path(caller.f_code.co_filename).resolve()
+                    exception_type = arg[0].__name__ if isinstance(arg[0], type) else ""
+                    if caller_path.is_relative_to(self.workspace) and exception_type:
+                        self._append_event({
+                            "kind": "TARGET_EXCEPTION_EVENT",
+                            "node_id": self.current_node,
+                            "path": relative,
+                            "symbol": frame.f_code.co_name,
+                            "exception_type": exception_type,
+                            "callsite_path": caller_path.relative_to(self.workspace).as_posix(),
+                            "callsite_line": int(caller.f_lineno),
+                        })
             elif event == "line":
                 frame_id = id(frame)
                 previous_line = self.last_lines.get(frame_id)

@@ -14,6 +14,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator
 
+from agy_toolkit.evidence_envelope import stable_fingerprint
+
 SCHEMA_VERSION = 3
 
 
@@ -348,6 +350,7 @@ def _has_authoritative_verification(
     refs = set(evidence_refs or [])
     rows = conn.execute(
         "SELECT verification_id, verification_level, behavioural_evidence_json, "
+        "impl_fingerprint, test_fingerprint, "
         "evidence_envelope_json, source_event_id FROM verification_records "
         "WHERE objective_id = ? AND criterion_id = ? AND evidence_status = 'VALID' "
         "AND verification_level >= ? ORDER BY sequence_num DESC",
@@ -385,6 +388,12 @@ def _has_authoritative_verification(
             or envelope.get("session_id") not in objective.get("associated_sessions", [])
             or envelope.get("oracle_id") != expected_oracle_id
             or envelope.get("oracle_revision") != (revision if expected_oracle_id else 0)
+            or envelope.get("implementation_fingerprint")
+            != stable_fingerprint(envelope.get("implementation_file_fingerprints") or {})
+            or envelope.get("test_fingerprint")
+            != stable_fingerprint(envelope.get("test_file_fingerprints") or {})
+            or row["impl_fingerprint"] != envelope.get("implementation_fingerprint")
+            or row["test_fingerprint"] != envelope.get("test_fingerprint")
             or derived.get("runtime_execution_observed") is not True
             or derived.get("assertion_observed") is not True
             or derived.get("behavior_linked") is not True
