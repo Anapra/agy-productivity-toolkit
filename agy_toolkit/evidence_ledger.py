@@ -509,9 +509,11 @@ def inspect_test_execution(
     observed_changed_files: list[str] | None = None,
     prior_verifications: list[dict[str, Any]] | None = None,
     current_impl_fp: str = "",
-    run_runtime_probes: bool = True,
+    current_test_fp: str = "",
+    objective_id: str = "",
+    run_runtime_probes: bool = False,
 ) -> dict[str, Any]:
-    """Inspect executed test files + runtime trace/discrimination to extract behavioural evidence."""
+    """Inspect test files and original-run results for criterion-linked behavioural evidence."""
     from agy_toolkit.behavioural_verifier import (
         analyze_python_test_file_behaviour,
         evaluate_behavioural_evidence,
@@ -530,6 +532,7 @@ def inspect_test_execution(
     ]
     impl_stems = {os.path.splitext(os.path.basename(p))[0].lower() for p in impl_paths if p}
     target_symbols = extract_target_symbols(workspace_dir, impl_paths, crit)
+    observed_tests_executed, observed_passed_count, observed_failed_count, observed_skipped_count = parse_test_counts(output)
 
     is_broad_suite = not cmd_targets and bool(re.search(r"\b(?:pytest|py\.test|unittest)\b", command or "", re.I))
     candidate_targets: list[tuple[str, str]] = []  # (rel_path, node_filter)
@@ -572,6 +575,7 @@ def inspect_test_execution(
                 impl_paths=impl_paths,
                 impl_stems=impl_stems,
                 target_symbols=target_symbols,
+                expected_behavior_spec=spec.get("expected_behavior_spec") if isinstance(spec.get("expected_behavior_spec"), dict) else None,
                 node_filter=nfilter,
                 k_expr=k_expr,
             )
@@ -617,7 +621,13 @@ def inspect_test_execution(
             bypasses_target=bypasses_target,
             prior_verifications=prior_verifications,
             current_impl_fp=current_impl_fp,
+            current_test_fp=current_test_fp,
+            objective_id=objective_id,
             k_expr=k_expr,
+            observed_tests_executed=observed_tests_executed,
+            observed_passed_count=observed_passed_count,
+            observed_failed_count=observed_failed_count,
+            observed_skipped_count=observed_skipped_count,
             run_runtime_probes=run_runtime_probes,
         )
         if not behavioural_evidence.get("target_exercised") and correlated:
@@ -630,6 +640,12 @@ def inspect_test_execution(
             "test_executed": bool(all_manifest and exit_status == 0),
             "target_exercised": None,
             "behaviour_checked": None,
+            "static_call_present": False,
+            "runtime_execution_observed": False,
+            "assertion_observed": False,
+            "behavior_linked": False,
+            "expected_behavior_verified": False,
+            "evidence_states": ["INCOMPLETE"],
             "defect_discriminated": None,
             "target_symbols": target_symbols,
             "exercised_symbols": [],
@@ -754,8 +770,8 @@ def assess_verification_adequacy(
             )
 
         be = behavioural_evidence or {}
-        target_exercised = be.get("target_exercised")
-        behaviour_checked = be.get("behaviour_checked")
+        runtime_execution_observed = be.get("runtime_execution_observed")
+        expected_behavior_verified = be.get("expected_behavior_verified")
         defect_discriminated = be.get("defect_discriminated")
         disc_needed = (
             require_defect_discrimination
@@ -764,23 +780,27 @@ def assess_verification_adequacy(
         )
 
         # Fail closed unless target execution & assertion on target output/side-effect are established
-        if target_exercised is not True:
+        if runtime_execution_observed is not True:
             return (
                 VerificationLevel.TEST_EXECUTED,
                 EvidenceStatus.INADEQUATE,
-                "Target implementation was not shown to be executed (import, manifest, or exit 0 alone is insufficient)",
+                "Original test result does not establish target execution; static call presence is insufficient",
             )
-        if be.get("ambiguous_indirect") or be.get("analysis_status") == "NEEDS_REVIEW":
+        if (
+            be.get("ambiguous_indirect")
+            or be.get("analysis_status") in ("NEEDS_REVIEW", "AMBIGUOUS_REQUIRES_REVIEW")
+            or "AMBIGUOUS_REQUIRES_REVIEW" in (be.get("evidence_states") or [])
+        ):
             return (
                 VerificationLevel.TARGET_EXERCISED,
                 EvidenceStatus.INADEQUATE,
                 "Indirect helper/callback behavioural check is ambiguous and requires review",
             )
-        if behaviour_checked is not True:
+        if expected_behavior_verified is not True:
             return (
                 VerificationLevel.TARGET_EXERCISED,
                 EvidenceStatus.INADEQUATE,
-                "Target implementation executed, but assertions do not verify its returned value or observable side effects",
+                "Evidence is not linked to a supported criterion-specific expected behavior assertion",
             )
         if provenance == TestProvenance.AGENT_CREATED_TEST.value and method_kind == VerificationMethodKind.PROJECT_ACCEPTANCE_TESTS.value:
             return VerificationLevel.TARGET_EXERCISED, EvidenceStatus.INADEQUATE, "Agent-created test alone cannot substitute for project/user acceptance oracle"
@@ -1056,6 +1076,7 @@ class EvidenceLedger:
                 "criterion_id": str(crow["criterion_id"]),
                 "description": str(crow["description"]),
                 "criterion_type": str(crow["criterion_type"]),
+                "provenance": str(crow["provenance"]),
                 "spec": crit_spec,
             }
             eff_manifest = list(test_manifest) if test_manifest is not None else extract_test_manifest_from_command(command)
@@ -1067,6 +1088,41 @@ class EvidenceLedger:
                     criterion=crit_meta,
                     explicit_targets_only=False,
                 )
+
+            evidence_payload = dict(behavioural_evidence or {})
+            if evidence_payload:
+                from agy_toolkit.behavioural_verifier import criterion_identity_fingerprint
+
+                observed_exec, observed_pass, observed_fail, observed_skip = parse_test_counts(output)
+                failure_nodes = re.findall(
+                    r"(?:FAILED|FAIL:)\s+([^\s]+::[^\s]+)",
+                    output or "",
+                    re.I,
+                )
+                assertion_failure = bool(
+                    observed_fail > 0
+                    and re.search(
+                        r"\bAssertionError\b|\bE\s+assert\b|\bFAILED\s+\S+::\S+\s+-\s+assert\b",
+                        output or "",
+                        re.I,
+                    )
+                )
+                evidence_payload["objective_id"] = objective_id
+                evidence_payload["criterion_id"] = criterion_id
+                evidence_payload["criterion_revision"] = int(crow["revision"])
+                evidence_payload["criterion_spec_fingerprint"] = criterion_identity_fingerprint(crit_meta)
+                evidence_payload["original_run"] = {
+                    "runtime_execution_observed": evidence_payload.get("runtime_execution_observed") is True,
+                    "criterion_correlated": eff_corr is True,
+                    "criterion_revision": int(crow["revision"]),
+                    "criterion_spec_fingerprint": criterion_identity_fingerprint(crit_meta),
+                    "failure_kind": "assertion_failure" if assertion_failure else "",
+                    "failure_node_ids": sorted(set(failure_nodes)),
+                    "tests_executed": observed_exec,
+                    "passed_count": observed_pass,
+                    "failed_count": observed_fail,
+                    "skipped_count": observed_skip,
+                }
 
             req_disc = _policy_requires_defect_discrimination(crit_meta, method_kind)
             is_cmd_only = method_kind in (
@@ -1196,7 +1252,7 @@ class EvidenceLedger:
                     provenance,
                     int(level),
                     status.value,
-                    json.dumps(behavioural_evidence or {}),
+                    json.dumps(evidence_payload),
                 ),
             )
 

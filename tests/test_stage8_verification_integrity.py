@@ -306,7 +306,14 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             test_manifest=["tests/test_calc.py::test_x"],
             relevant_assertions=1,
             criterion_correlated=True,
-            behavioural_evidence={"target_exercised": True, "behaviour_checked": True, "defect_discriminated": True},
+            behavioural_evidence={
+                "target_exercised": True,
+                "behaviour_checked": True,
+                "runtime_execution_observed": True,
+                "expected_behavior_verified": True,
+                "defect_discriminated": True,
+                "criterion_correlated": True,
+            },
             impl_fingerprint="old_impl_hash_v0",
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
@@ -327,7 +334,14 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             test_manifest=["tests/test_calc.py::test_x"],
             relevant_assertions=1,
             criterion_correlated=True,
-            behavioural_evidence={"target_exercised": True, "behaviour_checked": True, "defect_discriminated": True},
+            behavioural_evidence={
+                "target_exercised": True,
+                "behaviour_checked": True,
+                "runtime_execution_observed": True,
+                "expected_behavior_verified": True,
+                "defect_discriminated": True,
+                "criterion_correlated": True,
+            },
             impl_fingerprint="stale_hash_differs",
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )

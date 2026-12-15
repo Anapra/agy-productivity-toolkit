@@ -23,6 +23,7 @@ from agy_toolkit.evidence_ledger import (
     assess_verification_adequacy,
     inspect_test_execution,
 )
+from agy_toolkit.behavioural_verifier import analyze_python_test_file_behaviour, criterion_identity_fingerprint
 from agy_toolkit.objective_guard import resolve_or_create_session_contract
 from agy_toolkit.outcome_store import CriterionState, ObjectiveLifecycle, OutcomeStore
 
@@ -81,6 +82,248 @@ class TestStage81BehaviouralProof(unittest.TestCase):
         probe.assert_not_called()
         self.assertTrue(insp["behavioural_evidence"]["target_exercised"])
         self.assertTrue(insp["behavioural_evidence"]["behaviour_checked"])
+
+    def test_public_inspection_defaults_to_no_runtime_replay(self) -> None:
+        Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        Path(self.ws, "tests").mkdir()
+        Path(self.ws, "tests", "test_calc.py").write_text(
+            "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+            encoding="utf-8",
+        )
+        criterion = derive_acceptance_criteria("Fix add bug in calc.py", workspace_dir=self.ws)["criteria"][0]
+
+        with patch("agy_toolkit.behavioural_verifier.trace_python_test_targets") as trace, \
+             patch("agy_toolkit.behavioural_verifier.probe_defect_discrimination") as probe:
+            trace.return_value = {"trace_available": False, "exercised_symbols": [], "rc": None}
+            insp = inspect_test_execution(
+                self.ws,
+                "pytest tests/test_calc.py",
+                output="Command exited with code 0",
+                exit_status=0,
+                criterion=criterion,
+                observed_changed_files=["calc.py"],
+            )
+
+        trace.assert_not_called()
+        probe.assert_not_called()
+        self.assertFalse(insp["behavioural_evidence"]["runtime_execution_observed"])
+        self.assertTrue(insp["behavioural_evidence"]["static_call_present"])
+
+    def test_explicit_replay_opt_in_cannot_execute_tests(self) -> None:
+        Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        Path(self.ws, "tests").mkdir()
+        Path(self.ws, "tests", "test_calc.py").write_text(
+            "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+            encoding="utf-8",
+        )
+        criterion = derive_acceptance_criteria("Fix add bug in calc.py", workspace_dir=self.ws)["criteria"][0]
+
+        with patch("agy_toolkit.behavioural_verifier.trace_python_test_targets") as trace, \
+             patch("agy_toolkit.behavioural_verifier.probe_defect_discrimination") as probe:
+            insp = inspect_test_execution(
+                self.ws,
+                "pytest tests/test_calc.py",
+                output="1 passed",
+                exit_status=0,
+                criterion=criterion,
+                observed_changed_files=["calc.py"],
+                run_runtime_probes=True,
+            )
+
+        trace.assert_not_called()
+        probe.assert_not_called()
+        self.assertTrue(insp["behavioural_evidence"]["runtime_execution_observed"])
+
+    def test_defect_discrimination_uses_only_matching_original_failure(self) -> None:
+        Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        Path(self.ws, "tests").mkdir()
+        Path(self.ws, "tests", "test_calc.py").write_text(
+            "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+            encoding="utf-8",
+        )
+        criterion = next(
+            c for c in derive_acceptance_criteria("Fix add bug in calc.py", workspace_dir=self.ws)["criteria"]
+            if c["criterion_id"] == "bug_repro_and_regression"
+        )
+        objective_id = "objective-history"
+        test_fp = "test-fingerprint-v1"
+        current_impl_fp = "implementation-fixed"
+        current = inspect_test_execution(
+            self.ws,
+            "pytest tests/test_calc.py",
+            output="1 passed",
+            exit_status=0,
+            criterion=criterion,
+            observed_changed_files=["calc.py"],
+            objective_id=objective_id,
+            current_impl_fp=current_impl_fp,
+            current_test_fp=test_fp,
+        )
+        manifest = current["test_manifest"]
+        history_record = {
+            "verification_id": "prior-failure",
+            "objective_id": objective_id,
+            "criterion_id": criterion["criterion_id"],
+            "exit_status": 1,
+            "failed_count": 1,
+            "test_manifest": manifest,
+            "test_fingerprint": test_fp,
+            "impl_fingerprint": "implementation-before-fix",
+            "behavioural_evidence": {
+                "original_run": {
+                    "runtime_execution_observed": True,
+                    "criterion_correlated": True,
+                    "criterion_spec_fingerprint": criterion_identity_fingerprint(criterion),
+                    "failure_kind": "assertion_failure",
+                    "failure_node_ids": manifest,
+                    "criterion_revision": 2,
+                },
+            },
+        }
+
+        matched = inspect_test_execution(
+            self.ws,
+            "pytest tests/test_calc.py",
+            output="1 passed",
+            exit_status=0,
+            criterion=criterion,
+            observed_changed_files=["calc.py"],
+            prior_verifications=[history_record],
+            objective_id=objective_id,
+            current_impl_fp=current_impl_fp,
+            current_test_fp=test_fp,
+        )["behavioural_evidence"]
+        self.assertTrue(matched["expected_behavior_verified"])
+        self.assertTrue(matched["defect_discriminated"])
+        self.assertEqual(matched["baseline_source"], "prior_original_test_failure")
+
+        unrelated_history = dict(history_record, objective_id="another-objective")
+        rejected = inspect_test_execution(
+            self.ws,
+            "pytest tests/test_calc.py",
+            output="1 passed",
+            exit_status=0,
+            criterion=criterion,
+            observed_changed_files=["calc.py"],
+            prior_verifications=[unrelated_history],
+            objective_id=objective_id,
+            current_impl_fp=current_impl_fp,
+            current_test_fp=test_fp,
+        )["behavioural_evidence"]
+        self.assertIsNone(rejected["defect_discriminated"])
+        self.assertFalse(rejected["baseline_failure_observed"])
+
+    def test_static_call_and_assertion_classification_requires_expected_result(self) -> None:
+        Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        Path(self.ws, "tests").mkdir()
+        test_file = Path(self.ws, "tests", "test_calc.py")
+        criterion = {
+            "criterion_id": "add_acceptance",
+            "criterion_type": "unit_tests",
+            "description": "calc.add returns the sum",
+            "spec": {
+                "criterion_scope": "feature_acceptance",
+                "relevant_impl_paths": ["calc.py"],
+                "watched_paths": ["calc.py"],
+                "expected_behavior_spec": {"kind": "return_value", "symbol": "calc.add", "value": 3},
+            },
+        }
+        cases = [
+            ("module_metadata", "import calc\n\ndef test_add():\n    calc.add(1, 2)\n    assert calc.__name__ == 'calc'\n", False, False),
+            ("constant", "import calc\n\ndef test_add():\n    calc.add(1, 2)\n    assert True\n", False, False),
+            ("attribute", "import calc\n\ndef test_add():\n    calc.add(1, 2)\n    assert calc.add is not None\n", False, False),
+            ("non_null", "import calc\n\ndef test_add():\n    result = calc.add(1, 2)\n    assert result is not None\n", True, False),
+            ("type_only", "import calc\n\ndef test_add():\n    result = calc.add(1, 2)\n    assert isinstance(result, int)\n", True, False),
+            ("unrelated", "import calc\n\ndef test_add():\n    calc.add(unrelated_value, 2)\n    assert unrelated_value == 3\n", False, False),
+            ("wrong_function", "import calc\n\ndef test_add():\n    result = calc.subtract(1, 2)\n    assert result == 3\n", False, False),
+            ("wrong_expected_value", "import calc\n\ndef test_add():\n    result = calc.add(1, 2)\n    assert result == 4\n", True, False),
+            ("correct_return", "import calc\n\ndef test_add():\n    result = calc.add(1, 2)\n    assert result == 3\n", True, True),
+            ("conditional_call", "import calc\n\ndef test_add():\n    if condition:\n        result = calc.add(1, 2)\n        assert result == 3\n", True, True),
+        ]
+        for label, source, linked, expected_verified in cases:
+            with self.subTest(case=label):
+                test_file.write_text(source, encoding="utf-8")
+                analysis = analyze_python_test_file_behaviour(
+                    str(test_file),
+                    "tests/test_calc.py",
+                    impl_paths=["calc.py"],
+                    impl_stems={"calc"},
+                    target_symbols=["calc.add"],
+                    expected_behavior_spec=criterion["spec"]["expected_behavior_spec"],
+                )
+                test_result = analysis["per_test"][0]
+                self.assertEqual(test_result["behavior_linked"], linked, test_result)
+                self.assertEqual(test_result["expected_behavior_assertion"], expected_verified, test_result)
+                if label == "conditional_call":
+                    self.assertTrue(test_result["ambiguous_requires_review"], test_result)
+
+    def test_replaced_target_implementations_are_never_behavioral_proof(self) -> None:
+        Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        Path(self.ws, "tests").mkdir()
+        test_file = Path(self.ws, "tests", "test_calc.py")
+        criterion = next(
+            c for c in derive_acceptance_criteria("Fix add bug in calc.py", workspace_dir=self.ws)["criteria"]
+            if c["criterion_id"] == "bug_repro_and_regression"
+        )
+        cases = [
+            (
+                "string_monkeypatch",
+                "import calc\n\ndef test_add(monkeypatch):\n"
+                "    monkeypatch.setattr('calc.add', lambda a, b: 5)\n"
+                "    assert calc.add(2, 3) == 5\n",
+            ),
+            (
+                "shadowed_import",
+                "from calc import add\n\ndef test_add():\n"
+                "    add = lambda a, b: 5\n"
+                "    assert add(2, 3) == 5\n",
+            ),
+        ]
+        for label, source in cases:
+            with self.subTest(case=label):
+                test_file.write_text(source, encoding="utf-8")
+                insp = inspect_test_execution(
+                    self.ws,
+                    "pytest tests/test_calc.py",
+                    output="1 passed",
+                    exit_status=0,
+                    criterion=criterion,
+                    observed_changed_files=["calc.py"],
+                )
+                self.assertTrue(insp["mock_info"]["bypasses_target"])
+                self.assertFalse(insp["behavioural_evidence"]["expected_behavior_verified"])
+
+    def test_multiple_possible_target_symbols_fail_closed_without_an_objective_oracle(self) -> None:
+        Path(self.ws, "calc.py").write_text(
+            "def add(a, b):\n    return a + b\n\ndef subtract(a, b):\n    return a - b\n",
+            encoding="utf-8",
+        )
+        Path(self.ws, "tests").mkdir()
+        Path(self.ws, "tests", "test_calc.py").write_text(
+            "import calc\n\ndef test_calculation():\n    assert calc.subtract(4, 1) == 3\n",
+            encoding="utf-8",
+        )
+        criterion = {
+            "criterion_id": "calculator_behavior",
+            "criterion_type": "unit_tests",
+            "description": "Verify calculator behavior",
+            "spec": {"watched_paths": ["calc.py"]},
+        }
+
+        insp = inspect_test_execution(
+            self.ws,
+            "pytest tests/test_calc.py",
+            output="1 passed",
+            exit_status=0,
+            criterion=criterion,
+            observed_changed_files=["calc.py"],
+        )
+
+        evidence = insp["behavioural_evidence"]
+        self.assertTrue(evidence["target_symbol_ambiguous"])
+        self.assertFalse(evidence["runtime_execution_observed"])
+        self.assertFalse(evidence["expected_behavior_verified"])
+        self.assertEqual(evidence["analysis_status"], "AMBIGUOUS_REQUIRES_REVIEW")
 
     def _run_stop(self, payload: dict) -> dict:
         out = io.StringIO()
@@ -266,8 +509,9 @@ class TestStage81BehaviouralProof(unittest.TestCase):
                     observed_changed_files=["calc.py"],
                 )
                 be = insp["behavioural_evidence"]
-                self.assertEqual(be["target_exercised"], expect_exercised, f"{label}: {be}")
-                self.assertFalse(be["behaviour_checked"], f"{label}: {be}")
+                self.assertEqual(be["static_call_present"], expect_exercised, f"{label}: {be}")
+                self.assertFalse(be["runtime_execution_observed"], f"{label}: {be}")
+                self.assertFalse(be["expected_behavior_verified"], f"{label}: {be}")
                 lvl, st, _ = assess_verification_adequacy(
                     method_kind=VerificationMethodKind.REGRESSION_TESTS.value,
                     exit_status=0,
@@ -281,10 +525,7 @@ class TestStage81BehaviouralProof(unittest.TestCase):
                     require_defect_discrimination=True,
                 )
                 self.assertEqual(st, EvidenceStatus.INADEQUATE, f"{label} unexpectedly VALID: lvl={lvl}")
-                if not expect_exercised:
-                    self.assertEqual(int(lvl), int(VerificationLevel.TEST_EXECUTED))
-                else:
-                    self.assertEqual(int(lvl), int(VerificationLevel.TARGET_EXERCISED))
+                self.assertEqual(int(lvl), int(VerificationLevel.TEST_EXECUTED))
 
     def test_6_to_8_helpers_side_effects_and_ambiguous_callbacks(self) -> None:
         _init_git_repo(self.ws)
@@ -315,7 +556,8 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             if c["criterion_id"] == "bug_repro_and_regression"
         )
         insp_h = inspect_test_execution(
-            self.ws, "pytest tests/test_calc_helper.py", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_calc_helper.py", output="1 passed", exit_status=0,
+            criterion=calc_crit, observed_changed_files=["calc.py"]
         )
         lvl_h, st_h, _ = assess_verification_adequacy(
             method_kind=VerificationMethodKind.REGRESSION_TESTS.value,
@@ -328,8 +570,11 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             behavioural_evidence=insp_h["behavioural_evidence"],
             require_defect_discrimination=True,
         )
-        self.assertEqual(st_h, EvidenceStatus.VALID)
-        self.assertEqual(int(lvl_h), int(VerificationLevel.DEFECT_DISCRIMINATED))
+        self.assertEqual(st_h, EvidenceStatus.INADEQUATE)
+        self.assertTrue(insp_h["behavioural_evidence"]["runtime_execution_observed"])
+        self.assertTrue(insp_h["behavioural_evidence"]["expected_behavior_verified"])
+        self.assertIsNone(insp_h["behavioural_evidence"]["defect_discriminated"])
+        self.assertEqual(int(lvl_h), int(VerificationLevel.BEHAVIOUR_CHECKED))
 
         # 7: Relevant side effect checked instead of return value -> VALID DEFECT_DISCRIMINATED
         Path(self.ws, "tests", "test_reporter_se.py").write_text(
@@ -341,7 +586,8 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             if c["criterion_id"] == "bug_repro_and_regression"
         )
         insp_se = inspect_test_execution(
-            self.ws, "pytest tests/test_reporter_se.py", exit_status=0, criterion=rep_crit, observed_changed_files=["reporter.py"]
+            self.ws, "pytest tests/test_reporter_se.py", output="1 passed", exit_status=0,
+            criterion=rep_crit, observed_changed_files=["reporter.py"]
         )
         lvl_se, st_se, _ = assess_verification_adequacy(
             method_kind=VerificationMethodKind.REGRESSION_TESTS.value,
@@ -354,8 +600,10 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             behavioural_evidence=insp_se["behavioural_evidence"],
             require_defect_discrimination=True,
         )
-        self.assertEqual(st_se, EvidenceStatus.VALID)
-        self.assertEqual(int(lvl_se), int(VerificationLevel.DEFECT_DISCRIMINATED))
+        self.assertEqual(st_se, EvidenceStatus.INADEQUATE)
+        self.assertTrue(insp_se["behavioural_evidence"]["expected_behavior_verified"])
+        self.assertIsNone(insp_se["behavioural_evidence"]["defect_discriminated"])
+        self.assertEqual(int(lvl_se), int(VerificationLevel.BEHAVIOUR_CHECKED))
 
         # 8: Ambiguous external callback where assertion doesn't inspect add -> fails closed as NEEDS_REVIEW / INADEQUATE
         Path(self.ws, "tests", "test_ambiguous.py").write_text(
@@ -363,9 +611,10 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             encoding="utf-8",
         )
         insp_amb = inspect_test_execution(
-            self.ws, "pytest tests/test_ambiguous.py", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_ambiguous.py", output="1 passed", exit_status=0,
+            criterion=calc_crit, observed_changed_files=["calc.py"]
         )
-        self.assertEqual(insp_amb["behavioural_evidence"]["analysis_status"], "NEEDS_REVIEW")
+        self.assertEqual(insp_amb["behavioural_evidence"]["analysis_status"], "AMBIGUOUS_REQUIRES_REVIEW")
         lvl_a, st_a, _ = assess_verification_adequacy(
             method_kind=VerificationMethodKind.REGRESSION_TESTS.value,
             exit_status=0,
@@ -400,19 +649,21 @@ class TestStage81BehaviouralProof(unittest.TestCase):
         )
         # Filtering to ONLY test_unrelated fails
         insp_unrel = inspect_test_execution(
-            self.ws, "pytest tests/test_calc_mixed.py -k test_unrelated", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_calc_mixed.py -k test_unrelated", output="1 passed",
+            exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
         )
         self.assertFalse(insp_unrel["behavioural_evidence"]["target_exercised"])
-        self.assertEqual(insp_unrel["behavioural_evidence"]["analysis_status"], "INADEQUATE")
+        self.assertEqual(insp_unrel["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
 
         # Running whole file executes test_real and passes
         insp_all = inspect_test_execution(
-            self.ws, "pytest tests/test_calc_mixed.py", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_calc_mixed.py", output="2 passed",
+            exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
         )
         self.assertTrue(insp_all["behavioural_evidence"]["target_exercised"])
         self.assertTrue(insp_all["behavioural_evidence"]["behaviour_checked"])
-        self.assertTrue(insp_all["behavioural_evidence"]["defect_discriminated"])
-        self.assertEqual(insp_all["behavioural_evidence"]["analysis_status"], "VERIFIED")
+        self.assertIsNone(insp_all["behavioural_evidence"]["defect_discriminated"])
+        self.assertEqual(insp_all["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
 
         # 10: Only relevant test is SKIPPED while unrelated test passes -> target_exercised=False, INADEQUATE
         Path(self.ws, "tests", "test_calc_skipped.py").write_text(
@@ -420,11 +671,12 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             encoding="utf-8",
         )
         insp_skip = inspect_test_execution(
-            self.ws, "pytest tests/test_calc_skipped.py", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_calc_skipped.py", output="1 passed, 1 skipped",
+            exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
         )
         self.assertFalse(insp_skip["behavioural_evidence"]["target_exercised"])
         self.assertEqual(insp_skip["behavioural_evidence"]["exercised_symbols"], [])
-        self.assertEqual(insp_skip["behavioural_evidence"]["analysis_status"], "INADEQUATE")
+        self.assertEqual(insp_skip["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
 
         # 11: Test passes because defect is NOT exercised (add(0, 0) == 0 passes on BOTH a-b and a+b)
         Path(self.ws, "tests", "test_calc_zero_only.py").write_text(
@@ -432,11 +684,13 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             encoding="utf-8",
         )
         insp_zero = inspect_test_execution(
-            self.ws, "pytest tests/test_calc_zero_only.py", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_calc_zero_only.py", output="1 passed",
+            exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
         )
         self.assertTrue(insp_zero["behavioural_evidence"]["target_exercised"])
         self.assertTrue(insp_zero["behavioural_evidence"]["behaviour_checked"])
-        self.assertFalse(insp_zero["behavioural_evidence"]["defect_discriminated"])
+        self.assertIsNone(insp_zero["behavioural_evidence"]["defect_discriminated"])
+        self.assertEqual(insp_zero["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
         lvl_z, st_z, _ = assess_verification_adequacy(
             method_kind=VerificationMethodKind.REGRESSION_TESTS.value,
             exit_status=0,
@@ -452,8 +706,7 @@ class TestStage81BehaviouralProof(unittest.TestCase):
         self.assertEqual(int(lvl_z), int(VerificationLevel.BEHAVIOUR_CHECKED))
         self.assertLess(int(lvl_z), int(VerificationLevel.DEFECT_DISCRIMINATED))
 
-    def test_13_non_git_targeted_defect_mutation_and_schema_v1_migration(self) -> None:
-        # Non-git workspace: add(a, b) -> a + b; add(0,0)==0 fails mutation, add(2,3)==5 passes discrimination!
+    def test_13_no_replay_and_schema_v1_migration(self) -> None:
         Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
         Path(self.ws, "tests").mkdir()
         calc_crit = next(
@@ -465,20 +718,22 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             encoding="utf-8",
         )
         insp_weak = inspect_test_execution(
-            self.ws, "pytest tests/test_calc.py", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_calc.py", output="1 passed", exit_status=0,
+            criterion=calc_crit, observed_changed_files=["calc.py"]
         )
-        self.assertFalse(insp_weak["behavioural_evidence"]["defect_discriminated"])
-        self.assertEqual(insp_weak["behavioural_evidence"]["baseline_source"], "targeted_defect_mutation")
+        self.assertIsNone(insp_weak["behavioural_evidence"]["defect_discriminated"])
+        self.assertEqual(insp_weak["behavioural_evidence"]["baseline_source"], "none")
 
         Path(self.ws, "tests", "test_calc.py").write_text(
             "from calc import add\n\ndef test_nonzero():\n    assert add(2, 3) == 5\n",
             encoding="utf-8",
         )
         insp_strong = inspect_test_execution(
-            self.ws, "pytest tests/test_calc.py", exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
+            self.ws, "pytest tests/test_calc.py", output="1 passed", exit_status=0,
+            criterion=calc_crit, observed_changed_files=["calc.py"]
         )
-        self.assertTrue(insp_strong["behavioural_evidence"]["defect_discriminated"])
-        self.assertEqual(insp_strong["behavioural_evidence"]["baseline_source"], "targeted_defect_mutation")
+        self.assertIsNone(insp_strong["behavioural_evidence"]["defect_discriminated"])
+        self.assertEqual(insp_strong["behavioural_evidence"]["baseline_source"], "none")
 
         # Direct assess_verification_adequacy fails closed when behavioural_evidence is absent
         lvl_bare, st_bare, _ = assess_verification_adequacy(

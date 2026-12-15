@@ -135,7 +135,14 @@ class TestStage8ContradictionClassification(unittest.TestCase):
                 test_manifest=["tests/test_app.py::test_tax"],
                 relevant_assertions=1,
                 criterion_correlated=True,
-                behavioural_evidence={"target_exercised": True, "behaviour_checked": True, "defect_discriminated": True},
+                behavioural_evidence={
+                    "target_exercised": True,
+                    "runtime_execution_observed": True,
+                    "behaviour_checked": True,
+                    "expected_behavior_verified": True,
+                    "defect_discriminated": True,
+                    "criterion_correlated": True,
+                },
                 provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
             )
         store.transition_objective(obj_id, ObjectiveLifecycle.COMPLETED, reason="All passed")

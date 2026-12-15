@@ -98,7 +98,12 @@ class TestStage2EvidenceLedger(unittest.TestCase):
             command="pytest tests/test_app.py",
             output="1 passed in 0.05s",
             relevant_assertions=1,
-            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
+            behavioural_evidence={
+                "target_exercised": True,
+                "runtime_execution_observed": True,
+                "behaviour_checked": True,
+                "expected_behavior_verified": True,
+            },
             impl_fingerprint=cs1["impl_fingerprint"],
             test_fingerprint=cs1["test_fingerprint"],
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
@@ -117,7 +122,12 @@ class TestStage2EvidenceLedger(unittest.TestCase):
             command="pytest tests/test_other.py",
             output="1 passed in 0.04s",
             relevant_assertions=1,
-            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
+            behavioural_evidence={
+                "target_exercised": True,
+                "runtime_execution_observed": True,
+                "behaviour_checked": True,
+                "expected_behavior_verified": True,
+            },
             impl_fingerprint=cs_other["impl_fingerprint"],
             test_fingerprint=cs_other["test_fingerprint"],
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
@@ -223,7 +233,12 @@ class TestStage2EvidenceLedger(unittest.TestCase):
             command="pytest tests/test_agent_new.py",
             output="3 passed in 0.1s",
             relevant_assertions=1,
-            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
+            behavioural_evidence={
+                "target_exercised": True,
+                "runtime_execution_observed": True,
+                "behaviour_checked": True,
+                "expected_behavior_verified": True,
+            },
             provenance=TestProvenance.AGENT_CREATED_TEST.value,
         )
         self.assertEqual(v_agent["provenance"], TestProvenance.AGENT_CREATED_TEST.value)
@@ -240,7 +255,12 @@ class TestStage2EvidenceLedger(unittest.TestCase):
             command="pytest tests/test_acceptance.py",
             output="3 passed in 0.2s",
             relevant_assertions=1,
-            behavioural_evidence={"target_exercised": True, "behaviour_checked": True},
+            behavioural_evidence={
+                "target_exercised": True,
+                "runtime_execution_observed": True,
+                "behaviour_checked": True,
+                "expected_behavior_verified": True,
+            },
             provenance=TestProvenance.USER_PROVIDED_TEST.value,
         )
         self.assertEqual(v_user["provenance"], TestProvenance.USER_PROVIDED_TEST.value)

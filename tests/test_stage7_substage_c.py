@@ -407,7 +407,7 @@ class TestStage7SubstageC(unittest.TestCase):
                 "step_index": 7,
                 "type": "GENERIC",
                 "created_at": "2099-01-01T00:00:07Z",
-                "content": "Command exited with code 0.\n3 passed",
+                "content": "Command exited with code 0.\n1 passed",
             }) + "\n")
 
         resp4 = self._run_stop({

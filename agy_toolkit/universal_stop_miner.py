@@ -463,7 +463,9 @@ def ingest_runtime_evidence_for_stop(
                     criterion=crit_dict,
                     observed_changed_files=observed_writes,
                     prior_verifications=prior_crit_verifs,
-                    current_impl_fp=str(cs.get("impl_fingerprint") or ""),
+                    current_impl_fp=impl_fp_for_run,
+                    current_test_fp=test_fp_for_run,
+                    objective_id=objective_id,
                     run_runtime_probes=False,
                 )
                 correlated = bool(insp.get("criterion_correlated"))
