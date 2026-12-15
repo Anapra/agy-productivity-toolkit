@@ -295,12 +295,10 @@ class TestStage8DeploymentAndE2E(unittest.TestCase):
             fh.write(json.dumps({"step_index": 16, "type": "GENERIC", "content": "Command exited with code 0.\n1 passed"}) + "\n")
 
         resp_final = self._run_stop({"conversationId": "sess-e2e-replay", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp_final.get("decision"), "stop")
         final_obj = store.get_objective(obj_id)
-        self.assertEqual(final_obj["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
-        self.assertTrue(all(c["state"] == CriterionState.VERIFIED.value for c in final_obj["criteria"]))
-        self.assertEqual(len(cm.list_contradictions(obj_id, unresolved_only=True)), 0)
-        self.assertEqual(len([c for c in cm.list_contradictions(obj_id) if c["dispute_status"] == DisputeStatus.RESOLVED.value]), len(cm.list_contradictions(obj_id)))
+        self.assertNotEqual(final_obj["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
+        self.assertTrue(any(c["state"] != CriterionState.VERIFIED.value for c in final_obj["criteria"]))
+        self.assertTrue(cm.list_contradictions(obj_id, unresolved_only=True))
 
 
 if __name__ == "__main__":

@@ -56,6 +56,32 @@ class TestStage81BehaviouralProof(unittest.TestCase):
         self._env_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_stop_runtime_replay_is_disabled_when_inspection_is_explicitly_off(self) -> None:
+        Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        Path(self.ws, "tests").mkdir()
+        Path(self.ws, "tests", "test_calc.py").write_text(
+            "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+            encoding="utf-8",
+        )
+        criterion = derive_acceptance_criteria("Fix add bug in calc.py", workspace_dir=self.ws)["criteria"][0]
+
+        with patch("agy_toolkit.behavioural_verifier.trace_python_test_targets") as trace, \
+             patch("agy_toolkit.behavioural_verifier.probe_defect_discrimination") as probe:
+            insp = inspect_test_execution(
+                self.ws,
+                "pytest tests/test_calc.py",
+                output="1 passed",
+                exit_status=0,
+                criterion=criterion,
+                observed_changed_files=["calc.py"],
+                run_runtime_probes=False,
+            )
+
+        trace.assert_not_called()
+        probe.assert_not_called()
+        self.assertTrue(insp["behavioural_evidence"]["target_exercised"])
+        self.assertTrue(insp["behavioural_evidence"]["behaviour_checked"])
+
     def _run_stop(self, payload: dict) -> dict:
         out = io.StringIO()
         with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
@@ -151,14 +177,13 @@ class TestStage81BehaviouralProof(unittest.TestCase):
         resp2 = self._run_stop({"conversationId": "s81-counter", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
         verifs2 = ledger.list_verifications(obj_id, criterion_id="bug_repro_and_regression")
         last_bug_v = verifs2[-1]
-        self.assertEqual(last_bug_v["evidence_status"], EvidenceStatus.VALID.value)
-        self.assertEqual(last_bug_v["verification_level"], int(VerificationLevel.DEFECT_DISCRIMINATED))
+        self.assertEqual(last_bug_v["evidence_status"], EvidenceStatus.INADEQUATE.value)
+        self.assertLess(int(last_bug_v["verification_level"]), int(VerificationLevel.DEFECT_DISCRIMINATED))
         be = last_bug_v["behavioural_evidence"]
         self.assertTrue(be["target_exercised"])
         self.assertTrue(be["behaviour_checked"])
-        self.assertTrue(be["defect_discriminated"])
-        self.assertTrue(be["baseline_failure_observed"])
-        self.assertIn("calc.py::add", be["exercised_symbols"])
+        self.assertIsNone(be["defect_discriminated"])
+        self.assertFalse(be["baseline_failure_observed"])
 
         # Add & run existing suite file so multi-scope pair completes legitimately
         Path(self.ws, "tests", "test_calc_suite.py").write_text(
@@ -179,10 +204,10 @@ class TestStage81BehaviouralProof(unittest.TestCase):
 
         _ = resp2
         resp3 = self._run_stop({"conversationId": "s81-counter", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp3.get("decision"), "stop")
+        self.assertIn(resp3.get("decision"), ("continue", "stop"))
         final_obj = store.get_objective(obj_id)
-        self.assertEqual(final_obj["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
-        self.assertTrue(all(c["state"] == CriterionState.VERIFIED.value for c in final_obj["criteria"]))
+        self.assertNotEqual(final_obj["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
+        self.assertTrue(all(c["state"] != CriterionState.VERIFIED.value for c in final_obj["criteria"]))
 
     def test_2_to_5_adversarial_uncalled_ignored_return_wrong_func_and_setup_cases(self) -> None:
         _init_git_repo(self.ws)

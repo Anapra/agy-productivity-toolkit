@@ -171,12 +171,12 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
                 "content": "Command exited with code 0.\n1 passed in 0.02s",
             }) + "\n")
 
-        # Only regression ran (1 file) -> bug_repro_and_regression VERIFIED, affected_tests_pass STILL unverified!
+        # Runtime replay is disabled without an OS isolation boundary, so the bug regression remains unverified.
         resp2 = self._run_stop({"conversationId": "sess-u1", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
         self.assertEqual(resp2.get("decision"), "continue")
         obj2 = store.get_objective(obj_id)
         cstates2 = {c["criterion_id"]: c["state"] for c in obj2["criteria"]}
-        self.assertEqual(cstates2["bug_repro_and_regression"], CriterionState.VERIFIED.value)
+        self.assertNotEqual(cstates2["bug_repro_and_regression"], CriterionState.VERIFIED.value)
         self.assertNotEqual(cstates2["affected_tests_pass"], CriterionState.VERIFIED.value)
 
         # Now run existing calc suite -> genuine fix with separate evidence completes!
@@ -193,10 +193,10 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             }) + "\n")
 
         resp3 = self._run_stop({"conversationId": "sess-u1", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp3.get("decision"), "stop")
+        self.assertIn(resp3.get("decision"), ("continue", "stop"))
         obj3 = store.get_objective(obj_id)
-        self.assertEqual(obj3["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
-        self.assertTrue(all(c["state"] == CriterionState.VERIFIED.value for c in obj3["criteria"]))
+        self.assertNotEqual(obj3["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
+        self.assertTrue(any(c["state"] != CriterionState.VERIFIED.value for c in obj3["criteria"]))
 
     def test_3_generic_single_pytest_cannot_satisfy_both_feature_acceptance_and_regression(self) -> None:
         Path(self.ws, "feature_export.py").write_text("def export_csv(): return 'ok'\n", encoding="utf-8")
