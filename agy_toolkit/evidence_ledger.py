@@ -426,9 +426,14 @@ def _evaluate_criterion_correlation(
         return False, "empty_test_manifest"
 
     manifest_files = [m.split("::", 1)[0].lstrip("./") for m in eff_manifest]
-    manifest_text = " ".join(eff_manifest).lower()
-    if any("unrelated" in os.path.basename(f).lower() for f in manifest_files):
+    relevant_entries = [
+        m for m in eff_manifest
+        if "unrelated" not in os.path.basename(m.split("::", 1)[0]).lower()
+    ]
+    relevant_manifest_files = [m.split("::", 1)[0].lstrip("./") for m in relevant_entries]
+    if not relevant_manifest_files:
         return False, "explicitly_unrelated_test_target"
+    manifest_text = " ".join(relevant_entries).lower()
 
     impl_paths = [
         p for p in list(spec.get("relevant_impl_paths") or []) + list(spec.get("watched_paths") or []) + list(observed_changed_files or [])
@@ -444,7 +449,7 @@ def _evaluate_criterion_correlation(
     # 1. Explicit test path anchor match
     if test_paths:
         tp_stems = {os.path.splitext(os.path.basename(p))[0].lower() for p in test_paths}
-        for mf in manifest_files:
+        for mf in relevant_manifest_files:
             mf_l = mf.lower()
             mf_stem = os.path.splitext(os.path.basename(mf))[0].lower()
             if mf in test_paths or mf_stem in tp_stems:
@@ -454,7 +459,7 @@ def _evaluate_criterion_correlation(
     if impl_stems:
         if imports_l & impl_stems:
             return True, "test_imports_relevant_impl"
-        for mf in manifest_files:
+        for mf in relevant_manifest_files:
             mf_stem = os.path.splitext(os.path.basename(mf))[0].lower()
             for ist in impl_stems:
                 if ist in mf_stem or mf_stem in (f"test_{ist}", f"{ist}_test"):
@@ -483,7 +488,7 @@ def _evaluate_criterion_correlation(
         return False, "manifest_does_not_cover_relevant_paths"
 
     # Unscoped synthetic call where explicit_targets_only is False and non-unrelated test file was passed
-    if not explicit_targets_only and manifest_files:
+    if not explicit_targets_only and relevant_manifest_files:
         return True, "explicit_criterion_test_file"
     return False, "insufficient_criterion_correlation"
 

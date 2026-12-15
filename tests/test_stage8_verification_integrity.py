@@ -431,6 +431,31 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
         self.assertNotIn(canary, excerpt_val)
         self.assertIn("REDACTED", excerpt_val)
 
+    def test_full_suite_with_unrelated_test_file_still_correlates_relevant_tests(self) -> None:
+        from agy_toolkit.evidence_ledger import inspect_test_execution
+
+        Path(self.ws, "tests").mkdir(parents=True, exist_ok=True)
+        Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        Path(self.ws, "tests", "test_calc.py").write_text(
+            "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8"
+        )
+        Path(self.ws, "tests", "test_unrelated.py").write_text(
+            "def test_ok():\n    assert True\n", encoding="utf-8"
+        )
+        derived = derive_acceptance_criteria("Fix add bug in calc.py", workspace_dir=self.ws)
+        bug_crit = next(c for c in derived["criteria"] if c["criterion_id"] == "bug_repro_and_regression")
+
+        only_unrel = inspect_test_execution(
+            self.ws, "pytest tests/test_unrelated.py", criterion=bug_crit, observed_changed_files=["calc.py"]
+        )
+        self.assertFalse(only_unrel["criterion_correlated"])
+        self.assertEqual(only_unrel["correlation_reason"], "explicitly_unrelated_test_target")
+
+        full_suite = inspect_test_execution(
+            self.ws, "python3 -m pytest -v", criterion=bug_crit, observed_changed_files=["calc.py"]
+        )
+        self.assertTrue(full_suite["criterion_correlated"])
+
 
 if __name__ == "__main__":
     unittest.main()
