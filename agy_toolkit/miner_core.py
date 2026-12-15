@@ -830,11 +830,16 @@ def append_deduped_candidates(workspace_dir, candidates):
             k = _dedup_key(c)
             if k in existing_by_key:
                 ex_idx = existing_by_key[k]
-                ex_row = existing_items[ex_idx]
+                target_items = existing_items
+                target_idx = ex_idx
+                if ex_idx >= len(existing_items):
+                    target_items = new_items
+                    target_idx = ex_idx - len(existing_items)
+                ex_row = target_items[target_idx]
                 if ex_row.get("status") == "pending_human_review" and c.get("status", "pending_human_review") == "pending_human_review":
                     merged_row = merge_pending_candidate(ex_row, c)
                     if merged_row != ex_row:
-                        existing_items[ex_idx] = merged_row
+                        target_items[target_idx] = merged_row
                         modified = True
                 continue
             if k not in existing_keys:

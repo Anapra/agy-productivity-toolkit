@@ -7,7 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agy_toolkit.behavioural_verifier import analyze_python_test_file_behaviour
+from agy_toolkit.behavioural_verifier import (
+    analyze_python_test_file_behaviour,
+    criterion_identity_fingerprint,
+)
 from agy_toolkit.criteria_policy import derive_acceptance_criteria
 from agy_toolkit.evidence_envelope import stable_fingerprint
 from agy_toolkit.evidence_ledger import (
@@ -84,6 +87,23 @@ class TestStage93ExceptionAndFingerprintEvidence(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_approved_oracle_uses_canonical_criterion_fingerprint(self) -> None:
+        fingerprint = criterion_identity_fingerprint(self.criterion)
+        criterion_spec = self.criterion.get("spec", self.criterion)
+
+        self.assertEqual(
+            fingerprint,
+            "03d9617d8b80d4d63bfaccf010f95bc6972d31762a922344f91bf16d8280bc7c",
+        )
+        self.assertEqual(
+            criterion_spec["expected_behavior_spec"]["criterion_spec_fingerprint"],
+            fingerprint,
+        )
+        self.assertNotEqual(
+            fingerprint,
+            "22a6f4fa936eb145f094fe7538c125476794caef5b1a6832dfec58c0350462bd",
+        )
 
     @staticmethod
     def _oracle() -> dict[str, str]:
