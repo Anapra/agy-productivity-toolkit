@@ -251,23 +251,103 @@ def _extract_runtime_evidence(
         if not isinstance(event, dict):
             return None
         kind, node_id, path = event.get("kind"), event.get("node_id"), event.get("path")
-        if kind not in {"RUNTIME_TARGET_EVENT", "ASSERTION_EVENT"} or node_id not in results:
+        if kind not in {"RUNTIME_TARGET_EVENT", "ASSERTION_EVENT", "OBSERVATION_EVENT"} or node_id not in results:
             return None
         if not isinstance(path, str) or not path or path.startswith(("/", "../")):
+            return None
+        sequence = event.get("sequence")
+        if sequence is not None and (
+            isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1
+        ):
             return None
         if kind == "RUNTIME_TARGET_EVENT":
             symbol = event.get("symbol")
             if not isinstance(symbol, str) or (path, symbol) not in target_pairs:
                 return None
-            validated_events.append({
+            validated = {
                 "kind": kind, "node_id": node_id, "path": path, "symbol": symbol,
-            })
-        else:
+            }
+            callsite_path = event.get("callsite_path")
+            callsite_line = event.get("callsite_line")
+            argument_identities = event.get("argument_identities")
+            if callsite_path is not None or callsite_line is not None or argument_identities is not None:
+                if (
+                    not isinstance(callsite_path, str)
+                    or not callsite_path
+                    or callsite_path.startswith(("/", "../"))
+                    or isinstance(callsite_line, bool)
+                    or not isinstance(callsite_line, int)
+                    or callsite_line < 1
+                    or not isinstance(argument_identities, dict)
+                    or any(
+                        not isinstance(name, str)
+                        or not name
+                        or isinstance(identity, bool)
+                        or not isinstance(identity, int)
+                        or identity < 1
+                        for name, identity in argument_identities.items()
+                    )
+                ):
+                    return None
+                validated.update({
+                    "callsite_path": callsite_path,
+                    "callsite_line": callsite_line,
+                    "argument_identities": dict(argument_identities),
+                })
+            if sequence is not None:
+                validated["sequence"] = sequence
+            validated_events.append(validated)
+        elif kind == "ASSERTION_EVENT":
             line_number = event.get("line")
             if isinstance(line_number, bool) or not isinstance(line_number, int) or line_number < 1:
                 return None
-            validated_events.append({
+            validated = {
                 "kind": kind, "node_id": node_id, "path": path, "line": line_number,
+            }
+            if sequence is not None:
+                validated["sequence"] = sequence
+            validated_events.append(validated)
+        else:
+            line_number = event.get("line")
+            variable, object_name, attribute = (
+                event.get("variable"),
+                event.get("object_name"),
+                event.get("attribute"),
+            )
+            object_identity = event.get("object_identity")
+            supported = event.get("observation_supported")
+            value_fingerprint = event.get("value_fingerprint")
+            if (
+                isinstance(line_number, bool)
+                or not isinstance(line_number, int)
+                or line_number < 1
+                or not all(isinstance(value, str) and value for value in (variable, object_name, attribute))
+                or isinstance(object_identity, bool)
+                or not isinstance(object_identity, int)
+                or object_identity < 1
+                or not isinstance(supported, bool)
+                or not isinstance(sequence, int)
+                or isinstance(sequence, bool)
+                or sequence < 1
+                or (supported and (
+                    not isinstance(value_fingerprint, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", value_fingerprint)
+                ))
+                or (not supported and value_fingerprint not in ("", None))
+            ):
+                return None
+            validated_events.append({
+                "kind": kind,
+                "node_id": node_id,
+                "path": path,
+                "line": line_number,
+                "variable": variable,
+                "object_name": object_name,
+                "attribute": attribute,
+                "object_identity": object_identity,
+                "value_fingerprint": value_fingerprint or "",
+                "observation_supported": supported,
+                "sequence": sequence,
             })
 
     for fingerprints in (report.get("implementation_fingerprints"), report.get("test_fingerprints")):

@@ -16,6 +16,21 @@ _REPORT_LIMIT = 48_000
 _ACTIVE_RECORDER: _RuntimeRecorder | None = None
 
 
+def _hash_scalar(value: Any) -> str:
+    if type(value) not in (str, int, float, bool, type(None)):
+        return ""
+    try:
+        encoded = json.dumps(
+            [type(value).__name__, value],
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        return ""
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def pytest_addoption(parser: Any) -> None:
     group = parser.getgroup("agy-evidence")
     group.addoption(
@@ -34,9 +49,13 @@ class _RuntimeRecorder:
         self.run_id = str(uuid.uuid4())
         self.targets: set[tuple[str, str]] = set()
         self.test_assertions: dict[tuple[str, int], set[str]] = {}
+        self.observation_specs: dict[tuple[str, int], list[dict[str, str]]] = {}
+        self.call_arg_names: dict[tuple[str, int], set[str]] = {}
         self.collected: set[str] = set()
         self.results: dict[str, str] = {}
         self.events: list[dict[str, Any]] = []
+        self.last_lines: dict[int, int] = {}
+        self.event_sequence = 0
         self.current_node = ""
         self.previous_trace = None
         self.trace_available = True
@@ -79,16 +98,34 @@ class _RuntimeRecorder:
             lines: set[int] = set()
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name:
-                    lines.update(
-                        sub.lineno
-                        for sub in ast.walk(node)
-                        if isinstance(sub, ast.Assert)
-                    )
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Assert):
+                            lines.add(int(sub.lineno))
+                        elif (
+                            isinstance(sub, ast.Assign)
+                            and len(sub.targets) == 1
+                            and isinstance(sub.targets[0], ast.Name)
+                            and isinstance(sub.value, ast.Attribute)
+                            and isinstance(sub.value.value, ast.Name)
+                        ):
+                            self.observation_specs.setdefault((relative, int(sub.lineno)), []).append({
+                                "variable": sub.targets[0].id,
+                                "object_name": sub.value.value.id,
+                                "attribute": sub.value.attr,
+                            })
+                        elif isinstance(sub, ast.Call):
+                            names = {
+                                arg.id for arg in sub.args if isinstance(arg, ast.Name)
+                            } | {
+                                kw.value.id for kw in sub.keywords if isinstance(kw.value, ast.Name)
+                            }
+                            self.call_arg_names.setdefault((relative, int(sub.lineno)), set()).update(names)
             for line in lines:
                 self.test_assertions.setdefault((relative, line), set()).add(nodeid)
 
     def start_test(self, nodeid: str) -> None:
         self.current_node = nodeid
+        self.last_lines.clear()
         self.previous_trace = sys.gettrace()
         if self.previous_trace is not None:
             self.trace_available = False
@@ -101,6 +138,49 @@ class _RuntimeRecorder:
             sys.settrace(self.previous_trace)
         self.previous_trace = None
         self.current_node = ""
+        self.last_lines.clear()
+
+    def _append_event(self, event: dict[str, Any]) -> None:
+        self.event_sequence += 1
+        event["sequence"] = self.event_sequence
+        self.events.append(event)
+
+    def _record_observation(self, frame: Any, relative: str, line: int) -> None:
+        for spec in self.observation_specs.get((relative, line), []):
+            variable = spec["variable"]
+            object_name = spec["object_name"]
+            if variable not in frame.f_locals or object_name not in frame.f_locals:
+                continue
+            observed = frame.f_locals[variable]
+            observed_fingerprint = _hash_scalar(observed)
+            instance = frame.f_locals[object_name]
+            supported = bool(observed_fingerprint)
+            try:
+                instance_type = type(instance)
+                instance_values = object.__getattribute__(instance, "__dict__")
+                raw_value = instance_values.get(spec["attribute"]) if isinstance(instance_values, dict) else None
+                supported = bool(
+                    supported
+                    and instance_type.__getattribute__ is object.__getattribute__
+                    and instance_type.__setattr__ is object.__setattr__
+                    and isinstance(instance_values, dict)
+                    and spec["attribute"] in instance_values
+                    and _hash_scalar(raw_value) == observed_fingerprint
+                )
+            except (AttributeError, TypeError):
+                supported = False
+            self._append_event({
+                "kind": "OBSERVATION_EVENT",
+                "node_id": self.current_node,
+                "path": relative,
+                "line": line,
+                "variable": variable,
+                "object_name": object_name,
+                "attribute": spec["attribute"],
+                "object_identity": id(instance),
+                "value_fingerprint": observed_fingerprint if supported else "",
+                "observation_supported": supported,
+            })
 
     def trace(self, frame: Any, event: str, arg: Any) -> Any:
         if not self.current_node:
@@ -113,16 +193,38 @@ class _RuntimeRecorder:
             if event == "call":
                 symbol = frame.f_code.co_name
                 if (relative, symbol) in self.targets:
-                    self.events.append({
+                    caller = frame.f_back
+                    callsite_path = ""
+                    callsite_line = 0
+                    argument_identities: dict[str, int] = {}
+                    if caller is not None:
+                        caller_path = Path(caller.f_code.co_filename).resolve()
+                        if caller_path.is_relative_to(self.workspace):
+                            callsite_path = caller_path.relative_to(self.workspace).as_posix()
+                            callsite_line = int(caller.f_lineno)
+                            argument_identities = {
+                                name: id(caller.f_locals[name])
+                                for name in self.call_arg_names.get((callsite_path, callsite_line), set())
+                                if name in caller.f_locals
+                            }
+                    self._append_event({
                         "kind": "RUNTIME_TARGET_EVENT",
                         "node_id": self.current_node,
                         "path": relative,
                         "symbol": symbol,
+                        "callsite_path": callsite_path,
+                        "callsite_line": callsite_line,
+                        "argument_identities": argument_identities,
                     })
             elif event == "line":
+                frame_id = id(frame)
+                previous_line = self.last_lines.get(frame_id)
+                if previous_line is not None and relative == self.current_node.split("::", 1)[0].lstrip("./"):
+                    self._record_observation(frame, relative, previous_line)
+                self.last_lines[frame_id] = int(frame.f_lineno)
                 for node_id in self.test_assertions.get((relative, int(frame.f_lineno)), set()):
                     if node_id == self.current_node:
-                        self.events.append({
+                        self._append_event({
                             "kind": "ASSERTION_EVENT",
                             "node_id": node_id,
                             "path": relative,

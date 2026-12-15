@@ -54,6 +54,21 @@ def _is_constant_expr(node: ast.AST) -> bool:
     return False
 
 
+def _scalar_fingerprint(value: Any) -> str:
+    if type(value) not in (str, int, float, bool, type(None)):
+        return ""
+    try:
+        encoded = json.dumps(
+            [type(value).__name__, value],
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        return ""
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _extract_names_and_roots(node: ast.AST) -> set[str]:
     """Collect variable and attribute root names referenced inside an expression."""
     out: set[str] = set()
@@ -445,7 +460,9 @@ def analyze_python_test_file_behaviour(
         bypasses = any(mt.split(".", 1)[0].lower() in target_stems for mt in local_mocks) if target_stems else False
 
         target_tainted: set[str] = set()
-        side_effect_objs: set[str] = set()
+        return_value_origins: dict[str, frozenset[int]] = {}
+        target_invocation_lines: dict[int, int] = {}
+        expected_behavior_target_call_lines: dict[int, set[int]] = {}
         target_symbol_instances: set[str] = set()
 
         # Check fixtures injected as test parameters
@@ -487,19 +504,6 @@ def analyze_python_test_file_behaviour(
                             return True
             return False
 
-        def _record_call_side_effects(call: ast.Call) -> None:
-            for a in list(call.args) + [kw.value for kw in call.keywords]:
-                for nm in _extract_names_and_roots(a):
-                    if nm not in {"True", "False", "None"}:
-                        side_effect_objs.add(nm)
-
-        def _is_observable_side_effect_expr(expr: ast.AST) -> bool:
-            return any(
-                isinstance(node, (ast.Attribute, ast.Call))
-                and bool(_extract_names_and_roots(node) & side_effect_objs)
-                for node in ast.walk(expr)
-            )
-
         def _comparison_parts(expr: ast.AST) -> tuple[ast.AST, ast.cmpop, ast.AST] | None:
             if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
                 return expr.left, expr.ops[0], expr.comparators[0]
@@ -512,9 +516,36 @@ def analyze_python_test_file_behaviour(
             except (ValueError, TypeError):
                 return False
 
-        def _matches_expected_behavior(expr: ast.AST, linked: bool) -> bool:
-            if not linked:
+        def _is_target_invocation(call: ast.Call) -> bool:
+            if not _is_target_symbol_ref(call.func, target_symbol_instances):
                 return False
+            callee_tail = _call_target_name(call).lower()
+            return not any(callee_tail == mt.split(".")[-1].lower() for mt in local_mocks)
+
+        def _return_value_origin(expr: ast.AST) -> frozenset[int]:
+            if isinstance(expr, ast.Call) and _is_target_invocation(expr):
+                target_invocation_lines[id(expr)] = int(expr.lineno)
+                return frozenset({id(expr)})
+            if isinstance(expr, ast.Name):
+                return return_value_origins.get(expr.id, frozenset())
+            return frozenset()
+
+        def _oracle_matches_target(oracle: dict[str, Any]) -> bool:
+            oracle_symbol = str(oracle.get("symbol") or "").strip().lower()
+            if not oracle_symbol:
+                return False
+            symbol_parts = oracle_symbol.split(".")
+            symbol_tail = symbol_parts[-1]
+            if symbol_tail not in target_symbol_tails:
+                return False
+            if len(symbol_parts) > 1 and target_stems and symbol_parts[-2] not in target_stems:
+                return False
+            explicit = {str(symbol).strip().lower() for symbol in (target_symbols or []) if str(symbol).strip()}
+            return not explicit or oracle_symbol in explicit or (
+                len(explicit) == 1 and next(iter(explicit)).split(".")[-1] == symbol_tail
+            )
+
+        def _matches_expected_behavior(expr: ast.AST) -> bool:
             oracle = expected_behavior_spec or {}
             if (
                 oracle.get("provenance") not in {"USER_EXPLICIT", "PROJECT_SPEC", "USER_APPROVED"}
@@ -522,38 +553,166 @@ def analyze_python_test_file_behaviour(
                 or not oracle.get("oracle_id")
                 or not oracle.get("source_ref")
                 or "value" not in oracle
+                or not _oracle_matches_target(oracle)
             ):
+                return False
+            if str(oracle.get("kind") or "") not in {"return_value", "comparison"}:
                 return False
             parts = _comparison_parts(expr)
             if parts is None:
                 return False
             left, op, right = parts
-            if not _is_literal(right):
+            left_origin = _return_value_origin(left)
+            right_origin = _return_value_origin(right)
+            if bool(left_origin) == bool(right_origin):
                 return False
-            kind = str(oracle.get("kind") or "")
-            operator_names = {
+            target_operand, literal_operand = (
+                (left, right) if left_origin else (right, left)
+            )
+            origins = left_origin or right_origin
+            if len(origins) != 1 or _return_value_origin(target_operand) != origins:
+                return False
+            if not _is_literal(literal_operand):
+                return False
+            operator_names: dict[type[ast.cmpop], str] = {
                 ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
                 ast.Gt: "gt", ast.GtE: "ge", ast.Is: "is", ast.IsNot: "is_not",
             }
             operator = operator_names.get(type(op))
-            if kind:
-                if kind not in {"return_value", "comparison", "side_effect"}:
-                    return False
-                wanted_op = str(oracle.get("operator") or "eq")
-                if operator != wanted_op:
-                    return False
-                try:
-                    return ast.literal_eval(right) == oracle.get("value")
-                except (ValueError, TypeError):
-                    return False
-            return False
+            if target_operand is right:
+                operator = {
+                    "lt": "gt", "le": "ge", "gt": "lt", "ge": "le",
+                }.get(operator or "", operator)
+            if operator != str(oracle.get("operator") or "eq"):
+                return False
+            try:
+                matched = ast.literal_eval(literal_operand) == oracle.get("value")
+            except (ValueError, TypeError):
+                return False
+            if matched:
+                expected_behavior_target_call_lines.setdefault(int(expr.lineno), set()).update(
+                    target_invocation_lines[origin]
+                    for origin in origins
+                    if origin in target_invocation_lines
+                )
+            return matched
 
         def _assertion_links_behavior(expr: ast.AST) -> bool:
             if _expr_contains_target_call(expr):
                 return True
             if _extract_names_and_roots(expr) & target_tainted:
                 return True
-            return target_called and _is_observable_side_effect_expr(expr)
+            return False
+
+        def _simple_attribute_assignment(stmt: ast.stmt) -> tuple[str, str, str] | None:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Attribute)
+                and isinstance(stmt.value.value, ast.Name)
+            ):
+                return stmt.targets[0].id, stmt.value.value.id, stmt.value.attr
+            return None
+
+        def _side_effect_proofs(body: list[ast.stmt]) -> list[dict[str, Any]]:
+            oracle = expected_behavior_spec or {}
+            if (
+                oracle.get("kind") != "side_effect"
+                or oracle.get("provenance") not in {"USER_EXPLICIT", "PROJECT_SPEC", "USER_APPROVED"}
+                or oracle.get("approval_status") != "APPROVED"
+                or not oracle.get("oracle_id")
+                or not oracle.get("source_ref")
+                or not _oracle_matches_target(oracle)
+                or not isinstance(oracle.get("attribute"), str)
+                or not oracle.get("attribute")
+                or oracle.get("operator", "eq") != "eq"
+            ):
+                return []
+
+            proofs: list[dict[str, Any]] = []
+            for index in range(1, len(body) - 3):
+                call_stmt = body[index]
+                if not (
+                    isinstance(call_stmt, ast.Expr)
+                    and isinstance(call_stmt.value, ast.Call)
+                    and _is_target_invocation(call_stmt.value)
+                ):
+                    continue
+                before = _simple_attribute_assignment(body[index - 1])
+                after = _simple_attribute_assignment(body[index + 1])
+                if before is None or after is None:
+                    continue
+                before_name, object_name, attribute = before
+                after_name, after_object, after_attribute = after
+                if (
+                    before_name == after_name
+                    or object_name != after_object
+                    or attribute != after_attribute
+                    or attribute != oracle["attribute"]
+                ):
+                    continue
+                call = call_stmt.value
+                object_args = [
+                    arg for arg in call.args if isinstance(arg, ast.Name) and arg.id == object_name
+                ] + [
+                    kw.value for kw in call.keywords
+                    if isinstance(kw.value, ast.Name) and kw.value.id == object_name
+                ]
+                if len(object_args) != 1:
+                    continue
+
+                transition_stmt = body[index + 2]
+                expected_stmt = body[index + 3]
+                transition = (
+                    transition_stmt.test
+                    if isinstance(transition_stmt, ast.Assert)
+                    else None
+                )
+                expected_expr = (
+                    expected_stmt.test
+                    if isinstance(expected_stmt, ast.Assert)
+                    else None
+                )
+                transition_parts = _comparison_parts(transition) if transition is not None else None
+                expected_parts = _comparison_parts(expected_expr) if expected_expr is not None else None
+                if transition_parts is None or expected_parts is None:
+                    continue
+                before_expr, transition_op, after_expr = transition_parts
+                if not (
+                    isinstance(before_expr, ast.Name)
+                    and before_expr.id == before_name
+                    and isinstance(after_expr, ast.Name)
+                    and after_expr.id == after_name
+                    and isinstance(transition_op, ast.NotEq)
+                ):
+                    continue
+                expected_left, expected_op, expected_right = expected_parts
+                expected_value_matches = False
+                if (
+                    isinstance(expected_left, ast.Name)
+                    and expected_left.id == after_name
+                    and _is_literal(expected_right)
+                    and isinstance(expected_op, ast.Eq)
+                ):
+                    try:
+                        expected_value_matches = ast.literal_eval(expected_right) == oracle.get("value")
+                    except (ValueError, TypeError):
+                        expected_value_matches = False
+                if not expected_value_matches:
+                    continue
+                proofs.append({
+                    "target_call_line": int(call.lineno),
+                    "object_name": object_name,
+                    "attribute": attribute,
+                    "before_name": before_name,
+                    "before_line": int(body[index - 1].lineno),
+                    "after_name": after_name,
+                    "after_line": int(body[index + 1].lineno),
+                    "transition_assertion_line": int(transition_stmt.lineno),
+                    "expected_assertion_line": int(expected_stmt.lineno),
+                })
+            return proofs
 
         def _walk_stmts(stmts: list[ast.stmt]) -> None:
             nonlocal target_called, behavior_linked, expected_behavior_assertion
@@ -562,11 +721,18 @@ def analyze_python_test_file_behaviour(
                 if isinstance(stmt, ast.Assign):
                     val_calls_target = _expr_contains_target_call(stmt.value)
                     val_refs_tainted = bool(_extract_names_and_roots(stmt.value) & target_tainted)
+                    assigned_names = {
+                        name
+                        for target in stmt.targets
+                        for name in _collect_target_assigned_names(target)
+                    }
+                    for name in assigned_names:
+                        return_value_origins.pop(name, None)
+                        target_tainted.discard(name)
                     if val_calls_target:
                         target_called = True
                         for sub in ast.walk(stmt.value):
                             if isinstance(sub, ast.Call) and _is_target_symbol_ref(sub.func):
-                                _record_call_side_effects(sub)
                                 # Constructing a target class taints the instance
                                 if isinstance(sub.func, ast.Name):
                                     sym_name = sub.func.id
@@ -576,14 +742,47 @@ def analyze_python_test_file_behaviour(
                                         )
                         for tgt in stmt.targets:
                             target_tainted.update(_collect_target_assigned_names(tgt))
+                        if (
+                            isinstance(stmt.value, ast.Call)
+                            and _is_target_invocation(stmt.value)
+                            and len(stmt.targets) == 1
+                            and isinstance(stmt.targets[0], ast.Name)
+                        ):
+                            target_invocation_lines[id(stmt.value)] = int(stmt.value.lineno)
+                            origin = frozenset({id(stmt.value)})
+                            return_value_origins[stmt.targets[0].id] = origin
                     elif val_refs_tainted:
                         for tgt in stmt.targets:
-                            target_tainted.update(_collect_target_assigned_names(tgt))
+                            names = _collect_target_assigned_names(tgt)
+                            target_tainted.update(names)
+                            if (
+                                isinstance(tgt, ast.Name)
+                                and isinstance(stmt.value, ast.Name)
+                            ):
+                                origin = return_value_origins.get(stmt.value.id)
+                                if origin:
+                                    return_value_origins[tgt.id] = origin
                 elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                    assigned_names = _collect_target_assigned_names(stmt.target)
+                    for name in assigned_names:
+                        return_value_origins.pop(name, None)
+                        target_tainted.discard(name)
                     if _expr_contains_target_call(stmt.value) or bool(_extract_names_and_roots(stmt.value) & target_tainted):
                         if _expr_contains_target_call(stmt.value):
                             target_called = True
                         target_tainted.update(_collect_target_assigned_names(stmt.target))
+                        if (
+                            isinstance(stmt.target, ast.Name)
+                            and isinstance(stmt.value, ast.Call)
+                            and _is_target_invocation(stmt.value)
+                        ):
+                            target_invocation_lines[id(stmt.value)] = int(stmt.value.lineno)
+                            origin = frozenset({id(stmt.value)})
+                            return_value_origins[stmt.target.id] = origin
+                        elif isinstance(stmt.target, ast.Name) and isinstance(stmt.value, ast.Name):
+                            origin = return_value_origins.get(stmt.value.id)
+                            if origin:
+                                return_value_origins[stmt.target.id] = origin
                 elif isinstance(stmt, ast.Assert):
                     if not _is_constant_expr(stmt.test):
                         assertion_present = True
@@ -595,7 +794,7 @@ def analyze_python_test_file_behaviour(
                         behavior_linked = behavior_linked or linked
                         if linked:
                             behavior_linked_assertion_lines.add(int(stmt.lineno))
-                        expected = _matches_expected_behavior(stmt.test, linked)
+                        expected = _matches_expected_behavior(stmt.test)
                         expected_behavior_assertion = expected_behavior_assertion or expected
                         if expected:
                             expected_behavior_assertion_lines.add(int(stmt.lineno))
@@ -614,7 +813,7 @@ def analyze_python_test_file_behaviour(
                             behavior_linked = behavior_linked or linked
                             if linked:
                                 behavior_linked_assertion_lines.add(int(call.lineno))
-                            expected = _matches_expected_behavior(call, linked)
+                            expected = _matches_expected_behavior(call)
                             expected_behavior_assertion = expected_behavior_assertion or expected
                             if expected:
                                 expected_behavior_assertion_lines.add(int(call.lineno))
@@ -634,7 +833,6 @@ def analyze_python_test_file_behaviour(
                         callee_tail = _call_target_name(call).lower()
                         if not any(callee_tail == mt.split(".")[-1].lower() for mt in local_mocks):
                             target_called = True
-                            _record_call_side_effects(call)
                     elif any(_is_target_symbol_ref(a) for a in call.args) or any(
                         _is_target_symbol_ref(kw.value) for kw in call.keywords
                     ):
@@ -687,16 +885,36 @@ def analyze_python_test_file_behaviour(
                         _walk_stmts(handler.body)
 
         _walk_stmts(fnode.body)
+        side_effect_proofs = _side_effect_proofs(fnode.body)
+        if side_effect_proofs:
+            behavior_linked = True
+            expected_behavior_assertion = True
+            for proof in side_effect_proofs:
+                expected_behavior_target_call_lines.setdefault(
+                    proof["expected_assertion_line"], set()
+                ).add(proof["target_call_line"])
+                behavior_linked_assertion_lines.add(proof["expected_assertion_line"])
+                expected_behavior_assertion_lines.add(proof["expected_assertion_line"])
+                assertion_lines.update((
+                    proof["transition_assertion_line"],
+                    proof["expected_assertion_line"],
+                ))
+                checked_exprs.append(
+                    f"side effect {proof['object_name']}.{proof['attribute']} "
+                    f"changed to expected value"
+                )
 
         static_call_present = target_called
         if bypasses:
             target_called = False
             behavior_linked = False
             expected_behavior_assertion = False
+            side_effect_proofs = []
         if skipped_static:
             target_called = False
             behavior_linked = False
             expected_behavior_assertion = False
+            side_effect_proofs = []
 
         return {
             "node_id": f"{rel_path}::{qual}",
@@ -710,6 +928,11 @@ def analyze_python_test_file_behaviour(
             "behavior_linked_assertion_lines": sorted(behavior_linked_assertion_lines),
             "expected_behavior_assertion": expected_behavior_assertion,
             "expected_behavior_assertion_lines": sorted(expected_behavior_assertion_lines),
+            "expected_behavior_target_call_lines": {
+                line: sorted(call_lines)
+                for line, call_lines in expected_behavior_target_call_lines.items()
+            },
+            "side_effect_proofs": side_effect_proofs,
             "ambiguous_indirect": ambiguous_indirect,
             "ambiguous_requires_review": ambiguous_requires_review or ambiguous_indirect,
             "target_call_unconditional": not ambiguous_requires_review,
@@ -1176,17 +1399,52 @@ def _validate_original_runtime_evidence(
     assertion_nodes: set[str] = set()
     expected_assertion_nodes: set[str] = set()
     expected_assertion_events: set[tuple[str, int]] = set()
+    assertion_events: list[dict[str, Any]] = []
+    target_events: list[dict[str, Any]] = []
+    observation_events: list[dict[str, Any]] = []
     for event in events:
         if not isinstance(event, dict):
             return None
         node_id = event.get("node_id")
         if node_id not in results or node_id not in static_tests:
             return None
+        sequence = event.get("sequence")
+        if sequence is not None and (
+            isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1
+        ):
+            return None
         if event.get("kind") == "RUNTIME_TARGET_EVENT":
             path, symbol = event.get("path"), event.get("symbol")
             if (path, symbol) not in valid_targets or not static_tests[node_id].get("static_call_present"):
                 return None
+            callsite_path = event.get("callsite_path")
+            callsite_line = event.get("callsite_line")
+            argument_identities = event.get("argument_identities")
+            if (
+                static_tests[node_id].get("expected_behavior_assertion")
+                or callsite_path is not None
+                or callsite_line is not None
+                or argument_identities is not None
+            ):
+                if (
+                    not isinstance(callsite_path, str)
+                    or callsite_path != node_id.split("::", 1)[0].lstrip("./")
+                    or isinstance(callsite_line, bool)
+                    or not isinstance(callsite_line, int)
+                    or callsite_line < 1
+                    or not isinstance(argument_identities, dict)
+                    or any(
+                        not isinstance(name, str)
+                        or not name
+                        or isinstance(identity, bool)
+                        or not isinstance(identity, int)
+                        or identity < 1
+                        for name, identity in argument_identities.items()
+                    )
+                ):
+                    return None
             target_nodes.add(node_id)
+            target_events.append(dict(event))
         elif event.get("kind") == "ASSERTION_EVENT":
             path, line = event.get("path"), event.get("line")
             if isinstance(line, bool) or not isinstance(line, int):
@@ -1195,9 +1453,63 @@ def _validate_original_runtime_evidence(
             if path != test_path or line not in static_tests[node_id].get("assertion_lines", []):
                 return None
             assertion_nodes.add(node_id)
+            assertion_events.append(dict(event))
             if line in static_tests[node_id].get("expected_behavior_assertion_lines", []):
                 expected_assertion_nodes.add(node_id)
                 expected_assertion_events.add((node_id, line))
+        elif event.get("kind") == "OBSERVATION_EVENT":
+            path, line = event.get("path"), event.get("line")
+            test_path = node_id.split("::", 1)[0].lstrip("./")
+            variable = event.get("variable")
+            object_name = event.get("object_name")
+            attribute = event.get("attribute")
+            object_identity = event.get("object_identity")
+            sequence = event.get("sequence")
+            value_fingerprint = event.get("value_fingerprint")
+            if (
+                path != test_path
+                or isinstance(line, bool)
+                or not isinstance(line, int)
+                or isinstance(object_identity, bool)
+                or not isinstance(object_identity, int)
+                or object_identity < 1
+                or isinstance(sequence, bool)
+                or not isinstance(sequence, int)
+                or sequence < 1
+                or not isinstance(event.get("observation_supported"), bool)
+                or event.get("observation_supported") is True
+                and not isinstance(value_fingerprint, str)
+                or (
+                    event.get("observation_supported") is True
+                    and (
+                        not isinstance(value_fingerprint, str)
+                        or not re.fullmatch(r"[a-f0-9]{64}", value_fingerprint)
+                    )
+                )
+            ):
+                return None
+            matching_proof = any(
+                (
+                    (
+                        proof.get("before_name"),
+                        proof.get("object_name"),
+                        proof.get("attribute"),
+                        proof.get("before_line"),
+                    )
+                    == (variable, object_name, attribute, line)
+                    or (
+                        proof.get("after_name"),
+                        proof.get("object_name"),
+                        proof.get("attribute"),
+                        proof.get("after_line"),
+                    )
+                    == (variable, object_name, attribute, line)
+                )
+                for proof in static_tests[node_id].get("side_effect_proofs", [])
+            )
+            if not matching_proof:
+                return None
+            observation_events.append(dict(event))
         else:
             return None
 
@@ -1207,12 +1519,142 @@ def _validate_original_runtime_evidence(
         "assertion_nodes": assertion_nodes,
         "expected_assertion_nodes": expected_assertion_nodes,
         "expected_assertion_events": expected_assertion_events,
+        "target_events": target_events,
+        "assertion_events": assertion_events,
+        "observation_events": observation_events,
         "invocation_id": str(report["invocation_id"]),
         "source_event_id": source_event_id,
         "implementation_fingerprints": dict(impl_fingerprints),
         "test_fingerprints": dict(test_fingerprints),
         "events": list(events),
     }
+
+
+def _verified_expected_assertion_nodes(
+    runtime_trace: dict[str, Any],
+    file_analyses: list[dict[str, Any]],
+) -> set[str]:
+    static_tests = {
+        test["node_id"]: test
+        for analysis in file_analyses
+        for test in analysis.get("per_test", [])
+    }
+    observed_calls = {
+        (event.get("node_id"), event.get("callsite_path"), event.get("callsite_line"))
+        for event in runtime_trace.get("target_events", [])
+        if isinstance(event, dict)
+    }
+    verified_nodes: set[str] = set()
+    for node_id, line in runtime_trace.get("expected_assertion_events", set()):
+        test = static_tests.get(node_id, {})
+        expected_calls = test.get("expected_behavior_target_call_lines", {})
+        call_lines = expected_calls.get(line, expected_calls.get(str(line), []))
+        test_path = node_id.split("::", 1)[0].lstrip("./")
+        if any((node_id, test_path, call_line) in observed_calls for call_line in call_lines):
+            verified_nodes.add(node_id)
+    return verified_nodes
+
+
+def _side_effect_runtime_verified(
+    oracle: dict[str, Any],
+    runtime_trace: dict[str, Any],
+    file_analyses: list[dict[str, Any]],
+) -> bool:
+    expected_fingerprint = _scalar_fingerprint(oracle.get("value"))
+    if not expected_fingerprint:
+        return False
+    test_results = runtime_trace.get("test_results")
+    events = runtime_trace.get("events")
+    if not isinstance(test_results, dict) or not isinstance(events, list):
+        return False
+    static_tests = {
+        test["node_id"]: test
+        for analysis in file_analyses
+        for test in analysis.get("per_test", [])
+    }
+    for node_id, test in static_tests.items():
+        if test_results.get(node_id) != "PASSED":
+            continue
+        test_path = node_id.split("::", 1)[0].lstrip("./")
+        for proof in test.get("side_effect_proofs", []):
+            targets = [
+                event for event in events
+                if isinstance(event, dict)
+                and event.get("kind") == "RUNTIME_TARGET_EVENT"
+                and event.get("node_id") == node_id
+                and event.get("callsite_path") == test_path
+                and event.get("callsite_line") == proof.get("target_call_line")
+            ]
+            before_events = [
+                event for event in events
+                if isinstance(event, dict)
+                and event.get("kind") == "OBSERVATION_EVENT"
+                and event.get("node_id") == node_id
+                and event.get("line") == proof.get("before_line")
+                and event.get("variable") == proof.get("before_name")
+                and event.get("object_name") == proof.get("object_name")
+                and event.get("attribute") == proof.get("attribute")
+                and event.get("observation_supported") is True
+            ]
+            after_events = [
+                event for event in events
+                if isinstance(event, dict)
+                and event.get("kind") == "OBSERVATION_EVENT"
+                and event.get("node_id") == node_id
+                and event.get("line") == proof.get("after_line")
+                and event.get("variable") == proof.get("after_name")
+                and event.get("object_name") == proof.get("object_name")
+                and event.get("attribute") == proof.get("attribute")
+                and event.get("observation_supported") is True
+            ]
+            assertion_sequences = {
+                int(event["line"]): int(event["sequence"])
+                for event in events
+                if isinstance(event, dict)
+                and event.get("kind") == "ASSERTION_EVENT"
+                and event.get("node_id") == node_id
+                and isinstance(event.get("line"), int)
+                and not isinstance(event.get("line"), bool)
+                and isinstance(event.get("sequence"), int)
+                and not isinstance(event.get("sequence"), bool)
+            }
+            if (
+                proof.get("transition_assertion_line") not in assertion_sequences
+                or proof.get("expected_assertion_line") not in assertion_sequences
+            ):
+                continue
+            for target in targets:
+                argument_ids = target.get("argument_identities")
+                if not isinstance(argument_ids, dict):
+                    continue
+                for before in before_events:
+                    for after in after_events:
+                        identity = before.get("object_identity")
+                        if (
+                            not isinstance(identity, int)
+                            or identity != after.get("object_identity")
+                            or argument_ids.get(proof.get("object_name")) != identity
+                            or before.get("value_fingerprint") == after.get("value_fingerprint")
+                            or after.get("value_fingerprint") != expected_fingerprint
+                        ):
+                            continue
+                        sequence_before = before.get("sequence")
+                        sequence_target = target.get("sequence")
+                        sequence_after = after.get("sequence")
+                        if not all(
+                            isinstance(value, int)
+                            for value in (sequence_before, sequence_target, sequence_after)
+                        ):
+                            continue
+                        if not sequence_before < sequence_target < sequence_after:
+                            continue
+                        if not (
+                            sequence_after < assertion_sequences[proof["transition_assertion_line"]]
+                            < assertion_sequences[proof["expected_assertion_line"]]
+                        ):
+                            continue
+                        return True
+    return False
 
 
 def evaluate_behavioural_evidence(
@@ -1301,7 +1743,11 @@ def evaluate_behavioural_evidence(
     runtime_events = runtime_trace or {}
     target_nodes = set(runtime_events.get("target_nodes") or [])
     assertion_nodes = set(runtime_events.get("assertion_nodes") or [])
-    expected_assertion_nodes = set(runtime_events.get("expected_assertion_nodes") or [])
+    verified_expected_assertion_nodes = (
+        _verified_expected_assertion_nodes(runtime_events, file_analyses)
+        if runtime_trace is not None
+        else set()
+    )
     runtime_execution_observed = bool(target_nodes) and not bypasses_target
     assertion_observed = bool(assertion_nodes)
     test_executed = runtime_trace is not None
@@ -1309,17 +1755,25 @@ def evaluate_behavioural_evidence(
         test_executed
         and any(status == "PASSED" for status in runtime_events.get("test_results", {}).values())
     )
-    expected_behavior_verified = bool(
-        oracle is not None
-        and runtime_trace is not None
-        and runtime_execution_observed
-        and (target_nodes & expected_assertion_nodes)
-        and any(
-            runtime_events.get("test_results", {}).get(node_id) == "PASSED"
-            for node_id in target_nodes & expected_assertion_nodes
+    if oracle is not None and oracle.get("kind") == "side_effect":
+        expected_behavior_verified = bool(
+            runtime_trace is not None
+            and runtime_execution_observed
+            and behavior_linked
+            and _side_effect_runtime_verified(oracle, runtime_events, file_analyses)
         )
-        and behavior_linked
-    )
+    else:
+        expected_behavior_verified = bool(
+            oracle is not None
+            and runtime_trace is not None
+            and runtime_execution_observed
+            and (target_nodes & verified_expected_assertion_nodes)
+            and any(
+                runtime_events.get("test_results", {}).get(node_id) == "PASSED"
+                for node_id in target_nodes & verified_expected_assertion_nodes
+            )
+            and behavior_linked
+        )
 
     defect_discriminated = None
     baseline_failed = False
