@@ -297,11 +297,12 @@ class TestStage7SubstageC(unittest.TestCase):
             "Fix tax bug",
             criteria=[{
                 "criterion_id": "crit_tests",
-                "description": "Verify tax rounding unit behaviour",
-                "type": "unit_tests",
+                "description": "Tax verification command exits successfully",
+                "type": "command_exit_code",
                 "command_pattern": r"pytest",
-                "watched_paths": ["tax.py"],
                 "expected_exit_code": 0,
+                "required_level": 2,
+                "watched_paths": ["tax.py"],
             }],
         )
         obj_id = contract["objective_id"]

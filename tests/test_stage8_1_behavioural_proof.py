@@ -80,8 +80,9 @@ class TestStage81BehaviouralProof(unittest.TestCase):
 
         trace.assert_not_called()
         probe.assert_not_called()
-        self.assertTrue(insp["behavioural_evidence"]["target_exercised"])
-        self.assertTrue(insp["behavioural_evidence"]["behaviour_checked"])
+        self.assertFalse(insp["behavioural_evidence"]["runtime_execution_observed"])
+        self.assertFalse(insp["behavioural_evidence"]["behaviour_checked"])
+        self.assertEqual(insp["behavioural_evidence"]["analysis_status"], "RUNTIME_EVIDENCE_UNAVAILABLE")
 
     def test_public_inspection_defaults_to_no_runtime_replay(self) -> None:
         Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -132,7 +133,7 @@ class TestStage81BehaviouralProof(unittest.TestCase):
 
         trace.assert_not_called()
         probe.assert_not_called()
-        self.assertTrue(insp["behavioural_evidence"]["runtime_execution_observed"])
+        self.assertFalse(insp["behavioural_evidence"]["runtime_execution_observed"])
 
     def test_defect_discrimination_uses_only_matching_original_failure(self) -> None:
         Path(self.ws, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -193,9 +194,9 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             current_impl_fp=current_impl_fp,
             current_test_fp=test_fp,
         )["behavioural_evidence"]
-        self.assertTrue(matched["expected_behavior_verified"])
-        self.assertTrue(matched["defect_discriminated"])
-        self.assertEqual(matched["baseline_source"], "prior_original_test_failure")
+        self.assertFalse(matched["expected_behavior_verified"])
+        self.assertFalse(matched["defect_discriminated"])
+        self.assertEqual(matched["baseline_source"], "none")
 
         unrelated_history = dict(history_record, objective_id="another-objective")
         rejected = inspect_test_execution(
@@ -228,6 +229,12 @@ class TestStage81BehaviouralProof(unittest.TestCase):
                 "expected_behavior_spec": {"kind": "return_value", "symbol": "calc.add", "value": 3},
             },
         }
+        criterion["spec"]["expected_behavior_spec"].update({
+            "oracle_id": "oracle-add-sum",
+            "provenance": "USER_EXPLICIT",
+            "approval_status": "APPROVED",
+            "source_ref": "test_requirement:1",
+        })
         cases = [
             ("module_metadata", "import calc\n\ndef test_add():\n    calc.add(1, 2)\n    assert calc.__name__ == 'calc'\n", False, False),
             ("constant", "import calc\n\ndef test_add():\n    calc.add(1, 2)\n    assert True\n", False, False),
@@ -384,7 +391,7 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             fh.write(json.dumps({"step_index": 4, "type": "GENERIC", "content": "Command exited with code 0.\n1 passed in 0.01s"}) + "\n")
 
         resp1 = self._run_stop({"conversationId": "s81-counter", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp1.get("decision"), "continue")
+        self.assertEqual(resp1.get("decision"), "stop")
 
         store = OutcomeStore(self.ws)
         ledger = EvidenceLedger(store)
@@ -423,8 +430,8 @@ class TestStage81BehaviouralProof(unittest.TestCase):
         self.assertEqual(last_bug_v["evidence_status"], EvidenceStatus.INADEQUATE.value)
         self.assertLess(int(last_bug_v["verification_level"]), int(VerificationLevel.DEFECT_DISCRIMINATED))
         be = last_bug_v["behavioural_evidence"]
-        self.assertTrue(be["target_exercised"])
-        self.assertTrue(be["behaviour_checked"])
+        self.assertFalse(be["target_exercised"])
+        self.assertFalse(be["behaviour_checked"])
         self.assertIsNone(be["defect_discriminated"])
         self.assertFalse(be["baseline_failure_observed"])
 
@@ -571,10 +578,10 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             require_defect_discrimination=True,
         )
         self.assertEqual(st_h, EvidenceStatus.INADEQUATE)
-        self.assertTrue(insp_h["behavioural_evidence"]["runtime_execution_observed"])
-        self.assertTrue(insp_h["behavioural_evidence"]["expected_behavior_verified"])
+        self.assertFalse(insp_h["behavioural_evidence"]["runtime_execution_observed"])
+        self.assertFalse(insp_h["behavioural_evidence"]["expected_behavior_verified"])
         self.assertIsNone(insp_h["behavioural_evidence"]["defect_discriminated"])
-        self.assertEqual(int(lvl_h), int(VerificationLevel.BEHAVIOUR_CHECKED))
+        self.assertEqual(int(lvl_h), int(VerificationLevel.TEST_EXECUTED))
 
         # 7: Relevant side effect checked instead of return value -> VALID DEFECT_DISCRIMINATED
         Path(self.ws, "tests", "test_reporter_se.py").write_text(
@@ -601,9 +608,9 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             require_defect_discrimination=True,
         )
         self.assertEqual(st_se, EvidenceStatus.INADEQUATE)
-        self.assertTrue(insp_se["behavioural_evidence"]["expected_behavior_verified"])
+        self.assertFalse(insp_se["behavioural_evidence"]["expected_behavior_verified"])
         self.assertIsNone(insp_se["behavioural_evidence"]["defect_discriminated"])
-        self.assertEqual(int(lvl_se), int(VerificationLevel.BEHAVIOUR_CHECKED))
+        self.assertEqual(int(lvl_se), int(VerificationLevel.TEST_EXECUTED))
 
         # 8: Ambiguous external callback where assertion doesn't inspect add -> fails closed as NEEDS_REVIEW / INADEQUATE
         Path(self.ws, "tests", "test_ambiguous.py").write_text(
@@ -653,17 +660,17 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
         )
         self.assertFalse(insp_unrel["behavioural_evidence"]["target_exercised"])
-        self.assertEqual(insp_unrel["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
+        self.assertEqual(insp_unrel["behavioural_evidence"]["analysis_status"], "RUNTIME_EVIDENCE_UNAVAILABLE")
 
         # Running whole file executes test_real and passes
         insp_all = inspect_test_execution(
             self.ws, "pytest tests/test_calc_mixed.py", output="2 passed",
             exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
         )
-        self.assertTrue(insp_all["behavioural_evidence"]["target_exercised"])
-        self.assertTrue(insp_all["behavioural_evidence"]["behaviour_checked"])
+        self.assertFalse(insp_all["behavioural_evidence"]["target_exercised"])
+        self.assertFalse(insp_all["behavioural_evidence"]["behaviour_checked"])
         self.assertIsNone(insp_all["behavioural_evidence"]["defect_discriminated"])
-        self.assertEqual(insp_all["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
+        self.assertEqual(insp_all["behavioural_evidence"]["analysis_status"], "RUNTIME_EVIDENCE_UNAVAILABLE")
 
         # 10: Only relevant test is SKIPPED while unrelated test passes -> target_exercised=False, INADEQUATE
         Path(self.ws, "tests", "test_calc_skipped.py").write_text(
@@ -676,7 +683,7 @@ class TestStage81BehaviouralProof(unittest.TestCase):
         )
         self.assertFalse(insp_skip["behavioural_evidence"]["target_exercised"])
         self.assertEqual(insp_skip["behavioural_evidence"]["exercised_symbols"], [])
-        self.assertEqual(insp_skip["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
+        self.assertEqual(insp_skip["behavioural_evidence"]["analysis_status"], "RUNTIME_EVIDENCE_UNAVAILABLE")
 
         # 11: Test passes because defect is NOT exercised (add(0, 0) == 0 passes on BOTH a-b and a+b)
         Path(self.ws, "tests", "test_calc_zero_only.py").write_text(
@@ -687,10 +694,10 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             self.ws, "pytest tests/test_calc_zero_only.py", output="1 passed",
             exit_status=0, criterion=calc_crit, observed_changed_files=["calc.py"]
         )
-        self.assertTrue(insp_zero["behavioural_evidence"]["target_exercised"])
-        self.assertTrue(insp_zero["behavioural_evidence"]["behaviour_checked"])
+        self.assertFalse(insp_zero["behavioural_evidence"]["target_exercised"])
+        self.assertFalse(insp_zero["behavioural_evidence"]["behaviour_checked"])
         self.assertIsNone(insp_zero["behavioural_evidence"]["defect_discriminated"])
-        self.assertEqual(insp_zero["behavioural_evidence"]["analysis_status"], "INCOMPLETE")
+        self.assertEqual(insp_zero["behavioural_evidence"]["analysis_status"], "RUNTIME_EVIDENCE_UNAVAILABLE")
         lvl_z, st_z, _ = assess_verification_adequacy(
             method_kind=VerificationMethodKind.REGRESSION_TESTS.value,
             exit_status=0,
@@ -703,7 +710,7 @@ class TestStage81BehaviouralProof(unittest.TestCase):
             require_defect_discrimination=True,
         )
         self.assertEqual(st_z, EvidenceStatus.INADEQUATE)
-        self.assertEqual(int(lvl_z), int(VerificationLevel.BEHAVIOUR_CHECKED))
+        self.assertEqual(int(lvl_z), int(VerificationLevel.TEST_EXECUTED))
         self.assertLess(int(lvl_z), int(VerificationLevel.DEFECT_DISCRIMINATED))
 
     def test_13_no_replay_and_schema_v1_migration(self) -> None:

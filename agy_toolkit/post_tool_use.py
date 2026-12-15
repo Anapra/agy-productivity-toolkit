@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,7 @@ _EXIT_CODE_RE = re.compile(
     r"(?:Command exited with code|The command exited with code|Exit code:?|exit status)\s+(-?\d+)",
     re.I,
 )
+_RUNTIME_EVIDENCE_PREFIX = "AGY_RUNTIME_EVIDENCE:"
 
 # Stdlib-only redaction patterns (aligned with agy_eval.redact + miner_core)
 _REDACT_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
@@ -163,6 +167,144 @@ def _parse_command_exit_code(payload: dict[str, Any], result_str: str, err_str: 
     return None
 
 
+def _extract_runtime_evidence(
+    result: str,
+    command: str,
+    *,
+    tool_call_id: str,
+    session_id: str,
+    workspace_dir: str,
+    exit_code: int | None,
+) -> dict[str, Any] | None:
+    if not tool_call_id or not session_id or exit_code is None:
+        return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if "agy_toolkit.pytest_evidence_plugin" not in argv:
+        return None
+    if not any(arg == "--agy-evidence-target" or arg.startswith("--agy-evidence-target=") for arg in argv):
+        return None
+    if not any(Path(arg).name in {"pytest", "py.test"} for arg in argv) and not any(
+        argv[index:index + 2] == ["-m", "pytest"] for index in range(len(argv))
+    ):
+        return None
+
+    marker_lines = [
+        line[len(_RUNTIME_EVIDENCE_PREFIX):]
+        for line in (result or "").splitlines()
+        if line.startswith(_RUNTIME_EVIDENCE_PREFIX)
+    ]
+    if len(marker_lines) != 1 or len(marker_lines[0]) > 48_000:
+        return None
+    try:
+        report = json.loads(marker_lines[0])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(report, dict) or report.get("schema_version") != 1:
+        return None
+    if report.get("source") != "agy_pytest_plugin" or report.get("instrumentation_status") != "COMPLETE":
+        return None
+    try:
+        invocation_id = str(uuid.UUID(str(report.get("invocation_id") or "")))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    workspace_fingerprint = hashlib.sha256(
+        os.path.realpath(workspace_dir).encode("utf-8")
+    ).hexdigest()
+    if report.get("workspace_fingerprint") != workspace_fingerprint:
+        return None
+    if report.get("process_exit_status") != exit_code:
+        return None
+
+    collected = report.get("collected_test_ids")
+    results = report.get("test_results")
+    targets = report.get("targets")
+    events = report.get("events")
+    if (
+        not isinstance(collected, list)
+        or not collected
+        or any(not isinstance(node, str) or not node for node in collected)
+        or len(collected) != len(set(collected))
+        or not isinstance(results, dict)
+        or set(results) != set(collected)
+        or any(status not in {"PASSED", "FAILED", "SKIPPED"} for status in results.values())
+        or not isinstance(targets, list)
+        or not targets
+        or not isinstance(events, list)
+        or len(events) > 4000
+    ):
+        return None
+    target_pairs: set[tuple[str, str]] = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            return None
+        path, symbol = target.get("path"), target.get("symbol")
+        if not isinstance(path, str) or not path or path.startswith(("/", "../")):
+            return None
+        if not isinstance(symbol, str) or not symbol:
+            return None
+        target_pairs.add((path, symbol))
+    validated_events: list[dict[str, Any]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            return None
+        kind, node_id, path = event.get("kind"), event.get("node_id"), event.get("path")
+        if kind not in {"RUNTIME_TARGET_EVENT", "ASSERTION_EVENT"} or node_id not in results:
+            return None
+        if not isinstance(path, str) or not path or path.startswith(("/", "../")):
+            return None
+        if kind == "RUNTIME_TARGET_EVENT":
+            symbol = event.get("symbol")
+            if not isinstance(symbol, str) or (path, symbol) not in target_pairs:
+                return None
+            validated_events.append({
+                "kind": kind, "node_id": node_id, "path": path, "symbol": symbol,
+            })
+        else:
+            line_number = event.get("line")
+            if isinstance(line_number, bool) or not isinstance(line_number, int) or line_number < 1:
+                return None
+            validated_events.append({
+                "kind": kind, "node_id": node_id, "path": path, "line": line_number,
+            })
+
+    for fingerprints in (report.get("implementation_fingerprints"), report.get("test_fingerprints")):
+        if not isinstance(fingerprints, dict) or not fingerprints:
+            return None
+        if any(
+            not isinstance(path, str)
+            or not isinstance(value, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value)
+            for path, value in fingerprints.items()
+        ):
+            return None
+
+    return {
+        "schema_version": 1,
+        "provenance": "TEST_RUNNER_EVENT",
+        "invocation_id": invocation_id,
+        "source_event_id": f"post_tool:{tool_call_id}",
+        "host_tool_call_id": tool_call_id,
+        "session_id": session_id,
+        "workspace_fingerprint": workspace_fingerprint,
+        "implementation_fingerprints": report["implementation_fingerprints"],
+        "test_fingerprints": report["test_fingerprints"],
+        "targets": [
+            {"path": path, "symbol": symbol}
+            for path, symbol in sorted(target_pairs)
+        ],
+        "collected_test_ids": list(collected),
+        "test_results": dict(results),
+        "events": validated_events,
+        "process_exit_status": exit_code,
+        "host_observed_at": time.time(),
+        "observation_completeness": "COMPLETE",
+        "trust_boundary": "host_dispatched_post_tool_same_user_process",
+    }
+
+
 def post_tool_events_path(workspace_dir: str, session_id: str) -> Path:
     auth_dir = Path(_supervisor_auth_dir(workspace_dir))
     safe_sess = _safe_session_id(session_id) or "default"
@@ -246,7 +388,6 @@ def build_post_tool_record(
     record: dict[str, Any] = {
         "schema_version": 2,
         "source": "post_tool_use",
-        "trusted_host_verified": True,
         "session_id": str(payload.get("conversationId") or payload.get("sessionId") or ""),
         "tool_call_id": tool_id,
         "tool_name": tool_name,
@@ -263,6 +404,18 @@ def build_post_tool_record(
     }
     if tool_name == "run_command":
         record["command_summary"] = cmd_summary
+        runtime_evidence = _extract_runtime_evidence(
+            result_str,
+            str(args.get("CommandLine") or ""),
+            tool_call_id=tool_id,
+            session_id=str(payload.get("conversationId") or payload.get("sessionId") or ""),
+            workspace_dir=workspace_dir,
+            exit_code=cmd_exit_code,
+        )
+        if runtime_evidence is not None:
+            record["runtime_evidence"] = runtime_evidence
+        elif _RUNTIME_EVIDENCE_PREFIX in result_str:
+            record["runtime_evidence_status"] = "INCOMPLETE_OR_UNCORRELATED"
 
     # Final leak check across entire record before persistence
     for text_field in ("command_summary", "error", "result_summary"):

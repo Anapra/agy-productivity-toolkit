@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from agy_toolkit.evidence_envelope import EvidenceEnvelope, EvidenceProvenance
+
 
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", ".agy"})
 _TRIVIAL_SKIP_DECORATORS = {"skip", "skipif", "xfail"}
@@ -463,6 +465,9 @@ def analyze_python_test_file_behaviour(
         ambiguous_requires_review = False
         non_trivial_assertions = 0
         checked_exprs: list[str] = []
+        assertion_lines: set[int] = set()
+        behavior_linked_assertion_lines: set[int] = set()
+        expected_behavior_assertion_lines: set[int] = set()
 
         def _expr_contains_target_call(expr: ast.AST) -> bool:
             for sub in ast.walk(expr):
@@ -510,13 +515,22 @@ def analyze_python_test_file_behaviour(
         def _matches_expected_behavior(expr: ast.AST, linked: bool) -> bool:
             if not linked:
                 return False
+            oracle = expected_behavior_spec or {}
+            if (
+                oracle.get("provenance") not in {"USER_EXPLICIT", "PROJECT_SPEC", "USER_APPROVED"}
+                or oracle.get("approval_status") != "APPROVED"
+                or not oracle.get("oracle_id")
+                or not oracle.get("source_ref")
+                or "value" not in oracle
+            ):
+                return False
             parts = _comparison_parts(expr)
             if parts is None:
                 return False
             left, op, right = parts
             if not _is_literal(right):
                 return False
-            kind = str((expected_behavior_spec or {}).get("kind") or "")
+            kind = str(oracle.get("kind") or "")
             operator_names = {
                 ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le",
                 ast.Gt: "gt", ast.GtE: "ge", ast.Is: "is", ast.IsNot: "is_not",
@@ -525,18 +539,14 @@ def analyze_python_test_file_behaviour(
             if kind:
                 if kind not in {"return_value", "comparison", "side_effect"}:
                     return False
-                wanted_op = str((expected_behavior_spec or {}).get("operator") or "eq")
+                wanted_op = str(oracle.get("operator") or "eq")
                 if operator != wanted_op:
                     return False
-                if "value" not in (expected_behavior_spec or {}):
-                    return False
                 try:
-                    return ast.literal_eval(right) == (expected_behavior_spec or {}).get("value")
+                    return ast.literal_eval(right) == oracle.get("value")
                 except (ValueError, TypeError):
                     return False
-            # A concrete equality against a literal is an explicit test oracle; do not infer
-            # an expected result from natural-language criterion text.
-            return isinstance(op, ast.Eq)
+            return False
 
         def _assertion_links_behavior(expr: ast.AST) -> bool:
             if _expr_contains_target_call(expr):
@@ -578,11 +588,17 @@ def analyze_python_test_file_behaviour(
                     if not _is_constant_expr(stmt.test):
                         assertion_present = True
                         non_trivial_assertions += 1
+                        assertion_lines.add(int(stmt.lineno))
                         if _expr_contains_target_call(stmt.test):
                             target_called = True
                         linked = _assertion_links_behavior(stmt.test)
                         behavior_linked = behavior_linked or linked
-                        expected_behavior_assertion = expected_behavior_assertion or _matches_expected_behavior(stmt.test, linked)
+                        if linked:
+                            behavior_linked_assertion_lines.add(int(stmt.lineno))
+                        expected = _matches_expected_behavior(stmt.test, linked)
+                        expected_behavior_assertion = expected_behavior_assertion or expected
+                        if expected:
+                            expected_behavior_assertion_lines.add(int(stmt.lineno))
                         if linked:
                             checked_exprs.append(f"assert {ast.unparse(stmt.test)[:120]}")
                 elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
@@ -591,11 +607,17 @@ def analyze_python_test_file_behaviour(
                         if not _is_constant_expr(call):
                             assertion_present = True
                             non_trivial_assertions += 1
+                            assertion_lines.add(int(call.lineno))
                             if _expr_contains_target_call(call):
                                 target_called = True
                             linked = _assertion_links_behavior(call)
                             behavior_linked = behavior_linked or linked
-                            expected_behavior_assertion = expected_behavior_assertion or _matches_expected_behavior(call, linked)
+                            if linked:
+                                behavior_linked_assertion_lines.add(int(call.lineno))
+                            expected = _matches_expected_behavior(call, linked)
+                            expected_behavior_assertion = expected_behavior_assertion or expected
+                            if expected:
+                                expected_behavior_assertion_lines.add(int(call.lineno))
                             if linked:
                                 checked_exprs.append(ast.unparse(call)[:120])
                     elif isinstance(call.func, ast.Name) and call.func.id in local_funcs:
@@ -605,6 +627,8 @@ def analyze_python_test_file_behaviour(
                             target_called = True
                             if hs["asserts_target"]:
                                 behavior_linked = True
+                                assertion_lines.add(int(stmt.lineno))
+                                behavior_linked_assertion_lines.add(int(stmt.lineno))
                                 ambiguous_requires_review = True
                     elif _is_target_symbol_ref(call.func, target_symbol_instances):
                         callee_tail = _call_target_name(call).lower()
@@ -640,9 +664,10 @@ def analyze_python_test_file_behaviour(
                             spec = expected_behavior_spec or {}
                             explicit_name = str(spec.get("exception_type") or "")
                             expected_behavior_assertion = expected_behavior_assertion or (
-                                expected_name not in {"", "Exception", "BaseException"}
-                                and (not spec or spec.get("kind") == "raises" and explicit_name == expected_name)
+                                _matches_raises_oracle(spec, expected_name)
                             )
+                            if expected_behavior_assertion:
+                                expected_behavior_assertion_lines.add(int(stmt.lineno))
                             checked_exprs.append(f"with raises({expected_name or 'unknown'})")
                         elif not before:
                             ambiguous_requires_review = True
@@ -680,8 +705,11 @@ def analyze_python_test_file_behaviour(
             "target_called_static": target_called,
             "static_call_present": static_call_present,
             "assertion_present": assertion_present,
+            "assertion_lines": sorted(assertion_lines),
             "behavior_linked": behavior_linked,
+            "behavior_linked_assertion_lines": sorted(behavior_linked_assertion_lines),
             "expected_behavior_assertion": expected_behavior_assertion,
+            "expected_behavior_assertion_lines": sorted(expected_behavior_assertion_lines),
             "ambiguous_indirect": ambiguous_indirect,
             "ambiguous_requires_review": ambiguous_requires_review or ambiguous_indirect,
             "target_call_unconditional": not ambiguous_requires_review,
@@ -768,12 +796,41 @@ def _find_historical_defect_evidence(
     test_manifest: list[str],
     current_impl_fp: str,
     current_test_fp: str,
+    current_runtime_evidence: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Find a same-objective/criterion pre-fix assertion failure for the exact passing test."""
+    """Find a provenance-bound failure for the same oracle and unchanged tests."""
     spec_fingerprint = criterion_identity_fingerprint(criterion)
     current_manifest = sorted(set(test_manifest))
+    oracle = _authoritative_oracle(criterion)
+    if not oracle or not isinstance(current_runtime_evidence, dict):
+        return {
+            "defect_discriminated": None,
+            "baseline_failure_observed": False,
+            "baseline_source": "none",
+        }
+    spec = criterion.get("spec") if isinstance(criterion.get("spec"), dict) else criterion
+    relevant_impl_paths = {
+        str(path).replace("\\", "/").lstrip("./")
+        for path in list(spec.get("relevant_impl_paths") or []) + list(spec.get("watched_paths") or [])
+        if isinstance(path, str) and path.strip() and not _is_test_path(path)
+    }
+    current_test_ids = sorted((current_runtime_evidence.get("test_results") or {}).keys())
+    current_test_hashes = current_runtime_evidence.get("test_fingerprints")
+    current_impl_hashes = current_runtime_evidence.get("implementation_fingerprints")
+    if (
+        not current_test_ids
+        or current_test_ids != current_manifest
+        or not isinstance(current_test_hashes, dict)
+        or not isinstance(current_impl_hashes, dict)
+    ):
+        return {
+            "defect_discriminated": None,
+            "baseline_failure_observed": False,
+            "baseline_source": "none",
+        }
     for verification in reversed(prior_verifications):
         evidence = verification.get("behavioural_evidence")
+        envelope = EvidenceEnvelope.from_mapping(verification.get("evidence_envelope"))
         if not isinstance(evidence, dict):
             continue
         outcome = evidence.get("original_run")
@@ -785,6 +842,27 @@ def _find_historical_defect_evidence(
             continue
         if verification.get("exit_status") in (None, 0) or int(verification.get("failed_count") or 0) <= 0:
             continue
+        if (
+            envelope is None
+            or envelope.provenance != EvidenceProvenance.TEST_RUNNER_EVENT
+            or envelope.source_type != EvidenceProvenance.TEST_RUNNER_EVENT.value
+            or envelope.observation_completeness != "COMPLETE"
+            or envelope.trust_boundary != "host_dispatched_post_tool_same_user_process"
+            or not envelope.source_event_id
+            or not envelope.invocation_id
+            or envelope.session_id != str(verification.get("session_id") or "")
+            or envelope.objective_id != objective_id
+            or envelope.criterion_id != criterion_id
+            or envelope.criterion_spec_fingerprint != spec_fingerprint
+            or envelope.criterion_revision != oracle.get("criterion_revision")
+            or envelope.oracle_id != oracle.get("oracle_id")
+            or envelope.oracle_revision != oracle.get("criterion_revision")
+            or envelope.test_identity != tuple(current_test_ids)
+            or envelope.derived_attributes.get("runtime_execution_observed") is not True
+            or envelope.derived_attributes.get("assertion_observed") is not True
+            or envelope.derived_attributes.get("behavior_linked") is not True
+        ):
+            continue
         if outcome.get("failure_kind") != "assertion_failure":
             continue
         if outcome.get("criterion_correlated") is not True:
@@ -792,6 +870,32 @@ def _find_historical_defect_evidence(
         if not outcome.get("runtime_execution_observed"):
             continue
         if sorted(set(verification.get("test_manifest") or [])) != current_manifest:
+            continue
+        if envelope.test_file_fingerprints != current_test_hashes:
+            continue
+        prior_impl_hashes = envelope.implementation_file_fingerprints
+        relevant_paths = relevant_impl_paths or set(prior_impl_hashes) & set(current_impl_hashes)
+        compared_paths = {
+            path for path in relevant_paths
+            if path in prior_impl_hashes and path in current_impl_hashes
+        }
+        if not compared_paths or not any(
+            prior_impl_hashes[path] != current_impl_hashes[path] for path in compared_paths
+        ):
+            continue
+        prior_events = envelope.observed_events
+        if not any(
+            event.get("kind") == "RUNTIME_TARGET_EVENT"
+            and event.get("node_id") in current_runtime_evidence.get("target_nodes", set())
+            for event in prior_events
+        ):
+            continue
+        expected_assertion_events = current_runtime_evidence.get("expected_assertion_events", set())
+        if not any(
+            event.get("kind") == "ASSERTION_EVENT"
+            and (event.get("node_id"), event.get("line")) in expected_assertion_events
+            for event in prior_events
+        ):
             continue
         if not current_test_fp or str(verification.get("test_fingerprint") or "") != current_test_fp:
             continue
@@ -801,7 +905,7 @@ def _find_historical_defect_evidence(
             continue
         if outcome.get("criterion_spec_fingerprint") != spec_fingerprint:
             continue
-        if outcome.get("criterion_revision") is None or not outcome.get("failure_node_ids"):
+        if outcome.get("criterion_revision") != oracle.get("criterion_revision") or not outcome.get("failure_node_ids"):
             continue
         if not (set(outcome["failure_node_ids"]) & set(current_manifest)):
             continue
@@ -810,6 +914,7 @@ def _find_historical_defect_evidence(
             "baseline_failure_observed": True,
             "baseline_source": "prior_original_test_failure",
             "prior_verification_id": str(verification.get("verification_id") or ""),
+            "prior_source_event_id": envelope.source_event_id,
         }
     return {
         "defect_discriminated": None,
@@ -821,10 +926,22 @@ def _find_historical_defect_evidence(
 def criterion_identity_fingerprint(criterion: dict[str, Any]) -> str:
     """Hash criterion meaning independently of its mutable lifecycle revision."""
     if isinstance(criterion.get("spec"), dict):
-        spec = criterion["spec"]
+        spec = json.loads(json.dumps(criterion["spec"], sort_keys=True, default=str))
     else:
         outer = {"criterion_id", "description", "criterion_type", "type", "provenance", "revision", "state"}
         spec = {key: value for key, value in criterion.items() if key not in outer}
+    oracle = spec.get("expected_behavior_spec")
+    if isinstance(oracle, dict):
+        for key in (
+            "oracle_id",
+            "provenance",
+            "approval_status",
+            "source_ref",
+            "criterion_id",
+            "criterion_revision",
+            "criterion_spec_fingerprint",
+        ):
+            oracle.pop(key, None)
     identity = {
         "criterion_id": str(criterion.get("criterion_id") or ""),
         "description": str(criterion.get("description") or ""),
@@ -835,6 +952,44 @@ def criterion_identity_fingerprint(criterion: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     ).hexdigest()
+
+
+def _authoritative_oracle(criterion: dict[str, Any] | None) -> dict[str, Any] | None:
+    crit = criterion or {}
+    spec = crit.get("spec") if isinstance(crit.get("spec"), dict) else crit
+    oracle = spec.get("expected_behavior_spec")
+    if not isinstance(oracle, dict):
+        return None
+    if oracle.get("provenance") not in {"USER_EXPLICIT", "PROJECT_SPEC", "USER_APPROVED"}:
+        return None
+    if oracle.get("approval_status") != "APPROVED":
+        return None
+    if not all(
+        isinstance(oracle.get(field), str) and oracle[field].strip()
+        for field in ("oracle_id", "source_ref", "criterion_id", "criterion_spec_fingerprint")
+    ):
+        return None
+    if oracle["criterion_id"] != str(crit.get("criterion_id") or ""):
+        return None
+    if oracle["criterion_spec_fingerprint"] != criterion_identity_fingerprint(crit):
+        return None
+    criterion_revision = crit.get("revision")
+    oracle_revision = oracle.get("criterion_revision")
+    if criterion_revision is not None and oracle_revision != criterion_revision:
+        return None
+    return oracle
+
+
+def _matches_raises_oracle(oracle: dict[str, Any], exception_name: str) -> bool:
+    return bool(
+        exception_name not in {"", "Exception", "BaseException"}
+        and oracle.get("kind") == "raises"
+        and oracle.get("provenance") in {"USER_EXPLICIT", "PROJECT_SPEC", "USER_APPROVED"}
+        and oracle.get("approval_status") == "APPROVED"
+        and oracle.get("oracle_id")
+        and oracle.get("source_ref")
+        and oracle.get("exception_type") == exception_name
+    )
 
 
 def _find_baseline_pytest_or_unittest_cmd(command: str, test_files: list[str], k_expr: str) -> list[str]:
@@ -910,9 +1065,154 @@ def probe_defect_discrimination(
         test_manifest=test_files,
         current_impl_fp=current_impl_fp,
         current_test_fp=current_test_fp,
+        current_runtime_evidence=None,
     )
     result.setdefault("reason", "No matching provenance-bound original test failure was found")
     return result
+
+
+def _validate_original_runtime_evidence(
+    runtime_evidence: dict[str, Any] | None,
+    *,
+    workspace_dir: str,
+    session_id: str,
+    source_event_id: str,
+    exit_status: int | None,
+    test_manifest: list[str],
+    impl_paths: list[str],
+    target_symbols: list[str],
+    file_analyses: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    report = runtime_evidence
+    if not isinstance(report, dict):
+        return None
+    if (
+        report.get("schema_version") != 1
+        or report.get("provenance") != "TEST_RUNNER_EVENT"
+        or report.get("observation_completeness") != "COMPLETE"
+        or not report.get("invocation_id")
+        or not report.get("host_tool_call_id")
+        or report.get("session_id") != session_id
+        or report.get("source_event_id") != source_event_id
+        or source_event_id != f"post_tool:{report.get('host_tool_call_id')}"
+        or report.get("process_exit_status") != exit_status
+    ):
+        return None
+    workspace_fingerprint = hashlib.sha256(
+        os.path.realpath(workspace_dir).encode("utf-8")
+    ).hexdigest()
+    if report.get("workspace_fingerprint") != workspace_fingerprint:
+        return None
+
+    collected = report.get("collected_test_ids")
+    results = report.get("test_results")
+    events = report.get("events")
+    targets = report.get("targets")
+    if (
+        not isinstance(collected, list)
+        or sorted(set(collected)) != sorted(set(test_manifest))
+        or len(collected) != len(set(collected))
+        or not isinstance(results, dict)
+        or set(results) != set(collected)
+        or any(status not in {"PASSED", "FAILED", "SKIPPED"} for status in results.values())
+        or not isinstance(events, list)
+        or not isinstance(targets, list)
+    ):
+        return None
+
+    def _current_hash(relative_path: str) -> str:
+        candidate = os.path.realpath(os.path.join(workspace_dir, relative_path))
+        root = os.path.realpath(workspace_dir)
+        if not candidate.startswith(root + os.sep) or not os.path.isfile(candidate):
+            return ""
+        try:
+            return hashlib.sha256(Path(candidate).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    impl_fingerprints = report.get("implementation_fingerprints")
+    test_fingerprints = report.get("test_fingerprints")
+    if not isinstance(impl_fingerprints, dict) or not isinstance(test_fingerprints, dict):
+        return None
+    normalized_impl = {path.lstrip("./") for path in impl_paths}
+    if not impl_fingerprints or not test_fingerprints:
+        return None
+    if any(
+        path not in normalized_impl or value != _current_hash(path)
+        for path, value in impl_fingerprints.items()
+    ):
+        return None
+    test_paths = {node.split("::", 1)[0].lstrip("./") for node in test_manifest}
+    if any(
+        path not in test_paths or value != _current_hash(path)
+        for path, value in test_fingerprints.items()
+    ):
+        return None
+
+    allowed_symbols = {symbol.split(".")[-1].lower() for symbol in target_symbols}
+    allowed_impl_paths = normalized_impl
+    valid_targets: set[tuple[str, str]] = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            return None
+        path, symbol = target.get("path"), target.get("symbol")
+        if (
+            not isinstance(path, str)
+            or not isinstance(symbol, str)
+            or path not in allowed_impl_paths
+            or symbol.lower() not in allowed_symbols
+        ):
+            return None
+        valid_targets.add((path, symbol))
+    if not valid_targets:
+        return None
+
+    static_tests = {
+        test["node_id"]: test
+        for analysis in file_analyses
+        for test in analysis.get("per_test", [])
+    }
+    target_nodes: set[str] = set()
+    assertion_nodes: set[str] = set()
+    expected_assertion_nodes: set[str] = set()
+    expected_assertion_events: set[tuple[str, int]] = set()
+    for event in events:
+        if not isinstance(event, dict):
+            return None
+        node_id = event.get("node_id")
+        if node_id not in results or node_id not in static_tests:
+            return None
+        if event.get("kind") == "RUNTIME_TARGET_EVENT":
+            path, symbol = event.get("path"), event.get("symbol")
+            if (path, symbol) not in valid_targets or not static_tests[node_id].get("static_call_present"):
+                return None
+            target_nodes.add(node_id)
+        elif event.get("kind") == "ASSERTION_EVENT":
+            path, line = event.get("path"), event.get("line")
+            if isinstance(line, bool) or not isinstance(line, int):
+                return None
+            test_path = node_id.split("::", 1)[0].lstrip("./")
+            if path != test_path or line not in static_tests[node_id].get("assertion_lines", []):
+                return None
+            assertion_nodes.add(node_id)
+            if line in static_tests[node_id].get("expected_behavior_assertion_lines", []):
+                expected_assertion_nodes.add(node_id)
+                expected_assertion_events.add((node_id, line))
+        else:
+            return None
+
+    return {
+        "test_results": dict(results),
+        "target_nodes": target_nodes,
+        "assertion_nodes": assertion_nodes,
+        "expected_assertion_nodes": expected_assertion_nodes,
+        "expected_assertion_events": expected_assertion_events,
+        "invocation_id": str(report["invocation_id"]),
+        "source_event_id": source_event_id,
+        "implementation_fingerprints": dict(impl_fingerprints),
+        "test_fingerprints": dict(test_fingerprints),
+        "events": list(events),
+    }
 
 
 def evaluate_behavioural_evidence(
@@ -936,13 +1236,11 @@ def evaluate_behavioural_evidence(
     observed_failed_count: int = 0,
     observed_skipped_count: int = 0,
     run_runtime_probes: bool = False,
+    runtime_evidence: dict[str, Any] | None = None,
+    runtime_session_id: str = "",
+    runtime_source_event_id: str = "",
 ) -> dict[str, Any]:
-    """Combine bounded static analysis with result counts from the original test invocation.
-
-    Static syntax is never execution evidence. A direct, unconditional target call is considered
-    executed only when the original runner reports every statically identified test as run with
-    no skips. This deliberately supports a narrow subset and fails closed on uncertain control flow.
-    """
+    """Combine static analysis only with validated events from the original instrumented invocation."""
     crit = criterion or {}
     spec = crit.get("spec") if isinstance(crit.get("spec"), dict) else crit
     cscope = str(spec.get("criterion_scope") or "")
@@ -961,6 +1259,12 @@ def evaluate_behavioural_evidence(
         }
     )
     target_symbols = extract_target_symbols(workspace_dir, impl_paths, crit)
+    root = os.path.realpath(workspace_dir)
+    normalized_impl_paths: set[str] = set()
+    for path in impl_paths:
+        candidate = os.path.realpath(path if os.path.isabs(path) else os.path.join(root, path))
+        if candidate.startswith(root + os.sep):
+            normalized_impl_paths.add(os.path.relpath(candidate, root).replace(os.sep, "/"))
     expected_symbol = str(spec.get("expected_behavior_spec", {}).get("symbol") or "") if isinstance(
         spec.get("expected_behavior_spec"), dict
     ) else ""
@@ -982,26 +1286,39 @@ def evaluate_behavioural_evidence(
     behavior_linked = any(test.get("behavior_linked") for test in target_tests)
     expected_assertion = any(test.get("expected_behavior_assertion") for test in target_tests)
     ambiguous = target_symbol_ambiguous or any(test.get("ambiguous_requires_review") for test in active_tests)
-    static_execution_shape_supported = bool(target_tests) and all(
-        test.get("target_call_unconditional") and not test.get("bypasses_target")
-        for test in target_tests
-    ) and not target_symbol_ambiguous
-    run_observed = (
-        observed_tests_executed > 0
-        and observed_tests_executed == observed_passed_count + observed_failed_count
-        and observed_skipped_count == 0
+    oracle = _authoritative_oracle(crit)
+    runtime_trace = _validate_original_runtime_evidence(
+        runtime_evidence,
+        workspace_dir=workspace_dir,
+        session_id=runtime_session_id,
+        source_event_id=runtime_source_event_id,
+        exit_status=exit_status,
+        test_manifest=test_manifest,
+        impl_paths=sorted(normalized_impl_paths),
+        target_symbols=target_symbols,
+        file_analyses=file_analyses,
     )
-    successful_run_observed = run_observed and observed_failed_count == 0 and observed_passed_count > 0
-    test_identity_count_matches = observed_tests_executed == len(active_tests)
-    runtime_execution_observed = bool(
-        run_observed
-        and test_identity_count_matches
-        and static_execution_shape_supported
-        and not bypasses_target
+    runtime_events = runtime_trace or {}
+    target_nodes = set(runtime_events.get("target_nodes") or [])
+    assertion_nodes = set(runtime_events.get("assertion_nodes") or [])
+    expected_assertion_nodes = set(runtime_events.get("expected_assertion_nodes") or [])
+    runtime_execution_observed = bool(target_nodes) and not bypasses_target
+    assertion_observed = bool(assertion_nodes)
+    test_executed = runtime_trace is not None
+    successful_run_observed = bool(
+        test_executed
+        and any(status == "PASSED" for status in runtime_events.get("test_results", {}).values())
     )
-    assertion_observed = bool(run_observed and test_identity_count_matches and assertion_present)
     expected_behavior_verified = bool(
-        successful_run_observed and runtime_execution_observed and assertion_observed and expected_assertion and behavior_linked
+        oracle is not None
+        and runtime_trace is not None
+        and runtime_execution_observed
+        and (target_nodes & expected_assertion_nodes)
+        and any(
+            runtime_events.get("test_results", {}).get(node_id) == "PASSED"
+            for node_id in target_nodes & expected_assertion_nodes
+        )
+        and behavior_linked
     )
 
     defect_discriminated = None
@@ -1016,6 +1333,7 @@ def evaluate_behavioural_evidence(
             test_manifest=test_manifest,
             current_impl_fp=current_impl_fp,
             current_test_fp=current_test_fp,
+            current_runtime_evidence=runtime_events,
         )
         defect_discriminated = historical.get("defect_discriminated")
         baseline_failed = bool(historical.get("baseline_failure_observed"))
@@ -1024,14 +1342,21 @@ def evaluate_behavioural_evidence(
     states: list[str] = []
     if static_call_present:
         states.append("STATIC_CALL_PRESENT")
+    if runtime_trace is not None:
+        states.extend(("ORIGINAL_TEST_RUN_REPORTED", "TEST_IDENTITY_CONFIRMED"))
+        states.append("TEST_EXECUTED")
     if runtime_execution_observed:
         states.append("RUNTIME_EXECUTION_OBSERVED")
     if assertion_present:
+        states.append("ASSERTION_STATICALLY_IDENTIFIED")
+    if assertion_observed:
         states.append("ASSERTION_OBSERVED")
     if behavior_linked:
         states.append("BEHAVIOR_LINKED")
     if expected_behavior_verified:
-        states.append("EXPECTED_BEHAVIOR_VERIFIED")
+        states.extend(("ORACLE_VERIFIED_RESULT", "EXPECTED_BEHAVIOR_VERIFIED"))
+    elif oracle is None:
+        states.append("ORACLE_MISSING")
     if ambiguous:
         states.append("AMBIGUOUS_REQUIRES_REVIEW")
     if not runtime_execution_observed or not expected_behavior_verified or (
@@ -1039,12 +1364,16 @@ def evaluate_behavioural_evidence(
     ):
         states.append("INCOMPLETE")
 
-    if bypasses_target:
-        analysis_status = "INADEQUATE"
-    elif ambiguous:
+    if ambiguous:
         analysis_status = "AMBIGUOUS_REQUIRES_REVIEW"
-    elif not runtime_execution_observed:
-        analysis_status = "INCOMPLETE"
+    elif runtime_evidence is None:
+        analysis_status = "RUNTIME_EVIDENCE_UNAVAILABLE"
+    elif runtime_trace is None:
+        analysis_status = "RUNTIME_EVIDENCE_INCOMPLETE"
+    elif oracle is None:
+        analysis_status = "ORACLE_MISSING"
+    elif bypasses_target or not runtime_execution_observed:
+        analysis_status = "INADEQUATE"
     elif not expected_behavior_verified:
         analysis_status = "INADEQUATE"
     elif require_discrimination and defect_discriminated is not True:
@@ -1054,7 +1383,8 @@ def evaluate_behavioural_evidence(
 
     return {
         "test_identified": bool(test_manifest),
-        "test_executed": bool(run_observed),
+        "test_executed": test_executed,
+        "test_identity_confirmed": runtime_trace is not None,
         "static_call_present": static_call_present,
         "runtime_execution_observed": runtime_execution_observed,
         "assertion_observed": assertion_observed,
@@ -1066,7 +1396,22 @@ def evaluate_behavioural_evidence(
         "require_defect_discrimination": require_discrimination,
         "target_symbols": target_symbols,
         "target_symbol_ambiguous": target_symbol_ambiguous,
-        "exercised_symbols": [],
+        "expected_behavior_oracle_id": str(oracle.get("oracle_id") or "") if oracle else "",
+        "evidence_provenance": "TEST_RUNNER_EVENT" if runtime_trace else "STATIC_ANALYSIS",
+        "runtime_evidence_status": "COMPLETE" if runtime_trace else (
+            "UNAVAILABLE" if runtime_evidence is None else "INCOMPLETE"
+        ),
+        "exercised_symbols": sorted({
+            f"{event['path']}::{event['symbol']}"
+            for event in runtime_events.get("events", [])
+            if event.get("kind") == "RUNTIME_TARGET_EVENT"
+        }),
+        "test_counts": {
+            "executed": observed_tests_executed,
+            "passed": observed_passed_count,
+            "failed": observed_failed_count,
+            "skipped": observed_skipped_count,
+        },
         "checked_expressions": [
             expression
             for analysis in file_analyses
@@ -1075,13 +1420,17 @@ def evaluate_behavioural_evidence(
         "baseline_failure_observed": baseline_failed,
         "corrected_pass_observed": bool(successful_run_observed and expected_behavior_verified),
         "baseline_source": baseline_source,
-        "proof_method": "static_call_plus_original_run_summary" if runtime_execution_observed else "static_inspection_only",
+        "proof_method": "original_instrumented_pytest_invocation" if runtime_trace else "static_inspection_only",
         "analysis_status": analysis_status,
         "ambiguous_indirect": ambiguous,
         "evidence_states": states,
         "notes": (
-            ["No original-run test count matched the statically identified test identity."]
-            if not runtime_execution_observed
-            else (["Test does not assert a supported concrete expected behavior."] if not expected_behavior_verified else [])
+            ["Runtime evidence is unavailable; aggregate counts and static source do not prove execution."]
+            if runtime_evidence is None
+            else (
+                ["Original invocation runtime evidence is incomplete or does not match the current workspace."]
+                if runtime_trace is None
+                else (["No authoritative criterion-bound expected-behavior oracle is available."] if oracle is None else [])
+            )
         ),
     }

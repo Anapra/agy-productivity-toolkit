@@ -212,8 +212,10 @@ class TestStage8DeploymentAndE2E(unittest.TestCase):
             }) + "\n")
 
         resp1 = self._run_stop({"conversationId": "sess-e2e-replay", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp1.get("decision"), "continue")
-        self.assertNotEqual(store.get_objective(obj_id)["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
+        self.assertEqual(resp1, {"decision": "stop"})
+        first_stop_objective = store.get_objective(obj_id)
+        self.assertEqual(first_stop_objective["criteria_readiness"], "NEEDS_CRITERIA")
+        self.assertNotEqual(first_stop_objective["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
 
         # 2. User reports defect WITHOUT repro -> must be USER_REPORTED_UNREPRODUCED (NOT USER_REPRODUCED!)
         with open(tp, "a", encoding="utf-8") as fh:

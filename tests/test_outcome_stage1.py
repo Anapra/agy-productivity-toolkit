@@ -16,6 +16,7 @@ from agy_toolkit.criteria_policy import (
     TaskType,
     derive_acceptance_criteria,
 )
+from agy_toolkit.evidence_ledger import EvidenceLedger
 from agy_toolkit.outcome_store import (
     CriterionState,
     InvalidTransitionError,
@@ -75,11 +76,12 @@ class TestStage1OutcomeTracking(unittest.TestCase):
             workspace_dir=str(self.ws),
         )
         self.assertEqual(res["task_type"], TaskType.BUG_FIX.value)
-        self.assertEqual(res["readiness"], CriteriaReadiness.READY.value)
+        self.assertEqual(res["readiness"], CriteriaReadiness.NEEDS_CRITERIA.value)
         self.assertEqual(res["requirement_provenance"], RequirementProvenance.AGENT_PROPOSED.value)
         self.assertGreaterEqual(len(res["criteria"]), 2)
         self.assertTrue(all(c["provenance"] == RequirementProvenance.AGENT_PROPOSED.value for c in res["criteria"]))
         self.assertTrue(res["verification_plan"].get("required_methods"))
+        self.assertTrue(all(value == "MISSING" for value in res["oracle_readiness"].values()))
 
     def test_3_ambiguous_rounding_requires_clarification_vs_explicit_rounding_ready(self):
         amb = derive_acceptance_criteria("Implement rounding for invoice totals", workspace_dir=str(self.ws))
@@ -91,7 +93,7 @@ class TestStage1OutcomeTracking(unittest.TestCase):
             "Implement half-up rounding to 2 decimal places for invoice totals",
             workspace_dir=str(self.ws),
         )
-        self.assertEqual(unamb["readiness"], CriteriaReadiness.READY.value)
+        self.assertEqual(unamb["readiness"], CriteriaReadiness.NEEDS_CRITERIA.value)
         self.assertGreaterEqual(len(unamb["criteria"]), 1)
 
     def test_4_explicit_user_e2e_criteria_remain_mandatory_across_sessions(self):
@@ -200,11 +202,21 @@ class TestStage1OutcomeTracking(unittest.TestCase):
         with self.assertRaises(RevisionConflictError):
             self.store.transition_objective(obj["objective_id"], ObjectiveLifecycle.NEEDS_WORK, expected_revision=1)
 
-        obj = self.store.update_criterion_state(
-            obj["objective_id"], "c1", CriterionState.VERIFIED, evidence_refs=["ver_001"], expected_revision=2
+        obj = EvidenceLedger(self.store).record_verification(
+            objective_id=obj["objective_id"],
+            criterion_id="c1",
+            method_id="verification_command",
+            method_kind="command_execution",
+            evidence_ref="step:1",
+            exit_status=0,
+            command="true",
         )
+        current_objective = self.store.get_objective(obj["objective_id"])
         obj = self.store.transition_objective(
-            obj["objective_id"], ObjectiveLifecycle.COMPLETED, expected_revision=obj["revision"], reason="All verified"
+            obj["objective_id"],
+            ObjectiveLifecycle.COMPLETED,
+            expected_revision=current_objective["revision"],
+            reason="All verified",
         )
         self.assertEqual(obj["lifecycle_state"], ObjectiveLifecycle.COMPLETED.value)
 

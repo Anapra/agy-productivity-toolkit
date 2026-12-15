@@ -12,7 +12,7 @@ from unittest.mock import patch
 from agy_toolkit import universal_stop_miner
 from agy_toolkit.evidence_ledger import EvidenceLedger, TestProvenance, VerificationMethodKind
 from agy_toolkit.objective_supervisor import InternalDecision, SupervisorDecision, SupervisorState
-from agy_toolkit.outcome_store import CriterionState, ObjectiveLifecycle, OutcomeStore, PersistenceUnavailableError
+from agy_toolkit.outcome_store import ObjectiveLifecycle, OutcomeStore, PersistenceUnavailableError
 
 
 class TestStage7SubstageBLiveStopAuthority(unittest.TestCase):
@@ -67,15 +67,12 @@ class TestStage7SubstageBLiveStopAuthority(unittest.TestCase):
             "agy_toolkit.objective_supervisor.evaluate_outcome",
             wraps=__import__("agy_toolkit.objective_supervisor", fromlist=["evaluate_outcome"]).evaluate_outcome,
         ) as m_outcome:
-            # First turn creates objective; force its criterion STALE in OutcomeStore
+            # First turn creates an objective whose generated criterion has no approved oracle.
             from agy_toolkit.objective_guard import resolve_or_create_session_contract
 
             contract, _, _ = resolve_or_create_session_contract(
                 {"conversationId": "conv-b1", "cwd": str(self.ws), "workspacePaths": [str(self.ws)], "lastUserInput": "Fix parser bug"},
                 str(self.ws),
-            )
-            self.store.update_criterion_state(
-                contract["objective_id"], contract["derived_criteria"][0]["criterion_id"], CriterionState.STALE
             )
 
             out = self._run_stop({
@@ -89,12 +86,11 @@ class TestStage7SubstageBLiveStopAuthority(unittest.TestCase):
 
         self.assertEqual(m_legacy.call_count, 0)
         self.assertEqual(m_outcome.call_count, 1)
-        self.assertEqual(out["decision"], "continue")
-        self.assertIn("STALE_VERIFICATION", out["reason"])
+        self.assertEqual(out, {"decision": "stop"})
 
         obj = self.store.get_objective(contract["objective_id"])
-        self.assertEqual(obj["last_decision"], InternalDecision.REDIRECT_VERIFICATION.value)
-        self.assertEqual(obj["last_host_response"]["decision"], "continue")
+        self.assertEqual(obj["criteria_readiness"], "NEEDS_CRITERIA")
+        self.assertEqual(obj["last_decision"], InternalDecision.BLOCK_UNVERIFIED.value)
 
     def test_blocked_disproven_and_missing_store_state_fail_closed(self):
         tp = self.cli_home / "brain" / "conv-b2" / "transcript_full.jsonl"

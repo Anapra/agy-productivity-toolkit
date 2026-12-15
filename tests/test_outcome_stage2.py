@@ -69,14 +69,16 @@ class TestStage2EvidenceLedger(unittest.TestCase):
             criteria=[
                 {
                     "criterion_id": "c_app",
-                    "description": "app tests pass",
-                    "criterion_type": "unit_tests",
+                    "description": "app verification command exits successfully",
+                    "criterion_type": "command_exit_code",
+                    "required_level": 2,
                     "watched_paths": ["app.py", "tests/test_app.py"],
                 },
                 {
                     "criterion_id": "c_other",
-                    "description": "other tests pass",
-                    "criterion_type": "unit_tests",
+                    "description": "other verification command exits successfully",
+                    "criterion_type": "command_exit_code",
+                    "required_level": 2,
                     "watched_paths": ["other.py"],
                 },
             ],
@@ -109,7 +111,7 @@ class TestStage2EvidenceLedger(unittest.TestCase):
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
         self.assertEqual(v_app["evidence_status"], EvidenceStatus.VALID.value)
-        self.assertEqual(v_app["verification_level"], int(VerificationLevel.CRITERION_VERIFIED))
+        self.assertEqual(v_app["verification_level"], int(VerificationLevel.COMMAND_EXITED_ZERO))
 
         cs_other = compute_change_set(str(self.ws), watched_paths=["other.py"])
         v_other = self.ledger.record_verification(
@@ -264,8 +266,8 @@ class TestStage2EvidenceLedger(unittest.TestCase):
             provenance=TestProvenance.USER_PROVIDED_TEST.value,
         )
         self.assertEqual(v_user["provenance"], TestProvenance.USER_PROVIDED_TEST.value)
-        self.assertEqual(v_user["evidence_status"], EvidenceStatus.VALID.value)
-        self.assertEqual(self.store.get_objective(obj["objective_id"])["criteria"][0]["state"], CriterionState.VERIFIED.value)
+        self.assertEqual(v_user["evidence_status"], EvidenceStatus.INADEQUATE.value)
+        self.assertNotEqual(self.store.get_objective(obj["objective_id"])["criteria"][0]["state"], CriterionState.VERIFIED.value)
 
     def test_11_dry_run_cannot_satisfy_live_e2e(self):
         obj = self.store.create_objective(

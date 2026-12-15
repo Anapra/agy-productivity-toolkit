@@ -117,6 +117,12 @@ This framework began as a personal productivity project after starting on Gemini
 4. **Efficiency & Observability (`hook_telemetry.py`, `hook_latency_report.py`, `efficiency_advisor.py`, `learning_quality_report.py`):** Zero-PII scalar event logs (`0600` atomic rotation), P50/P95 budget audits, capability-gated friction tips, and post-promotion repeat-correction tracking.
 5. **Model Intelligence (`eval_models.py`, `model_router.py`, `agy_routed.py`):** Disposable `mkdtemp()` workspaces, `AGY_DISABLE_HOOKS=1` hook suppression, sanitized subprocess env, optional `--isolation agy-sandbox|unshare-net`, `auto_approve_command` verified read-only shell exploration, quality-first calibration with `report_sha256` provenance, and headless/interactive routing.
 
+### Outcome Verification Integrity
+
+The Stop hook does not treat a successful command, a passing-test count, or static test source as proof of the requested behavior. Behavioral completion requires an explicitly approved expected-behavior oracle bound to the criterion, plus runtime target and assertion events captured during the original, opt-in instrumented pytest invocation (`agy_toolkit.pytest_evidence_plugin`). PostToolUse binds that report to the host tool call and session; the Outcome Store persists the criterion, objective, workspace, test, implementation, oracle, and source-event identities, and rejects replayed events. Bug-fix discrimination additionally requires a matching original-run assertion failure against a different implementation while the oracle, criterion, and tests remain unchanged.
+
+This is a same-user trust boundary, not cryptographic attestation: a process running as the same OS user may forge local reports or state. Runtime instrumentation currently supports Python pytest workspaces; unsupported or uninstrumented verification remains unresolved and cannot authorize behavioral completion.
+
 ### Module Reference & Security
 
 | # | Capability | Module(s) | Key Mechanism |

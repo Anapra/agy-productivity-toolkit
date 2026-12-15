@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from agy_toolkit.outcome_store import CriterionState, OutcomeStore, OutcomeStoreError, RevisionConflictError
+from agy_toolkit.evidence_envelope import (
+    EvidenceEnvelope,
+    EvidenceProvenance,
+    fingerprint_workspace,
+    new_evidence_id,
+    stable_fingerprint,
+)
 
 
 class VerificationLevel(IntEnum):
@@ -512,10 +519,15 @@ def inspect_test_execution(
     current_test_fp: str = "",
     objective_id: str = "",
     run_runtime_probes: bool = False,
+    runtime_evidence: dict[str, Any] | None = None,
+    runtime_session_id: str = "",
+    runtime_source_event_id: str = "",
+    objective_revision: int = 0,
 ) -> dict[str, Any]:
     """Inspect test files and original-run results for criterion-linked behavioural evidence."""
     from agy_toolkit.behavioural_verifier import (
         analyze_python_test_file_behaviour,
+        criterion_identity_fingerprint,
         evaluate_behavioural_evidence,
         extract_target_symbols,
     )
@@ -629,6 +641,9 @@ def inspect_test_execution(
             observed_failed_count=observed_failed_count,
             observed_skipped_count=observed_skipped_count,
             run_runtime_probes=run_runtime_probes,
+            runtime_evidence=runtime_evidence,
+            runtime_session_id=runtime_session_id,
+            runtime_source_event_id=runtime_source_event_id,
         )
         if not behavioural_evidence.get("target_exercised") and correlated:
             corr_reason = "target_not_exercised"
@@ -658,6 +673,66 @@ def inspect_test_execution(
             "notes": ["No inspectable workspace test files matched the executed command."],
         }
 
+    evidence_envelope: EvidenceEnvelope | None = None
+    if (
+        inspected_file_count > 0
+        and behavioural_evidence.get("runtime_evidence_status") == "COMPLETE"
+        and isinstance(runtime_evidence, dict)
+        and objective_id
+        and objective_revision > 0
+        and runtime_session_id
+        and runtime_source_event_id
+    ):
+        criterion_revision = int(crit.get("revision") or 0)
+        if criterion_revision > 0:
+            evidence_envelope = EvidenceEnvelope._issue_from_runtime_pipeline(
+                evidence_id=new_evidence_id(),
+                schema_version=1,
+                source_type="TEST_RUNNER_EVENT",
+                source_event_id=runtime_source_event_id,
+                invocation_id=str(runtime_evidence.get("invocation_id") or ""),
+                session_id=runtime_session_id,
+                workspace_fingerprint=fingerprint_workspace(ws_real),
+                objective_id=objective_id,
+                objective_revision=objective_revision,
+                criterion_id=str(crit.get("criterion_id") or ""),
+                criterion_revision=criterion_revision,
+                criterion_spec_fingerprint=criterion_identity_fingerprint(crit),
+                oracle_id=str(behavioural_evidence.get("expected_behavior_oracle_id") or ""),
+                oracle_revision=criterion_revision if behavioural_evidence.get("expected_behavior_oracle_id") else 0,
+                test_identity=tuple(runtime_evidence.get("collected_test_ids") or []),
+                test_fingerprint=stable_fingerprint(runtime_evidence.get("test_fingerprints") or {}),
+                implementation_fingerprint=stable_fingerprint(
+                    runtime_evidence.get("implementation_fingerprints") or {}
+                ),
+                test_file_fingerprints={
+                    str(path): str(fingerprint)
+                    for path, fingerprint in runtime_evidence.get("test_fingerprints", {}).items()
+                },
+                implementation_file_fingerprints={
+                    str(path): str(fingerprint)
+                    for path, fingerprint in runtime_evidence.get("implementation_fingerprints", {}).items()
+                },
+                execution_sequence=int(float(runtime_evidence.get("host_observed_at") or 0.0) * 1_000_000),
+                observed_events=tuple(
+                    dict(event) for event in runtime_evidence.get("events", [])
+                    if isinstance(event, dict)
+                ),
+                provenance=EvidenceProvenance.TEST_RUNNER_EVENT,
+                observation_completeness="COMPLETE",
+                trust_boundary=str(runtime_evidence.get("trust_boundary") or ""),
+                derived_attributes={
+                    key: behavioural_evidence.get(key)
+                    for key in (
+                        "runtime_execution_observed",
+                        "assertion_observed",
+                        "behavior_linked",
+                        "expected_behavior_verified",
+                        "defect_discriminated",
+                    )
+                },
+            )
+
     return {
         "test_manifest": all_manifest,
         "executed_test_files": executed_files,
@@ -668,6 +743,7 @@ def inspect_test_execution(
         "correlation_reason": corr_reason,
         "inspected_file_count": inspected_file_count,
         "behavioural_evidence": behavioural_evidence,
+        "evidence_envelope": evidence_envelope,
     }
 
 
@@ -1017,6 +1093,7 @@ class EvidenceLedger:
         input_expected: dict[str, Any] | None = None,
         mock_info: dict[str, Any] | None = None,
         behavioural_evidence: dict[str, Any] | None = None,
+        evidence_envelope: EvidenceEnvelope | None = None,
         impl_fingerprint: str = "",
         test_fingerprint: str = "",
         verification_scope: str = "",
@@ -1125,19 +1202,37 @@ class EvidenceLedger:
                 }
 
             req_disc = _policy_requires_defect_discrimination(crit_meta, method_kind)
-            is_cmd_only = method_kind in (
+            command_criterion = str(crit_meta.get("criterion_type") or "") in {
+                "command_execution",
+                "command_exit_code",
+            }
+            is_cmd_only = command_criterion or method_kind in (
                 VerificationMethodKind.COMMAND_EXECUTION.value,
                 VerificationMethodKind.STATIC_ANALYSIS.value,
             )
+            is_test_method = not command_criterion and method_kind in {
+                VerificationMethodKind.UNIT_TESTS.value,
+                VerificationMethodKind.PROJECT_ACCEPTANCE_TESTS.value,
+                VerificationMethodKind.REGRESSION_TESTS.value,
+                VerificationMethodKind.INTEGRATION_TESTS.value,
+                VerificationMethodKind.E2E_TESTS.value,
+                VerificationMethodKind.DATA_RECONCILIATION.value,
+                VerificationMethodKind.SECURITY_CHECKS.value,
+            }
             default_req_level = (
                 int(VerificationLevel.COMMAND_EXITED_ZERO)
                 if is_cmd_only
                 else (int(VerificationLevel.DEFECT_DISCRIMINATED) if req_disc else int(VerificationLevel.BEHAVIOUR_CHECKED))
             )
             crit_req_level = int(crit_spec.get("required_level") or default_req_level)
+            assessment_method_kind = (
+                VerificationMethodKind.COMMAND_EXECUTION.value
+                if command_criterion and crit_req_level <= int(VerificationLevel.COMMAND_EXITED_ZERO)
+                else method_kind
+            )
 
             level, status, summary_reason = assess_verification_adequacy(
-                method_kind=method_kind,
+                method_kind=assessment_method_kind,
                 exit_status=exit_status,
                 command=command,
                 output=output,
@@ -1156,6 +1251,88 @@ class EvidenceLedger:
                 require_live_e2e=bool(obj.get("require_live_e2e")),
                 expect_output=expect_output,
             )
+
+            envelope = evidence_envelope
+            envelope_is_bound = False
+            if envelope is not None:
+                from agy_toolkit.behavioural_verifier import criterion_identity_fingerprint
+
+                oracle_id = str(evidence_payload.get("expected_behavior_oracle_id") or "")
+                derived = envelope.derived_attributes
+                objective_revision_is_current = envelope.objective_revision == cur_rev
+                if envelope.objective_revision < cur_rev:
+                    intermediate_events = conn.execute(
+                        "SELECT objective_revision, event_type, payload_json FROM objective_events "
+                        "WHERE objective_id = ? AND objective_revision > ? AND objective_revision <= ? "
+                        "ORDER BY objective_revision ASC",
+                        (objective_id, envelope.objective_revision, cur_rev),
+                    ).fetchall()
+                    objective_revision_is_current = len(intermediate_events) == (
+                        cur_rev - envelope.objective_revision
+                    ) and all(
+                        str(event["event_type"]) == "VERIFICATION_RECORDED"
+                        and str(json.loads(event["payload_json"] or "{}").get("source_event_id") or "")
+                        == envelope.source_event_id
+                        for event in intermediate_events
+                    )
+                envelope_is_bound = bool(
+                    envelope.pipeline_issued
+                    and envelope.schema_version == 1
+                    and envelope.provenance == EvidenceProvenance.TEST_RUNNER_EVENT
+                    and envelope.source_type == EvidenceProvenance.TEST_RUNNER_EVENT.value
+                    and envelope.observation_completeness == "COMPLETE"
+                    and envelope.trust_boundary == "host_dispatched_post_tool_same_user_process"
+                    and envelope.source_event_id
+                    and envelope.invocation_id
+                    and envelope.session_id == session_id
+                    and envelope.objective_id == objective_id
+                    and objective_revision_is_current
+                    and envelope.criterion_id == criterion_id
+                    and envelope.criterion_revision == int(crow["revision"])
+                    and envelope.criterion_spec_fingerprint == criterion_identity_fingerprint(crit_meta)
+                    and envelope.workspace_fingerprint == fingerprint_workspace(os.path.realpath(str(obj.get("workspace") or "")))
+                    and bool(envelope.test_fingerprint)
+                    and bool(envelope.implementation_fingerprint)
+                    and bool(envelope.test_file_fingerprints)
+                    and bool(envelope.implementation_file_fingerprints)
+                    and envelope.oracle_id == oracle_id
+                    and envelope.oracle_revision == (int(crow["revision"]) if oracle_id else 0)
+                    and bool(envelope.test_identity)
+                    and bool(envelope.observed_events)
+                    and all(
+                        derived.get(key) == evidence_payload.get(key)
+                        for key in (
+                            "runtime_execution_observed",
+                            "assertion_observed",
+                            "behavior_linked",
+                            "expected_behavior_verified",
+                            "defect_discriminated",
+                        )
+                    )
+                )
+                if envelope_is_bound:
+                    replay = conn.execute(
+                        "SELECT verification_id FROM verification_records "
+                        "WHERE objective_id = ? AND criterion_id = ? AND source_event_id = ?",
+                        (objective_id, criterion_id, envelope.source_event_id),
+                    ).fetchone()
+                    if replay:
+                        raise OutcomeStoreError(
+                            f"Verification evidence source event already consumed: {envelope.source_event_id}"
+                        )
+            if status == EvidenceStatus.VALID and is_test_method:
+                oracle_id = str(evidence_payload.get("expected_behavior_oracle_id") or "")
+                proof_is_adequate = bool(
+                    envelope_is_bound
+                    and oracle_id
+                    and evidence_payload.get("runtime_execution_observed") is True
+                    and evidence_payload.get("assertion_observed") is True
+                    and evidence_payload.get("behavior_linked") is True
+                    and evidence_payload.get("expected_behavior_verified") is True
+                )
+                if not proof_is_adequate:
+                    status = EvidenceStatus.INADEQUATE
+                    summary_reason = "Test verification lacks pipeline-issued, criterion-bound original-run evidence"
 
             # Check if verification was executed against an outdated implementation fingerprint
             crit_watched = crit_spec.get("watched_paths") or []
@@ -1225,7 +1402,8 @@ class EvidenceLedger:
                     input_expected_json, mock_info_json, impl_fingerprint,
                     test_fingerprint, verification_scope, provenance,
                     verification_level, evidence_status, revision, behavioural_evidence_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    , evidence_envelope_json, source_event_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     ver_id,
@@ -1253,6 +1431,8 @@ class EvidenceLedger:
                     int(level),
                     status.value,
                     json.dumps(evidence_payload),
+                    json.dumps(evidence_envelope.to_dict()) if evidence_envelope else "{}",
+                    evidence_envelope.source_event_id if envelope_is_bound and evidence_envelope else "",
                 ),
             )
 
@@ -1289,7 +1469,7 @@ class EvidenceLedger:
             conn.execute(
                 """
                 UPDATE criteria
-                SET state = ?, evidence_refs_json = ?, revision = revision + 1, updated_at = ?
+                SET state = ?, evidence_refs_json = ?, updated_at = ?
                 WHERE objective_id = ? AND criterion_id = ?
                 """,
                 (next_cstate, json.dumps(refs), now, objective_id, criterion_id),
@@ -1315,6 +1495,7 @@ class EvidenceLedger:
                     "verification_level": int(level),
                     "evidence_status": status.value,
                     "provenance": provenance,
+                    "source_event_id": evidence_envelope.source_event_id if envelope_is_bound and evidence_envelope else "",
                     "reason": summary_reason,
                 },
                 created_at=now,
@@ -1338,10 +1519,12 @@ class EvidenceLedger:
 
     @staticmethod
     def _row_to_verif(r: Any) -> dict[str, Any]:
+        envelope = json.loads(r["evidence_envelope_json"] or "{}") if "evidence_envelope_json" in r.keys() else {}
         return {
             "verification_id": r["verification_id"],
             "objective_id": r["objective_id"],
             "criterion_id": r["criterion_id"],
+            "session_id": str(envelope.get("session_id") or ""),
             "method_id": r["method_id"],
             "method_kind": r["method_kind"],
             "test_manifest": json.loads(r["test_manifest_json"] or "[]"),
@@ -1364,4 +1547,6 @@ class EvidenceLedger:
             "evidence_status": r["evidence_status"],
             "revision": int(r["revision"]),
             "behavioural_evidence": json.loads(r["behavioural_evidence_json"] or "{}") if "behavioural_evidence_json" in r.keys() else {},
+            "evidence_envelope": envelope,
+            "source_event_id": str(r["source_event_id"] or "") if "source_event_id" in r.keys() else "",
         }

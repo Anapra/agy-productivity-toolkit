@@ -14,7 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class ObjectiveLifecycle(str, Enum):
@@ -238,7 +238,9 @@ CREATE TABLE IF NOT EXISTS verification_records (
     verification_level INTEGER NOT NULL,
     evidence_status TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1,
-    behavioural_evidence_json TEXT NOT NULL DEFAULT '{}'
+    behavioural_evidence_json TEXT NOT NULL DEFAULT '{}',
+    evidence_envelope_json TEXT NOT NULL DEFAULT '{}',
+    source_event_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS contradictions (
@@ -317,6 +319,82 @@ def _json_loads_safe(raw: str | None, default: Any) -> Any:
         return json.loads(raw)
     except Exception:
         return default
+
+
+def _criterion_required_level(criterion: dict[str, Any]) -> int:
+    spec = criterion.get("spec") if isinstance(criterion.get("spec"), dict) else criterion
+    try:
+        if spec.get("required_level") is not None:
+            return int(spec["required_level"])
+    except (TypeError, ValueError):
+        pass
+    if spec.get("require_defect_discrimination") or spec.get("criterion_scope") == "defect_regression":
+        return 6
+    criterion_type = str(criterion.get("criterion_type") or "")
+    return 2 if criterion_type in {"command_execution", "command_exit_code", "static_analysis"} else 5
+
+
+def _has_authoritative_verification(
+    conn: sqlite3.Connection,
+    objective: dict[str, Any],
+    criterion: dict[str, Any],
+    *,
+    evidence_refs: list[str] | None = None,
+) -> bool:
+    criterion_id = str(criterion.get("criterion_id") or "")
+    spec = criterion.get("spec") if isinstance(criterion.get("spec"), dict) else criterion
+    revision = int(criterion.get("revision") or 0)
+    required_level = _criterion_required_level(criterion)
+    refs = set(evidence_refs or [])
+    rows = conn.execute(
+        "SELECT verification_id, verification_level, behavioural_evidence_json, "
+        "evidence_envelope_json, source_event_id FROM verification_records "
+        "WHERE objective_id = ? AND criterion_id = ? AND evidence_status = 'VALID' "
+        "AND verification_level >= ? ORDER BY sequence_num DESC",
+        (objective["objective_id"], criterion_id, required_level),
+    ).fetchall()
+    workspace_fingerprint = hashlib.sha256(
+        os.path.realpath(str(objective.get("workspace") or "")).encode("utf-8")
+    ).hexdigest()
+    expected_oracle = spec.get("expected_behavior_spec")
+    expected_oracle_id = str(expected_oracle.get("oracle_id") or "") if isinstance(expected_oracle, dict) else ""
+    for row in rows:
+        verification_id = str(row["verification_id"])
+        if refs and verification_id not in refs:
+            continue
+        if required_level < 3:
+            return True
+        envelope = _json_loads_safe(row["evidence_envelope_json"], {})
+        behavioural = _json_loads_safe(row["behavioural_evidence_json"], {})
+        derived = envelope.get("derived_attributes") if isinstance(envelope, dict) else None
+        if not isinstance(envelope, dict) or not isinstance(derived, dict):
+            continue
+        if (
+            not row["source_event_id"]
+            or envelope.get("source_event_id") != row["source_event_id"]
+            or envelope.get("provenance") != "TEST_RUNNER_EVENT"
+            or envelope.get("source_type") != "TEST_RUNNER_EVENT"
+            or envelope.get("observation_completeness") != "COMPLETE"
+            or envelope.get("trust_boundary") != "host_dispatched_post_tool_same_user_process"
+            or envelope.get("objective_id") != objective["objective_id"]
+            or envelope.get("criterion_id") != criterion_id
+            or envelope.get("criterion_revision") != revision
+            or envelope.get("criterion_spec_fingerprint") != behavioural.get("criterion_spec_fingerprint")
+            or envelope.get("workspace_fingerprint") != workspace_fingerprint
+            or not envelope.get("session_id")
+            or envelope.get("session_id") not in objective.get("associated_sessions", [])
+            or envelope.get("oracle_id") != expected_oracle_id
+            or envelope.get("oracle_revision") != (revision if expected_oracle_id else 0)
+            or derived.get("runtime_execution_observed") is not True
+            or derived.get("assertion_observed") is not True
+            or derived.get("behavior_linked") is not True
+            or derived.get("expected_behavior_verified") is not True
+        ):
+            continue
+        if required_level >= 6 and derived.get("defect_discriminated") is not True:
+            continue
+        return True
+    return False
 
 
 _INITIALIZED_DB_PATHS: set[str] = set()
@@ -407,6 +485,19 @@ class OutcomeStore:
                 conn.execute(
                     "ALTER TABLE verification_records ADD COLUMN behavioural_evidence_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            if "evidence_envelope_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE verification_records ADD COLUMN evidence_envelope_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "source_event_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE verification_records ADD COLUMN source_event_id TEXT NOT NULL DEFAULT ''"
+                )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_verification_source_event "
+                "ON verification_records(objective_id, criterion_id, source_event_id) "
+                "WHERE source_event_id != ''"
+            )
             row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
             cur_v = int(row["v"]) if row and row["v"] is not None else 0
             if cur_v < 1:
@@ -417,7 +508,7 @@ class OutcomeStore:
             if cur_v < SCHEMA_VERSION:
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_migrations (version, applied_at, notes) VALUES (?, ?, ?)",
-                    (SCHEMA_VERSION, time.time(), "Add behavioural_evidence_json to verification_records"),
+                    (SCHEMA_VERSION, time.time(), "Persist provenance-bound verification evidence envelopes"),
                 )
 
     def _append_event(
@@ -489,6 +580,8 @@ class OutcomeStore:
         now = time.time()
         obj_id = objective_id or f"obj_{uuid.uuid4().hex[:12]}"
         lc = ObjectiveLifecycle(lifecycle_state).value
+        if lc == ObjectiveLifecycle.COMPLETED.value:
+            raise InvalidTransitionError("Cannot create an objective in COMPLETED state")
         sessions = [session_id] if session_id else []
         targets = permitted_targets if permitted_targets else [self.workspace]
 
@@ -557,6 +650,8 @@ class OutcomeStore:
                 prov = str(crit.get("provenance") or requirement_provenance)
                 mandatory = 1 if crit.get("mandatory", True) else 0
                 cstate = CriterionState(str(crit.get("state") or CriterionState.PENDING.value)).value
+                if cstate == CriterionState.VERIFIED.value:
+                    raise InvalidTransitionError("Criteria must be verified by the evidence ledger")
                 ev_refs = list(crit.get("evidence_refs") or [])
                 conn.execute(
                     """
@@ -787,9 +882,16 @@ class OutcomeStore:
                 mandatory_criteria = [c for c in obj["criteria"] if c.get("mandatory", True)]
                 if not mandatory_criteria:
                     raise InvalidTransitionError("Cannot complete objective with zero mandatory criteria")
-                unmet = [c["criterion_id"] for c in mandatory_criteria if c["state"] != CriterionState.VERIFIED.value]
+                unmet = [
+                    c["criterion_id"]
+                    for c in mandatory_criteria
+                    if c["state"] != CriterionState.VERIFIED.value
+                    or not _has_authoritative_verification(conn, obj, c)
+                ]
                 if unmet:
-                    raise InvalidTransitionError(f"Cannot complete objective with unverified mandatory criteria: {unmet}")
+                    raise InvalidTransitionError(
+                        f"Cannot complete objective without current authoritative verification: {unmet}"
+                    )
 
             new_rev = cur_rev + 1
             comp_reason = reason if target == ObjectiveLifecycle.COMPLETED else obj["completion_reason"]
@@ -878,6 +980,8 @@ class OutcomeStore:
                 prov = str(crit.get("provenance") or "AGENT_PROPOSED")
                 mandatory = 1 if crit.get("mandatory", True) else 0
                 cstate = CriterionState(str(crit.get("state") or CriterionState.PENDING.value)).value
+                if cstate == CriterionState.VERIFIED.value:
+                    raise InvalidTransitionError("Criteria must be verified by the evidence ledger")
                 ev_refs = list(crit.get("evidence_refs") or [])
                 conn.execute(
                     """
@@ -961,6 +1065,25 @@ class OutcomeStore:
             for ref in evidence_refs or []:
                 if ref and ref not in merged_refs:
                     merged_refs.append(ref)
+            if target == CriterionState.VERIFIED and not _has_authoritative_verification(
+                conn,
+                obj,
+                {
+                    "criterion_id": criterion_id,
+                    "criterion_type": str(
+                        next((c.get("criterion_type") for c in obj["criteria"] if c.get("criterion_id") == criterion_id), "")
+                    ),
+                    "spec": json.loads(
+                        conn.execute(
+                            "SELECT spec_json FROM criteria WHERE objective_id = ? AND criterion_id = ?",
+                            (objective_id, criterion_id),
+                        ).fetchone()["spec_json"] or "{}"
+                    ),
+                    "revision": cur_crev,
+                },
+                evidence_refs=merged_refs,
+            ):
+                raise InvalidTransitionError("Criteria must reference valid authoritative verification evidence")
 
             conn.execute(
                 """

@@ -553,6 +553,73 @@ def _default_criteria_for_task_type(
     return [], questions, {}
 
 
+def _bind_approved_behavior_oracles(criteria: list[dict[str, Any]]) -> tuple[dict[str, str], list[str]]:
+    """Bind explicitly approved behavior oracles to their initial criterion revision."""
+    from agy_toolkit.behavioural_verifier import criterion_identity_fingerprint
+
+    behavioral_types = {
+        "unit_tests",
+        "project_acceptance_tests",
+        "regression_tests",
+        "integration_tests",
+        "e2e_tests",
+        "data_reconciliation",
+        "security_checks",
+    }
+    readiness: dict[str, str] = {}
+    unresolved: list[str] = []
+    for criterion in criteria:
+        criterion_id = str(criterion.get("criterion_id") or "")
+        criterion_type = str(criterion.get("criterion_type") or criterion.get("type") or "")
+        if criterion_type not in behavioral_types or criterion.get("mandatory", True) is False:
+            continue
+        oracle = criterion.get("expected_behavior_spec")
+        if not isinstance(oracle, dict):
+            readiness[criterion_id] = "MISSING"
+            unresolved.append(criterion_id)
+            continue
+        bound_oracle = dict(oracle)
+        oracle_provenance = str(bound_oracle.get("provenance") or "")
+        criterion_provenance = str(criterion.get("provenance") or "")
+        provenance_matches = (
+            oracle_provenance in {"USER_EXPLICIT", "USER_APPROVED"}
+            if criterion_provenance == RequirementProvenance.USER_EXPLICIT.value
+            else oracle_provenance == RequirementProvenance.PROJECT_SPEC.value
+            if criterion_provenance == RequirementProvenance.PROJECT_SPEC.value
+            else oracle_provenance == "USER_APPROVED"
+        )
+        oracle_kind = str(bound_oracle.get("kind") or "")
+        oracle_shape_valid = (
+            oracle_kind == "raises" and bool(str(bound_oracle.get("exception_type") or "").strip())
+        ) or (
+            oracle_kind in {"return_value", "comparison", "side_effect"}
+            and "value" in bound_oracle
+        )
+        if (
+            not provenance_matches
+            or bound_oracle.get("approval_status") != "APPROVED"
+            or not str(bound_oracle.get("oracle_id") or "").strip()
+            or not str(bound_oracle.get("source_ref") or "").strip()
+            or not oracle_shape_valid
+        ):
+            readiness[criterion_id] = "UNAPPROVED"
+            unresolved.append(criterion_id)
+            continue
+        bound_oracle["criterion_id"] = criterion_id
+        bound_oracle["criterion_revision"] = 1
+        criterion["expected_behavior_spec"] = bound_oracle
+        bound_oracle["criterion_spec_fingerprint"] = criterion_identity_fingerprint({
+            "criterion_id": criterion_id,
+            "description": criterion.get("description"),
+            "criterion_type": criterion_type,
+            "provenance": criterion.get("provenance"),
+            "revision": 1,
+            "spec": dict(criterion),
+        })
+        readiness[criterion_id] = "APPROVED"
+    return readiness, unresolved
+
+
 def derive_acceptance_criteria(
     requirements_text: str,
     *,
@@ -637,6 +704,7 @@ def derive_acceptance_criteria(
         derived_plan = base_plan
 
     combined_criteria = user_criteria + spec_list + proposed_criteria
+    oracle_readiness, unresolved_oracle_criteria = _bind_approved_behavior_oracles(combined_criteria)
     verification_plan = explicit_verification_plan if explicit_verification_plan is not None else derived_plan
 
     if high_risk and not is_authorized:
@@ -651,6 +719,16 @@ def derive_acceptance_criteria(
         readiness = CriteriaReadiness.VERIFICATION_PLAN_MISSING
     else:
         readiness = CriteriaReadiness.READY
+
+    if unresolved_oracle_criteria:
+        if readiness == CriteriaReadiness.READY:
+            readiness = CriteriaReadiness.NEEDS_CRITERIA
+        for criterion_id in unresolved_oracle_criteria:
+            question = (
+                f"Criterion '{criterion_id}' needs an explicitly approved, criterion-bound expected-behaviour oracle."
+            )
+            if question not in questions:
+                questions.append(question)
 
     if user_criteria:
         overall_prov = RequirementProvenance.USER_EXPLICIT.value
@@ -669,6 +747,7 @@ def derive_acceptance_criteria(
         "requires_authorization": high_risk and not is_authorized,
         "authorization_reason": auth_reason if high_risk else "not_required",
         "criteria": combined_criteria,
+        "oracle_readiness": oracle_readiness,
         "verification_plan": verification_plan if isinstance(verification_plan, dict) else {},
         "clarification_questions": questions,
     }

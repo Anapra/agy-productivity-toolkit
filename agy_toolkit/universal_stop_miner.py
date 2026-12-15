@@ -153,7 +153,6 @@ def _correlate_post_tool_records(
 
         obs_entry: dict[str, Any] = {
             "source": "post_tool_use",
-            "trusted_host_verified": True,
             "tool_name": tname,
             "tool_call_id": tcid,
             "outcome": outcome,
@@ -163,6 +162,19 @@ def _correlate_post_tool_records(
             "changed_paths": list(rec.get("changed_paths") or []),
             "ts": float(ts) if isinstance(ts, (int, float)) else 0.0,
         }
+        runtime_evidence = rec.get("runtime_evidence")
+        if (
+            isinstance(runtime_evidence, dict)
+            and runtime_evidence.get("provenance") == "TEST_RUNNER_EVENT"
+            and runtime_evidence.get("session_id") == session_id
+            and runtime_evidence.get("host_tool_call_id") == tcid
+            and runtime_evidence.get("source_event_id") == f"post_tool:{tcid}"
+            and runtime_evidence.get("workspace_fingerprint")
+            == hashlib.sha256(os.path.realpath(workspace).encode("utf-8")).hexdigest()
+        ):
+            obs_entry["runtime_evidence"] = runtime_evidence
+        elif runtime_evidence is not None and "invalid_runtime_evidence_envelope" not in gaps:
+            gaps.append("invalid_runtime_evidence_envelope")
         if step_idx is not None:
             obs_entry["step_index"] = step_idx
         obs_items.append(obs_entry)
@@ -329,7 +341,7 @@ def ingest_runtime_evidence_for_stop(
             t_val = float(ev.get("ts") or 0.0)
             cmd_str = str(ev["command"])
             transcript_cmd_keys.add((s_idx, cmd_str))
-            timeline.append((s_idx, t_val, 1, "verification_cmd", {
+            command_evidence = {
                 "command": cmd_str,
                 "exit_code": ev.get("exit_code"),
                 "output": str(ev.get("output_excerpt") or ""),
@@ -337,7 +349,22 @@ def ingest_runtime_evidence_for_stop(
                 "evidence_ref": f"transcript:{objective_id}:step:{s_idx}:{hashlib.sha256(cmd_str.encode()).hexdigest()[:8]}",
                 "step_index": s_idx,
                 "ts": t_val,
-            }))
+            }
+            matching_ptu = next(
+                (
+                    rec for rec in correlated_ptu
+                    if int(rec.get("step_idx") or 0) == s_idx
+                    and str(rec.get("command_summary") or "") == cmd_str
+                    and isinstance(rec.get("runtime_evidence"), dict)
+                ),
+                None,
+            )
+            if matching_ptu is not None:
+                command_evidence["runtime_evidence"] = matching_ptu["runtime_evidence"]
+                command_evidence["runtime_source_event_id"] = (
+                    f"post_tool:{matching_ptu.get('tool_call_id')}"
+                )
+            timeline.append((s_idx, t_val, 1, "verification_cmd", command_evidence))
     for rec in correlated_ptu:
         if rec.get("tool_name") == "run_command" and rec.get("command_summary"):
             s_idx = int(rec.get("step_idx") or 0) if rec.get("step_idx") is not None else 0
@@ -354,6 +381,8 @@ def ingest_runtime_evidence_for_stop(
                 "evidence_ref": f"ptu:{tcid}",
                 "step_index": s_idx,
                 "ts": t_val,
+                "runtime_evidence": rec.get("runtime_evidence"),
+                "runtime_source_event_id": f"post_tool:{tcid}",
             }))
 
     timeline.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -467,6 +496,10 @@ def ingest_runtime_evidence_for_stop(
                     current_test_fp=test_fp_for_run,
                     objective_id=objective_id,
                     run_runtime_probes=False,
+                    runtime_evidence=item.get("runtime_evidence"),
+                    runtime_session_id=session_id,
+                    runtime_source_event_id=str(item.get("runtime_source_event_id") or ""),
+                    objective_revision=int(cur_obj.get("revision") or 0),
                 )
                 correlated = bool(insp.get("criterion_correlated"))
                 exec_files = list(insp.get("executed_test_files") or [])
@@ -499,6 +532,7 @@ def ingest_runtime_evidence_for_stop(
                     criterion_correlated=correlated,
                     mock_info=eff_mock,
                     behavioural_evidence=eff_behav,
+                    evidence_envelope=insp.get("evidence_envelope"),
                     impl_fingerprint=impl_fp_for_run,
                     test_fingerprint=test_fp_for_run,
                     provenance=item["provenance"],

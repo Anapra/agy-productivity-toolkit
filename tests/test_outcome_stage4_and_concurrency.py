@@ -82,8 +82,13 @@ class TestStage4OutcomeAndConcurrency(unittest.TestCase):
         obj = self.store.create_objective(
             title="Fix math",
             original_requirements="Fix add bug",
-            criteria=[{"criterion_id": "c_unit", "description": "Unit tests pass", "criterion_type": "unit_tests"}],
-            verification_plan={"required_methods": ["unit_tests"]},
+            criteria=[{
+                "criterion_id": "c_unit",
+                "description": "Verification command exits successfully",
+                "criterion_type": "command_exit_code",
+                "required_level": 2,
+            }],
+            verification_plan={"required_methods": ["command_execution"]},
             max_redirects=1,
             session_id="s-23",
         )
@@ -121,19 +126,11 @@ class TestStage4OutcomeAndConcurrency(unittest.TestCase):
         self.ledger.record_verification(
             objective_id=obj["objective_id"],
             criterion_id="c_unit",
-            method_id="pytest_math",
-            method_kind=VerificationMethodKind.UNIT_TESTS.value,
+            method_id="verification_command",
+            method_kind=VerificationMethodKind.COMMAND_EXECUTION.value,
             evidence_ref="step:99",
             exit_status=0,
-            command="pytest tests/test_math.py",
-            output="4 passed in 0.05s",
-            relevant_assertions=2,
-            behavioural_evidence={
-                "target_exercised": True,
-                "runtime_execution_observed": True,
-                "behaviour_checked": True,
-                "expected_behavior_verified": True,
-            },
+            command="true",
             impl_fingerprint=cs["impl_fingerprint"],
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
             session_id="s-23",

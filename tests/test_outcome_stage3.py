@@ -46,46 +46,40 @@ class TestStage3ContradictionMemory(unittest.TestCase):
             title="Fix rounding",
             original_requirements="Fix half-up rounding to 2dp",
             criteria=[
-                {"criterion_id": "c_round", "description": "Rounding passes", "criterion_type": "unit_tests"},
-                {"criterion_id": "c_other", "description": "Other tests pass", "criterion_type": "unit_tests"},
+                {
+                    "criterion_id": "c_round",
+                    "description": "Verification command exits successfully",
+                    "criterion_type": "command_exit_code",
+                    "required_level": 2,
+                },
+                {
+                    "criterion_id": "c_other",
+                    "description": "Independent verification command exits successfully",
+                    "criterion_type": "command_exit_code",
+                    "required_level": 2,
+                },
             ],
-            verification_plan={"required_methods": ["unit_tests"]},
+            verification_plan={"required_methods": ["command_execution"]},
             session_id="sess-1",
         )
         v1 = self.ledger.record_verification(
             objective_id=obj["objective_id"],
             criterion_id="c_round",
-            method_id="pytest_smoke_rounding",
-            method_kind=VerificationMethodKind.UNIT_TESTS.value,
+            method_id="verify_rounding_command",
+            method_kind=VerificationMethodKind.COMMAND_EXECUTION.value,
             evidence_ref="step:10",
             exit_status=0,
-            command="pytest tests/test_smoke.py",
-            output="2 passed in 0.05s",
-            relevant_assertions=1,
-            behavioural_evidence={
-                "target_exercised": True,
-                "runtime_execution_observed": True,
-                "behaviour_checked": True,
-                "expected_behavior_verified": True,
-            },
+            command="true",
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
         self.ledger.record_verification(
             objective_id=obj["objective_id"],
             criterion_id="c_other",
-            method_id="pytest_other",
-            method_kind=VerificationMethodKind.UNIT_TESTS.value,
+            method_id="verify_other_command",
+            method_kind=VerificationMethodKind.COMMAND_EXECUTION.value,
             evidence_ref="step:11",
             exit_status=0,
-            command="pytest tests/test_other.py",
-            output="4 passed in 0.05s",
-            relevant_assertions=1,
-            behavioural_evidence={
-                "target_exercised": True,
-                "runtime_execution_observed": True,
-                "behaviour_checked": True,
-                "expected_behavior_verified": True,
-            },
+            command="true",
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
         self.store.transition_objective(
@@ -133,7 +127,7 @@ class TestStage3ContradictionMemory(unittest.TestCase):
 
         discredited = self.cm.list_discredited_methods(obj_id, criterion_id="c_round")
         self.assertEqual(len(discredited), 1)
-        self.assertEqual(discredited[0]["method_id"], "pytest_smoke_rounding")
+        self.assertEqual(discredited[0]["method_id"], "verify_rounding_command")
         self.assertEqual(discredited[0]["status"], MethodTrustStatus.DISQUALIFIED_FOR_DEFECT.value)
 
         # 16: Survives process restart & new session (fresh OutcomeStore/ContradictionMemory instances)
@@ -149,7 +143,7 @@ class TestStage3ContradictionMemory(unittest.TestCase):
         v_repeat = ledger_restarted.record_verification(
             objective_id=obj_id,
             criterion_id="c_round",
-            method_id="pytest_smoke_rounding",
+            method_id="verify_rounding_command",
             method_kind=VerificationMethodKind.UNIT_TESTS.value,
             evidence_ref="step:30",
             exit_status=0,
@@ -170,7 +164,12 @@ class TestStage3ContradictionMemory(unittest.TestCase):
         other_obj = store_restarted.create_objective(
             title="Other task",
             original_requirements="Fix unrelated CLI",
-            criteria=[{"criterion_id": "c_cli", "description": "CLI tests pass", "criterion_type": "unit_tests"}],
+            criteria=[{
+                "criterion_id": "c_cli",
+                "description": "CLI verification command exits successfully",
+                "criterion_type": "command_exit_code",
+                "required_level": 2,
+            }],
             verification_plan={"required_methods": ["unit_tests"]},
         )
         v_unrelated = ledger_restarted.record_verification(

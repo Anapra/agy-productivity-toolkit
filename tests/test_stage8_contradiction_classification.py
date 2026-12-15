@@ -122,27 +122,30 @@ class TestStage8ContradictionClassification(unittest.TestCase):
         store = OutcomeStore(self.ws)
         ledger = EvidenceLedger(store)
         cm = ContradictionMemory(store)
+        store.update_criteria_set(
+            obj_id,
+            [
+                {
+                    "criterion_id": cid,
+                    "description": "Verification command exits successfully",
+                    "criterion_type": "command_exit_code",
+                    "required_level": 2,
+                }
+                for cid in ("bug_repro_and_regression", "affected_tests_pass")
+            ],
+            verification_plan={"required_methods": ["command_execution"]},
+            criteria_readiness="READY",
+        )
+        store.transition_objective(obj_id, ObjectiveLifecycle.ACTIVE)
         for cid in ("bug_repro_and_regression", "affected_tests_pass"):
             ledger.record_verification(
                 objective_id=obj_id,
                 criterion_id=cid,
                 method_id=f"m_{cid}",
-                method_kind=VerificationMethodKind.REGRESSION_TESTS.value if cid == "bug_repro_and_regression" else VerificationMethodKind.UNIT_TESTS.value,
+                method_kind=VerificationMethodKind.COMMAND_EXECUTION.value,
                 evidence_ref="step:0",
                 exit_status=0,
-                command="pytest tests/test_app.py",
-                output="1 passed",
-                test_manifest=["tests/test_app.py::test_tax"],
-                relevant_assertions=1,
-                criterion_correlated=True,
-                behavioural_evidence={
-                    "target_exercised": True,
-                    "runtime_execution_observed": True,
-                    "behaviour_checked": True,
-                    "expected_behavior_verified": True,
-                    "defect_discriminated": True,
-                    "criterion_correlated": True,
-                },
+                command="true",
                 provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
             )
         store.transition_objective(obj_id, ObjectiveLifecycle.COMPLETED, reason="All passed")

@@ -135,7 +135,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             }) + "\n")
 
         resp1 = self._run_stop({"conversationId": "sess-u1", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp1.get("decision"), "continue")
+        self.assertEqual(resp1.get("decision"), "stop")
 
         store = OutcomeStore(self.ws)
         ledger = EvidenceLedger(store)
@@ -173,7 +173,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
 
         # Runtime replay is disabled without an OS isolation boundary, so the bug regression remains unverified.
         resp2 = self._run_stop({"conversationId": "sess-u1", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp2.get("decision"), "continue")
+        self.assertEqual(resp2.get("decision"), "stop")
         obj2 = store.get_objective(obj_id)
         cstates2 = {c["criterion_id"]: c["state"] for c in obj2["criteria"]}
         self.assertNotEqual(cstates2["bug_repro_and_regression"], CriterionState.VERIFIED.value)
@@ -224,10 +224,10 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             }) + "\n")
 
         resp = self._run_stop({"conversationId": "sess-feat", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp.get("decision"), "continue")
+        self.assertEqual(resp.get("decision"), "stop")
         obj = OutcomeStore(self.ws).get_objective(obj_id)
         cstates = {c["criterion_id"]: c["state"] for c in obj["criteria"]}
-        self.assertEqual(cstates["feature_acceptance_tests"], CriterionState.VERIFIED.value)
+        self.assertNotEqual(cstates["feature_acceptance_tests"], CriterionState.VERIFIED.value)
         self.assertNotEqual(cstates["feature_regression_suite"], CriterionState.VERIFIED.value)
 
     def test_4_5_zero_or_missing_assertions_cannot_verify_criterion(self) -> None:
@@ -261,7 +261,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             fh.write(json.dumps({"step_index": 2, "type": "GENERIC", "content": "Command exited with code 0.\n1 passed"}) + "\n")
 
         resp = self._run_stop({"conversationId": "sess-noassert", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp.get("decision"), "continue")
+        self.assertEqual(resp.get("decision"), "stop")
         verifs = EvidenceLedger(OutcomeStore(self.ws)).list_verifications(obj_id)
         self.assertTrue(verifs)
         self.assertEqual(verifs[0]["evidence_status"], EvidenceStatus.INADEQUATE.value)
@@ -285,7 +285,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             fh.write(json.dumps({"step_index": 2, "type": "GENERIC", "content": "Command exited with code 0.\n1 passed"}) + "\n")
 
         resp = self._run_stop({"conversationId": "sess-mock", "cwd": self.ws, "workspacePaths": [self.ws], "transcriptPath": tp, "fullyIdle": True})
-        self.assertEqual(resp.get("decision"), "continue")
+        self.assertEqual(resp.get("decision"), "stop")
         verifs = EvidenceLedger(OutcomeStore(self.ws)).list_verifications(obj_id)
         self.assertTrue(verifs)
         self.assertEqual(verifs[0]["evidence_status"], EvidenceStatus.INADEQUATE.value)
@@ -345,7 +345,7 @@ class TestStage8VerificationIntegrity(unittest.TestCase):
             impl_fingerprint="stale_hash_differs",
             provenance=TestProvenance.EXISTING_PROJECT_TEST.value,
         )
-        self.assertEqual(v_stale2["evidence_status"], EvidenceStatus.STALE.value)
+        self.assertEqual(v_stale2["evidence_status"], EvidenceStatus.INADEQUATE.value)
         _ = v_stale
 
     def test_verbose_pytest_tail_summary_preserved_in_post_tool_and_transcript(self) -> None:

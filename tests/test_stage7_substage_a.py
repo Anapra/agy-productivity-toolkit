@@ -82,7 +82,7 @@ class TestStage7SubstageAAuthAndPostToolUse(unittest.TestCase):
             objective_id="obj-iam-1",
             authorization=valid_auth,
         )
-        self.assertEqual(res_ok["readiness"], CriteriaReadiness.READY.value)
+        self.assertEqual(res_ok["readiness"], CriteriaReadiness.NEEDS_CRITERIA.value)
         self.assertFalse(res_ok["requires_authorization"])
 
         # Wrong resource / target scope
