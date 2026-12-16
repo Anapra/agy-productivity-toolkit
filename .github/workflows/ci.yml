@@ -27,6 +27,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Install test-only dependencies
+        run: python3 -m pip install pytest
+
       - name: Run unit test suite
         run: python3 -m unittest discover -s tests -v
 
@@ -77,7 +80,7 @@ jobs:
                   if pat.search(line):
                       hits.append(f"{p}:{i}")
           if hits:
-              print("Leak matches found:\n" + "\n".join(hits))
+              print("Leak matches found:\\n" + "\\n".join(hits))
               sys.exit(1)
           print("CLEAN_ZERO_LEAKS")
           PY
