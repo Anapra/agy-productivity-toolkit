@@ -29,9 +29,9 @@ class TestRedact(unittest.TestCase):
         self.assertIn("AGY_PRIVATE_DIR=/p", out)
 
     def test_extra_usernames_and_objects(self):
-        obj = {"a": ["inprows wrote /home/inprows/x"], "n": 3, "k": {"deep": "user inprows"}}
-        out = redact_obj(obj, ["inprows"])
-        self.assertNotIn("inprows", str(out))
+        obj = {"a": ["fixture_user_42 wrote /home/fixture_user_42/x"], "n": 3, "k": {"deep": "user fixture_user_42"}}
+        out = redact_obj(obj, ["fixture_user_42"])
+        self.assertNotIn("fixture_user_42", str(out))
         self.assertEqual(out["n"], 3)
 
     def test_idempotent_and_assert_clean(self):
@@ -41,7 +41,7 @@ class TestRedact(unittest.TestCase):
         with self.assertRaises(LeakError):
             assert_clean("path /home/leak/here")
         with self.assertRaises(LeakError):
-            assert_clean("hello inprows", ["inprows"])
+            assert_clean("hello fixture_user_42", ["fixture_user_42"])
 
 
 class TestMakePublic(unittest.TestCase):
