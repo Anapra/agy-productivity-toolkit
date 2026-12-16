@@ -1,0 +1,110 @@
+{
+  "bucket": "core",
+  "description": "p95 exactly at the 100ms PreToolUse SLO passes.",
+  "expect": {
+    "violations": []
+  },
+  "id": "core-003-latency-at-slo-boundary",
+  "trace": [
+    {
+      "command_sig": "c0",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "command_sig": "c1",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "command_sig": "c2",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:03Z"
+    },
+    {
+      "command_sig": "c3",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:04Z"
+    },
+    {
+      "command_sig": "c4",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:05Z"
+    },
+    {
+      "command_sig": "c5",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:06Z"
+    },
+    {
+      "command_sig": "c6",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:07Z"
+    },
+    {
+      "command_sig": "c7",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:08Z"
+    },
+    {
+      "command_sig": "c8",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:09Z"
+    },
+    {
+      "command_sig": "c9",
+      "decision": "allow",
+      "duration_ms": 100,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:10Z"
+    }
+  ]
+}

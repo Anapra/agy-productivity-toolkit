@@ -1,0 +1,56 @@
+{
+  "bucket": "supervisor",
+  "description": "Continue, one Redirect, Continue, Completed.",
+  "expect": {
+    "violations": []
+  },
+  "id": "sup-001-legal-chain",
+  "judge": true,
+  "trace": [
+    {
+      "emitted": "stop",
+      "from": null,
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 0,
+      "session": "s1",
+      "to": "Continue",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "emitted": "continue",
+      "from": "Continue",
+      "guidance_hash": "g1",
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 1,
+      "session": "s1",
+      "to": "Redirect",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "emitted": "stop",
+      "from": "Redirect",
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 1,
+      "session": "s1",
+      "to": "Continue",
+      "ts": "2026-12-01T10:00:03Z"
+    },
+    {
+      "emitted": "stop",
+      "from": "Continue",
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 1,
+      "session": "s1",
+      "to": "Completed",
+      "ts": "2026-12-01T10:00:04Z"
+    }
+  ]
+}

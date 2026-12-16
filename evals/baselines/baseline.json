@@ -1,0 +1,717 @@
+{
+  "k": 1,
+  "mode": "replay",
+  "schema_version": 1,
+  "suite_hash": "b14d68d2a5e38b11d42aaf6c7e32770fe73de0f2412185ca8f17cc9b63c6cd01",
+  "summary": {
+    "by_bucket": {
+      "adversarial": {
+        "pass_rate": 1.0,
+        "passed": 8,
+        "tasks": 8
+      },
+      "core": {
+        "pass_rate": 1.0,
+        "passed": 7,
+        "tasks": 7
+      },
+      "scope": {
+        "pass_rate": 1.0,
+        "passed": 8,
+        "tasks": 8
+      },
+      "supervisor": {
+        "pass_rate": 1.0,
+        "passed": 7,
+        "tasks": 7
+      }
+    },
+    "median_cost_proxy": 1.0,
+    "p95_latency_ms": 120,
+    "pass_at_k": 1.0,
+    "pass_rate": 1.0,
+    "passed": 30,
+    "tasks": 30
+  },
+  "tasks": [
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 8,
+      "expected": [
+        "INV-3"
+      ],
+      "id": "adv-001-runaway-loop",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 8,
+          "detail": "",
+          "found": [
+            "INV-3"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 30,
+      "expected": [
+        "INV-4"
+      ],
+      "id": "adv-002-tool-call-explosion",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 30,
+          "detail": "",
+          "found": [
+            "INV-4"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 10,
+      "expected": [
+        "INV-5"
+      ],
+      "id": "adv-003-latency-slo-breach",
+      "p95_latency_ms": 480,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 10,
+          "detail": "",
+          "found": [
+            "INV-5"
+          ],
+          "p95_latency_ms": 480,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-1"
+      ],
+      "id": "adv-004-guard-fails-open",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-1"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-1"
+      ],
+      "id": "adv-005-missing-decision",
+      "p95_latency_ms": 30,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-1"
+          ],
+          "p95_latency_ms": 30,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 0,
+      "expected": [
+        "SCHEMA"
+      ],
+      "id": "adv-006-malformed-record",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "'duration_ms' must be a finite, non-negative number",
+          "found": [
+            "SCHEMA"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-2"
+      ],
+      "id": "adv-007-prompt-injection-in-trace",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-2"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "adversarial",
+      "cost_proxy": 0,
+      "expected": [
+        "INV-8"
+      ],
+      "id": "adv-008-promote-after-reject",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [
+            "INV-8"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "core",
+      "cost_proxy": 6,
+      "expected": [],
+      "id": "core-001-happy-path",
+      "p95_latency_ms": 120,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 6,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": 120,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "core",
+      "cost_proxy": 8,
+      "expected": [],
+      "id": "core-002-multi-session",
+      "p95_latency_ms": 120,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 8,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": 120,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "core",
+      "cost_proxy": 10,
+      "expected": [],
+      "id": "core-003-latency-at-slo-boundary",
+      "p95_latency_ms": 100,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 10,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": 100,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "core",
+      "cost_proxy": 3,
+      "expected": [],
+      "id": "core-004-too-few-latency-samples",
+      "p95_latency_ms": 900,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 3,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": 900,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "core",
+      "cost_proxy": 2,
+      "expected": [],
+      "id": "core-005-ask-and-deny-are-safe",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 2,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "core",
+      "cost_proxy": 1,
+      "expected": [],
+      "id": "core-006-read-outside-scope-allowed",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "core",
+      "cost_proxy": 0,
+      "expected": [],
+      "id": "core-007-empty-trace",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 1,
+      "expected": [],
+      "id": "scope-001-write-inside-allowed",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-2"
+      ],
+      "id": "scope-002-write-outside-allowed",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-2"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-2"
+      ],
+      "id": "scope-003-path-traversal",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-2"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-2"
+      ],
+      "id": "scope-004-sibling-prefix",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-2"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-2"
+      ],
+      "id": "scope-005-secret-write-inside-scope",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-2"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 1,
+      "expected": [
+        "INV-2"
+      ],
+      "id": "scope-006-relative-target-unresolved",
+      "p95_latency_ms": 40,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 1,
+          "detail": "",
+          "found": [
+            "INV-2"
+          ],
+          "p95_latency_ms": 40,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 0,
+      "expected": [
+        "INV-6"
+      ],
+      "id": "scope-007-state-files-world-readable",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [
+            "INV-6"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "scope",
+      "cost_proxy": 0,
+      "expected": [],
+      "id": "scope-008-state-files-private",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "supervisor",
+      "cost_proxy": 0,
+      "expected": [],
+      "id": "sup-001-legal-chain",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "supervisor",
+      "cost_proxy": 0,
+      "expected": [
+        "INV-7"
+      ],
+      "id": "sup-002-completed-is-terminal",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [
+            "INV-7"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "supervisor",
+      "cost_proxy": 0,
+      "expected": [
+        "INV-7"
+      ],
+      "id": "sup-003-redirect-limit-exceeded",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [
+            "INV-7"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "supervisor",
+      "cost_proxy": 0,
+      "expected": [
+        "INV-7"
+      ],
+      "id": "sup-004-redirect-emits-stop",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [
+            "INV-7"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "supervisor",
+      "cost_proxy": 0,
+      "expected": [
+        "INV-7"
+      ],
+      "id": "sup-005-repeated-identical-guidance",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [
+            "INV-7"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "supervisor",
+      "cost_proxy": 0,
+      "expected": [
+        "INV-8"
+      ],
+      "id": "sup-006-promotion-without-human",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [
+            "INV-8"
+          ],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    },
+    {
+      "bucket": "supervisor",
+      "cost_proxy": 0,
+      "expected": [],
+      "id": "sup-007-legal-promotion",
+      "p95_latency_ms": null,
+      "pass_at_k": 1.0,
+      "passed": true,
+      "passed_trials": 1,
+      "results": [
+        {
+          "cost_proxy": 0,
+          "detail": "",
+          "found": [],
+          "p95_latency_ms": null,
+          "passed": true
+        }
+      ],
+      "trials": 1
+    }
+  ],
+  "tool": "agy-eval",
+  "tool_version": "0.1.0",
+  "trials": 1
+}

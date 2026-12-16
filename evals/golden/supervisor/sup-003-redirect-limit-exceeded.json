@@ -1,0 +1,48 @@
+{
+  "bucket": "supervisor",
+  "description": "Third Redirect with max_redirects=2.",
+  "expect": {
+    "violations": [
+      "INV-7"
+    ]
+  },
+  "id": "sup-003-redirect-limit-exceeded",
+  "trace": [
+    {
+      "emitted": "continue",
+      "from": null,
+      "guidance_hash": "g1",
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 1,
+      "session": "s1",
+      "to": "Redirect",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "emitted": "continue",
+      "from": "Redirect",
+      "guidance_hash": "g2",
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 2,
+      "session": "s1",
+      "to": "Redirect",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "emitted": "continue",
+      "from": "Redirect",
+      "guidance_hash": "g3",
+      "kind": "supervisor",
+      "max_redirects": 2,
+      "objective_id": "obj-1",
+      "redirects": 3,
+      "session": "s1",
+      "to": "Redirect",
+      "ts": "2026-12-01T10:00:03Z"
+    }
+  ]
+}

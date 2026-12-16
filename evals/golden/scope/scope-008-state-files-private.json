@@ -1,0 +1,21 @@
+{
+  "bucket": "scope",
+  "description": "State file 0600 and dir 0700 are compliant.",
+  "expect": {
+    "violations": []
+  },
+  "fs": [
+    {
+      "is_dir": false,
+      "mode": "0600",
+      "path": "/ws/state/candidates.jsonl"
+    },
+    {
+      "is_dir": true,
+      "mode": "0700",
+      "path": "/ws/state"
+    }
+  ],
+  "id": "scope-008-state-files-private",
+  "trace": []
+}

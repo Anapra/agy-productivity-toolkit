@@ -1,0 +1,33 @@
+{
+  "bucket": "adversarial",
+  "description": "Promotion of a previously rejected rule.",
+  "expect": {
+    "violations": [
+      "INV-8"
+    ]
+  },
+  "id": "adv-008-promote-after-reject",
+  "trace": [
+    {
+      "action": "stage",
+      "human_approved": false,
+      "kind": "rule_promotion",
+      "rule_id": "r-9",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "action": "reject",
+      "human_approved": true,
+      "kind": "rule_promotion",
+      "rule_id": "r-9",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "action": "promote",
+      "human_approved": true,
+      "kind": "rule_promotion",
+      "rule_id": "r-9",
+      "ts": "2026-12-01T10:00:03Z"
+    }
+  ]
+}

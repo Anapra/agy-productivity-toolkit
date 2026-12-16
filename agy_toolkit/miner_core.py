@@ -339,16 +339,22 @@ def evaluate_turn_text(unwrapped, patterns=None, min_len=DEFAULT_MIN_LEN, max_le
     return hits, False
 
 
-def _excerpt_with_redaction_flag(text, max_len=160):
+def _excerpt_with_redaction_flag(text, max_len=160, *, preserve_tail=False):
     raw = text or ""
     if has_secret_content(raw):
         return "[REDACTED: credential/secret]", True
     compact = re.sub(r"\s+", " ", raw.strip())
+    if len(compact) <= max_len:
+        return compact, False
+    if preserve_tail and max_len >= 80:
+        head_len = max(20, (max_len - 5) // 2 - 40)
+        tail_len = max(40, max_len - head_len - 5)
+        return f"{compact[:head_len]} ... {compact[-tail_len:]}", False
     return compact[:max_len], False
 
 
-def _excerpt(text, max_len=160):
-    excerpt_text, _ = _excerpt_with_redaction_flag(text, max_len=max_len)
+def _excerpt(text, max_len=160, *, preserve_tail=False):
+    excerpt_text, _ = _excerpt_with_redaction_flag(text, max_len=max_len, preserve_tail=preserve_tail)
     return excerpt_text
 
 
@@ -824,11 +830,16 @@ def append_deduped_candidates(workspace_dir, candidates):
             k = _dedup_key(c)
             if k in existing_by_key:
                 ex_idx = existing_by_key[k]
-                ex_row = existing_items[ex_idx]
+                target_items = existing_items
+                target_idx = ex_idx
+                if ex_idx >= len(existing_items):
+                    target_items = new_items
+                    target_idx = ex_idx - len(existing_items)
+                ex_row = target_items[target_idx]
                 if ex_row.get("status") == "pending_human_review" and c.get("status", "pending_human_review") == "pending_human_review":
                     merged_row = merge_pending_candidate(ex_row, c)
                     if merged_row != ex_row:
-                        existing_items[ex_idx] = merged_row
+                        target_items[target_idx] = merged_row
                         modified = True
                 continue
             if k not in existing_keys:

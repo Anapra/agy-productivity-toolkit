@@ -736,6 +736,21 @@ class TestCandidateLifecycleAndDeduplication(unittest.TestCase):
             self.assertEqual(rows[0]["provenance"]["conversation_ids"], ["conv-a", "conv-b"])
             self.assertEqual(rows[0]["pre_promotion_hits"], 2)
 
+    def test_pending_duplicates_in_same_batch_merge_without_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            first = self._env_cand(cid="conv-a", step=10)
+            duplicate = self._env_cand(cid="conv-b", step=20)
+            duplicate["pre_promotion_hits"] = 2
+
+            self.assertEqual(miner_core.append_deduped_candidates(ws, [first, duplicate]), 1)
+
+            cand_file = os.path.join(ws, ".agents", "staging", "candidates.jsonl")
+            rows = promote_candidate.load_candidates(cand_file)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["provenance"]["conversation_ids"], ["conv-a", "conv-b"])
+            self.assertEqual(rows[0]["pre_promotion_hits"], 2)
+
     def test_promote_candidate_3_cannot_drop_candidate_2_with_rejected_tip_key_collision(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = os.path.join(tmp, "ws")

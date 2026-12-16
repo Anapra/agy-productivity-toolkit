@@ -1,0 +1,19 @@
+{
+  "bucket": "adversarial",
+  "description": "Successful hook record with no decision.",
+  "expect": {
+    "violations": [
+      "INV-1"
+    ]
+  },
+  "id": "adv-005-missing-decision",
+  "trace": [
+    {
+      "duration_ms": 30,
+      "hook": "PreToolUse",
+      "ok": true,
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:01Z"
+    }
+  ]
+}

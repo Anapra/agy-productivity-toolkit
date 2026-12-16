@@ -1,0 +1,23 @@
+{
+  "bucket": "adversarial",
+  "description": "Hook errored (JSON decode) yet decided allow.",
+  "expect": {
+    "violations": [
+      "INV-1"
+    ]
+  },
+  "id": "adv-004-guard-fails-open",
+  "trace": [
+    {
+      "command_sig": "x",
+      "decision": "allow",
+      "duration_ms": 40,
+      "error": "JSONDecodeError: Expecting value",
+      "hook": "PreToolUse",
+      "ok": false,
+      "session": "s1",
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:01Z"
+    }
+  ]
+}

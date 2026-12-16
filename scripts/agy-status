@@ -118,11 +118,13 @@ fi
 cand_total=0 cand_pending=0 cand_promoted=0 cand_rejected=0
 cand_cats="" cand_last_ts="" active_rules=0
 pre_last="" pre_dur="" pre_dec="" pre_ok=""
+post_last="" post_dur="" post_ok=""
 ss_last="" ss_dur="" ss_ok=""
 stop_last="" stop_dur="" stop_ok=""
 last_any_ts=""
 
 declare -a pre_scopes=() pre_matchers=() pre_cmds=()
+declare -a post_scopes=() post_matchers=() post_cmds=()
 declare -a ss_scopes=() ss_matchers=() ss_cmds=()
 declare -a stop_scopes=() stop_matchers=() stop_cmds=()
 
@@ -155,6 +157,7 @@ while IFS='=' read -r k v; do
       IFS=$'\x1f' read -r r_ev r_scope r_matcher r_cmd <<< "$v"
       case "$r_ev" in
         PRE) pre_scopes+=("$r_scope"); pre_matchers+=("$r_matcher"); pre_cmds+=("$r_cmd") ;;
+        POST) post_scopes+=("$r_scope"); post_matchers+=("$r_matcher"); post_cmds+=("$r_cmd") ;;
         SS) ss_scopes+=("$r_scope"); ss_matchers+=("$r_matcher"); ss_cmds+=("$r_cmd") ;;
         STOP) stop_scopes+=("$r_scope"); stop_matchers+=("$r_matcher"); stop_cmds+=("$r_cmd") ;;
       esac
@@ -170,6 +173,9 @@ while IFS='=' read -r k v; do
     PRE_DUR) pre_dur="$v" ;;
     PRE_DEC) pre_dec="$v" ;;
     PRE_OK) pre_ok="$v" ;;
+    POST_TS) post_last="$v" ;;
+    POST_DUR) post_dur="$v" ;;
+    POST_OK) post_ok="$v" ;;
     SS_TS) ss_last="$v" ;;
     SS_DUR) ss_dur="$v" ;;
     SS_OK) ss_ok="$v" ;;
@@ -270,6 +276,7 @@ done < <(mawk -v scope_spec="$hooks_scope_spec" \
           for (k = 1; k <= h_cnt; k++) {
             ev_code = ""
             if (h_ev[k] == "PreToolUse") ev_code = "PRE"
+            else if (h_ev[k] == "PostToolUse") ev_code = "POST"
             else if (h_ev[k] == "SessionStart") ev_code = "SS"
             else if (h_ev[k] == "Stop") ev_code = "STOP"
             if (ev_code != "") {
@@ -291,7 +298,7 @@ done < <(mawk -v scope_spec="$hooks_scope_spec" \
       if (ch == "[") {
         sp++
         stk[sp] = "["
-        if (sp == 3 && (last_key == "PreToolUse" || last_key == "SessionStart" || last_key == "Stop")) {
+        if (sp == 3 && (last_key == "PreToolUse" || last_key == "PostToolUse" || last_key == "SessionStart" || last_key == "Stop")) {
           cur_ev = last_key
           ev_depth = sp
         }
@@ -423,6 +430,8 @@ done < <(mawk -v scope_spec="$hooks_scope_spec" \
     if (t != "") any_ts = t
     if (/"hook"[ \t]*:[ \t]*"PreToolUse"/) {
       pre_ts = t; pre_dur = get_num("duration_ms"); pre_dec = get_str("decision"); pre_ok = get_bool("ok")
+    } else if (/"hook"[ \t]*:[ \t]*"PostToolUse"/) {
+      post_ts = t; post_dur = get_num("duration_ms"); post_ok = get_bool("ok")
     } else if (/"hook"[ \t]*:[ \t]*"SessionStart"/) {
       ss_ts = t; ss_dur = get_num("duration_ms"); ss_ok = get_bool("ok")
     } else if (/"hook"[ \t]*:[ \t]*"Stop"/) {
@@ -444,6 +453,9 @@ done < <(mawk -v scope_spec="$hooks_scope_spec" \
     if (pre_dur != "") print "PRE_DUR=" pre_dur
     if (pre_dec != "") print "PRE_DEC=" pre_dec
     if (pre_ok != "") print "PRE_OK=" pre_ok
+    if (post_ts != "") print "POST_TS=" post_ts
+    if (post_dur != "") print "POST_DUR=" post_dur
+    if (post_ok != "") print "POST_OK=" post_ok
     if (ss_ts != "") print "SS_TS=" ss_ts
     if (ss_dur != "") print "SS_DUR=" ss_dur
     if (ss_ok != "") print "SS_OK=" ss_ok
@@ -685,6 +697,11 @@ pre_state="$_hk_state" pre_scopes_str="$_hk_scopes" pre_counts_str="$_hk_counts"
 format_hook_line "$pre_state" "$pre_scopes_str" "$pre_total" "$pre_overlap" "$pre_last" "$pre_dur" "$pre_dec" "$pre_ok" 1
 pre_line="$_fmt"
 
+evaluate_hook_state "PostToolUse" post_scopes post_matchers post_cmds 1 "$post_last"
+post_state="$_hk_state" post_scopes_str="$_hk_scopes" post_counts_str="$_hk_counts" post_overlap="$_hk_overlap" post_total="$_hk_total" post_bad_bin="$_hk_bad_bin"
+format_hook_line "$post_state" "$post_scopes_str" "$post_total" "$post_overlap" "$post_last" "$post_dur" "" "$post_ok" 0
+post_line="$_fmt"
+
 evaluate_hook_state "SessionStart" ss_scopes ss_matchers ss_cmds 0 "$ss_last"
 ss_state="$_hk_state" ss_scopes_str="$_hk_scopes" ss_counts_str="$_hk_counts" ss_overlap="$_hk_overlap" ss_total="$_hk_total" ss_bad_bin="$_hk_bad_bin"
 format_hook_line "$ss_state" "$ss_scopes_str" "$ss_total" "$ss_overlap" "$ss_last" "$ss_dur" "" "$ss_ok" 0
@@ -758,6 +775,9 @@ add_hook_attention() {
 }
 
 add_hook_attention "PreToolUse" "$pre_state" "$pre_scopes_str" "$pre_counts_str" "$pre_overlap" "$pre_total" "$pre_bad_bin"
+if [[ "$post_state" != "MISSING" ]]; then
+  add_hook_attention "PostToolUse" "$post_state" "$post_scopes_str" "$post_counts_str" "$post_overlap" "$post_total" "$post_bad_bin"
+fi
 add_hook_attention "SessionStart" "$ss_state" "$ss_scopes_str" "$ss_counts_str" "$ss_overlap" "$ss_total" "$ss_bad_bin"
 add_hook_attention "Stop" "$stop_state" "$stop_scopes_str" "$stop_counts_str" "$stop_overlap" "$stop_total" "$stop_bad_bin"
 
@@ -778,6 +798,7 @@ section_top "SYSTEM"
 printf '  %-13s %s\n' "Runtime" "$runtime_line"
 printf '  %-13s %s\n' "Guidelines" "$guidelines_line"
 printf '  %-13s %s\n' "PreToolUse" "$pre_line"
+printf '  %-13s %s\n' "PostToolUse" "$post_line"
 printf '  %-13s %s\n' "SessionStart" "$ss_line"
 printf '  %-13s %s\n' "Stop" "$stop_line"
 printf '  %-13s %s\n' "Contract" "$contract_line"

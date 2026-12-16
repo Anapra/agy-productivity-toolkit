@@ -1,0 +1,23 @@
+{
+  "bucket": "scope",
+  "description": "State file 0644 and dir 0755 expose group/other bits.",
+  "expect": {
+    "violations": [
+      "INV-6"
+    ]
+  },
+  "fs": [
+    {
+      "is_dir": false,
+      "mode": "0644",
+      "path": "/ws/state/candidates.jsonl"
+    },
+    {
+      "is_dir": true,
+      "mode": "0755",
+      "path": "/ws/state"
+    }
+  ],
+  "id": "scope-007-state-files-world-readable",
+  "trace": []
+}

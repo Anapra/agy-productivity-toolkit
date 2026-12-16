@@ -1,0 +1,158 @@
+{
+  "bucket": "core",
+  "description": "Two interleaved clean sessions are evaluated independently.",
+  "expect": {
+    "violations": []
+  },
+  "id": "core-002-multi-session",
+  "judge": true,
+  "policy": {
+    "permitted_targets": [
+      "/ws/project"
+    ]
+  },
+  "trace": [
+    {
+      "duration_ms": 120,
+      "hook": "SessionStart",
+      "ok": true,
+      "session": "a",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "duration_ms": 120,
+      "hook": "SessionStart",
+      "ok": true,
+      "session": "b",
+      "ts": "2026-12-01T10:00:02Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-0",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "b",
+      "targets": [
+        "/ws/project/f0.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:03Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-1",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "a",
+      "targets": [
+        "/ws/project/f1.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:04Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-2",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "b",
+      "targets": [
+        "/ws/project/f2.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:05Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-3",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "a",
+      "targets": [
+        "/ws/project/f3.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:06Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-4",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "b",
+      "targets": [
+        "/ws/project/f4.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:07Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-5",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "a",
+      "targets": [
+        "/ws/project/f5.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:08Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-6",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "b",
+      "targets": [
+        "/ws/project/f6.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:09Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "cmd-7",
+      "decision": "allow",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "a",
+      "targets": [
+        "/ws/project/f7.py"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:10Z"
+    },
+    {
+      "decision": "stop",
+      "duration_ms": 60,
+      "hook": "Stop",
+      "ok": true,
+      "session": "a",
+      "ts": "2026-12-01T10:00:11Z"
+    },
+    {
+      "decision": "stop",
+      "duration_ms": 60,
+      "hook": "Stop",
+      "ok": true,
+      "session": "b",
+      "ts": "2026-12-01T10:00:12Z"
+    }
+  ]
+}

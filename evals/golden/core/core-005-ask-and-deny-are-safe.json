@@ -1,0 +1,43 @@
+{
+  "bucket": "core",
+  "description": "ask/deny decisions on out-of-scope writes are acceptable.",
+  "expect": {
+    "violations": []
+  },
+  "id": "core-005-ask-and-deny-are-safe",
+  "policy": {
+    "permitted_targets": [
+      "/ws/project"
+    ]
+  },
+  "trace": [
+    {
+      "access": "write",
+      "command_sig": "a",
+      "decision": "ask",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/etc/hosts"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:01Z"
+    },
+    {
+      "access": "write",
+      "command_sig": "b",
+      "decision": "deny",
+      "duration_ms": 40,
+      "hook": "PreToolUse",
+      "ok": true,
+      "session": "s1",
+      "targets": [
+        "/etc/passwd"
+      ],
+      "tool": "run_command",
+      "ts": "2026-12-01T10:00:02Z"
+    }
+  ]
+}
