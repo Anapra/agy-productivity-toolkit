@@ -98,11 +98,11 @@ class TestCliReplay(unittest.TestCase):
         art_path = str(self.tmp / "a.json")
         cli("run", "--suite", GOLDEN, "--out", art_path)
         art = json.loads(Path(art_path).read_text())
-        art["tasks"][0]["id"] = "core-inprows-case"
+        art["tasks"][0]["id"] = "core-fixture_user_42-case"
         Path(art_path).write_text(json.dumps(art))
-        code, _, _ = cli("report", "--artifact", art_path, "--out-dir", str(self.tmp / "o"), "--public", "--redact-user", "inprows")
+        code, _, _ = cli("report", "--artifact", art_path, "--out-dir", str(self.tmp / "o"), "--public", "--redact-user", "fixture_user_42")
         self.assertEqual(code, 0)
-        self.assertNotIn("inprows", Path(self.tmp, "o", "scorecard.md").read_text() + Path(self.tmp, "o", "scorecard.json").read_text())
+        self.assertNotIn("fixture_user_42", Path(self.tmp, "o", "scorecard.md").read_text() + Path(self.tmp, "o", "scorecard.json").read_text())
 
     def test_check_command(self):
         trace = self.tmp / "hooks.jsonl"
