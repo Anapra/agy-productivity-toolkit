@@ -22,7 +22,6 @@
 - **Release identity:** the existing `v2.1.0` tag remains attached to the Phase 3 release commit; the Outcome Supervisor and `agy_eval` work above is subsequent development and is not retroactively included in that tag.
 
 ## v2.0.0
-## v2.0.0
 
 ### Phase 1 — Canonical Venv Runtime, Externalized State & Routing Reliability
 - **Single-source non-editable venv deployment:** Installed into `~/.local/share/agy-toolkit/venv` for isolated, reproducible hook and CLI execution.
