@@ -80,7 +80,7 @@ jobs:
                   if pat.search(line):
                       hits.append(f"{p}:{i}")
           if hits:
-              print("Leak matches found:\\n" + "\\n".join(hits))
+              print("Leak matches found:\n" + "\n".join(hits))
               sys.exit(1)
           print("CLEAN_ZERO_LEAKS")
           PY
