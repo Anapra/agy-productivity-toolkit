@@ -49,7 +49,7 @@ class TestShippedSuite(unittest.TestCase):
 
     def test_fixtures_are_public_safe(self):
         for f in list(GOLDEN.rglob("*.json")) + list((ROOT / "evals" / "calibration").glob("*.json")):
-            self.assertEqual(scan_for_leaks(f.read_text(), ["inprows"]), [], f.name)
+            self.assertEqual(scan_for_leaks(f.read_text(), ["fixture_user_42"]), [], f.name)
 
     def test_gate_catches_a_broken_guard(self):
         """Mutation test: if the scope check is neutered, the PR gate must block."""
