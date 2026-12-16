@@ -84,7 +84,9 @@ class TestStage8DeploymentAndE2E(unittest.TestCase):
         # Validate README and stage0 docs document PostToolUse registration & verification
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("python3 -m agy_toolkit.post_tool_use", readme)
-        self.assertIn("--install-hooks", readme)
+        self.assertIn("Hook registration is host-specific.", readme)
+        self.assertIn("Do not assume that copying a sample `hooks.json` configures a production runtime safely.", readme)
+        self.assertNotIn("--install-hooks", readme)
 
     def test_merge_and_install_hooks_preserves_custom_handlers_and_is_idempotent(self) -> None:
         existing_file = Path(self.tmp) / "hooks.json"
