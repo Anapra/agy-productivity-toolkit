@@ -85,7 +85,7 @@ bash examples/run_demo.sh
 
 **Local to each deployment and not part of the public source release:** installed wheels and virtual environments, host `hooks.json` registrations, machine-specific paths, environment overrides, `AGY_SUPERVISOR_STATE_DIR`, local databases/checkpoints, real telemetry, transcripts, private workspace contents, and credentials.
 
-The repository describes the software and provides examples; it does not publish or reproduce a user's live installation. Hook registration is host-specific. Review [docs/outcome-supervisor-stage0.md](docs/outcome-supervisor-stage0.md), [docs/telemetry-schema.md](docs/telemetry-schema.md), and [SECURITY.md](SECURITY.md) before adapting hooks. Preserve existing host configuration and verify each lifecycle hook against the actual host contract. Do not assume that copying a sample `hooks.json` configures a production runtime safely.
+The repository describes the software and provides examples; it does not publish or reproduce a user's live installation. The source entrypoint for PostToolUse evidence capture is `python3 -m agy_toolkit.post_tool_use`; register it only where the host exposes the required payload and hook contract. Hook registration is host-specific. Review [docs/outcome-supervisor-stage0.md](docs/outcome-supervisor-stage0.md), [docs/telemetry-schema.md](docs/telemetry-schema.md), and [SECURITY.md](SECURITY.md) before adapting hooks. Preserve existing host configuration and verify each lifecycle hook against the actual host contract. Do not assume that copying a sample `hooks.json` configures a production runtime safely.
 
 ## Current limits and next deployment work
 
