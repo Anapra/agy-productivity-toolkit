@@ -60,6 +60,9 @@ _REDACT_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
 ]
 
 
+from agy_toolkit.host_events import session_key
+
+
 def _scan_leaks(text: str) -> list[str]:
     hits: list[str] = []
     if not text:
@@ -148,23 +151,15 @@ def _sanitize_path_for_record(
 
 
 def _parse_command_exit_code(payload: dict[str, Any], result_str: str, err_str: str) -> int | None:
-    for key in ("exitCode", "exit_code"):
-        val = payload.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            return val
-    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    for key in ("exitCode", "exit_code"):
-        val = tc.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            return val
+    codes = set()
+    for source in (payload, payload.get("toolCall"), payload.get("result")):
+        if isinstance(source, dict):
+            for key in ("exitCode", "exit_code"):
+                if type(source.get(key)) is int:
+                    codes.add(source[key])
     for text in (result_str, err_str):
-        matches = _EXIT_CODE_RE.findall(text or "")
-        if matches:
-            try:
-                return int(matches[-1])
-            except ValueError:
-                pass
-    return None
+        codes.update(int(match) for match in _EXIT_CODE_RE.findall(text or ""))
+    return codes.pop() if len(codes) == 1 else None
 
 
 def _extract_runtime_evidence(
@@ -450,20 +445,12 @@ def build_post_tool_record(
     cmd_exit_code = _parse_command_exit_code(payload, result_str, err_str) if tool_name == "run_command" else None
     tool_status = "error" if err_str else "ok"
 
-    if err_str:
-        outcome = "failed"
-    elif tool_name == "run_command":
-        if cmd_exit_code == 0:
-            outcome = "succeeded"
-        elif cmd_exit_code is not None:
-            outcome = "failed"
-        else:
-            # Never treat missing/unparseable exit code as succeeded solely because error is empty
-            outcome = "unknown"
-    elif tool_name in _WRITE_TOOL_NAMES:
-        outcome = "succeeded" if result_str else "unknown"
-    else:
-        outcome = "succeeded" if result_str else "unknown"
+    from agy_toolkit.host_events import terminal
+    outcome = terminal(payload, cmd_exit_code)
+    if tool_name == "run_command" and cmd_exit_code is None and outcome == "succeeded":
+        outcome = "unknown"
+    if outcome != "succeeded" and cmd_exit_code == 0:
+        cmd_exit_code = None
 
     cmd_summary = (
         _sanitize_text_strict(
@@ -497,7 +484,7 @@ def build_post_tool_record(
     record: dict[str, Any] = {
         "schema_version": 2,
         "source": "post_tool_use",
-        "session_id": str(payload.get("conversationId") or payload.get("sessionId") or ""),
+        "session_id": session_key(payload),
         "tool_call_id": tool_id,
         "tool_name": tool_name,
         "step_idx": payload.get("stepIdx"),
@@ -511,17 +498,23 @@ def build_post_tool_record(
         "arg_keys": safe_arg_keys,
         "redacted_fields": redacted_fields,
     }
+    if record["session_id"]:
+        from agy_toolkit.objective_guard import resolve_or_create_session_contract
+        contract, _, _ = resolve_or_create_session_contract(payload, workspace_dir, create=False)
+        if contract and contract.get("objective_id"):
+            from agy_toolkit.host_events import call_binding
+            record.update(call_binding(workspace_dir, payload, contract))
     if tool_name == "run_command":
         record["command_summary"] = cmd_summary
         runtime_evidence = _extract_runtime_evidence(
             result_str,
             str(args.get("CommandLine") or ""),
             tool_call_id=tool_id,
-            session_id=str(payload.get("conversationId") or payload.get("sessionId") or ""),
+            session_id=session_key(payload),
             workspace_dir=workspace_dir,
             exit_code=cmd_exit_code,
         )
-        if runtime_evidence is not None:
+        if runtime_evidence is not None and outcome in {"succeeded","failed"}:
             record["runtime_evidence"] = runtime_evidence
         elif _RUNTIME_EVIDENCE_PREFIX in result_str:
             record["runtime_evidence_status"] = "INCOMPLETE_OR_UNCORRELATED"
@@ -551,6 +544,11 @@ def append_post_tool_record(workspace_dir: str, session_id: str, record: dict[st
             pass
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
+            if record.get("tool_call_id"):
+                for previous in load_post_tool_records(workspace_dir,session_id):
+                    if (previous.get("tool_call_id")==record["tool_call_id"] and
+                            {k:v for k,v in previous.items() if k!="ts"} == {k:v for k,v in record.items() if k!="ts"}):
+                        return
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record) + "\n")
                 fh.flush()
@@ -575,12 +573,11 @@ def load_post_tool_records(workspace_dir: str, session_id: str) -> list[dict[str
                 continue
             try:
                 rec = json.loads(s)
-                if isinstance(rec, dict):
-                    out.append(rec)
+                out.append(rec if isinstance(rec, dict) else {})
             except json.JSONDecodeError:
-                continue
+                out.append({})
     except OSError:
-        return []
+        return [{}]
     return out
 
 
@@ -588,6 +585,9 @@ def main() -> None:
     if os.environ.get("AGY_DISABLE_HOOKS") == "1":
         print(json.dumps({}))
         return
+    payload = {}
+    contract = None
+    rec = {}
     t0 = time.perf_counter_ns()
     ws = os.getcwd()
     tool_name = ""
@@ -602,10 +602,10 @@ def main() -> None:
         if not isinstance(payload, dict):
             payload = {}
         ws = resolve_target_workspace(payload)
-        sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "").strip()
+        sess_id = session_key(payload)
         rec = build_post_tool_record(payload, ws)
         tool_name = rec.get("tool_name", "")
-        if sess_id:
+        if sess_id and not _is_in_dir(ws,config.get_private_dir()):
             append_post_tool_record(ws, sess_id, rec)
         print(json.dumps({}))
     except Exception as exc:
@@ -617,6 +617,10 @@ def main() -> None:
             "PostToolUse",
             {
                 "workspace": ws,
+                "_host_payload": payload,
+                **({"objective_id": contract["objective_id"]} if contract and contract.get("objective_id") else {}),
+                **{key: rec[key] for key in ("objective_id", "objective_revision") if key in rec},
+                "execution_outcome": rec.get("outcome", "unknown"),
                 "duration_ms": ms_since(t0),
                 "ok": ok,
                 "error": err,

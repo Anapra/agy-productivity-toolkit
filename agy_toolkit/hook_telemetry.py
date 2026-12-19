@@ -35,6 +35,7 @@ ALLOWED_COMMON_KEYS = frozenset({
     "duration_ms",
     "ok",
     "error",
+    "objective_id", "objective_revision", "user_turns", "corrections",
 })
 
 ALLOWED_HOOK_KEYS: dict[str, frozenset[str]] = {
@@ -55,6 +56,7 @@ ALLOWED_HOOK_KEYS: dict[str, frozenset[str]] = {
         "personal_timed_out",
         "staging_read_ms",
         "pending_count",
+        "scan_status",
         "quarantined_pending_count",
         "timed_out",
         "rules_delivery_mode",
@@ -151,12 +153,20 @@ def build_sanitized_record(hook: str, fields: dict[str, Any]) -> dict[str, Any]:
             continue
         if key == "workspace":
             record["workspace"] = sanitize_workspace_name(val)
+        elif key in {"decision_reason", "escalation_reason"}:
+            codes = {"NEEDS_CRITERIA","AUTHORIZATION_REQUIRED","VERIFICATION_PLAN_MISSING",
+                     "UNRESOLVED_CONTRADICTION","INCOMPLETE_CAPTURE","ENVIRONMENT_BLOCKED",
+                     "REPEATED_SCOPE_DENIALS","REPEATED_ISSUE_FAILURE","REPEATED_VERIFICATION_METHOD"}
+            record[key] = val if val in codes else (fields.get("internal_decision", "unknown") if val else "")
         elif key == "error":
             clean_err = sanitize_error_label(val)
             if clean_err is not None:
                 record["error"] = clean_err
         elif isinstance(val, (bool, int, float, str)) or val is None:
             record[key] = val
+    if isinstance(fields.get("_host_payload"), dict):
+        from agy_toolkit.host_events import normalize
+        record.update(normalize(hook, fields, fields["_host_payload"]))
     return record
 
 

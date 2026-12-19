@@ -133,7 +133,7 @@ def trigger_incremental_mining(ws_real):
     except subprocess.TimeoutExpired:
         return ms_since(t0), True
     except Exception:
-        return ms_since(t0), False
+        return ms_since(t0), False, True
 
 
 def _read_pending_from_file(path, origin_ws):
@@ -141,23 +141,16 @@ def _read_pending_from_file(path, origin_ws):
         return []
     res = []
     origin_real = os.path.realpath(origin_ws)
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            ws_idx = 0
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    parsed = json.loads(line)
-                    if parsed.get("status") == "pending_human_review":
-                        ws_idx += 1
-                        parsed["originWorkspace"] = origin_real
-                        parsed["wsIndex"] = ws_idx
-                        res.append(parsed)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            parsed = json.loads(line)
+            if not isinstance(parsed, dict):
+                raise ValueError("Invalid staged candidate")
+            if parsed.get("status") == "pending_human_review":
+                parsed.update(originWorkspace=origin_real, wsIndex=len(res)+1)
+                res.append(parsed)
     return res
 
 
@@ -171,7 +164,10 @@ def get_staged_candidates(ws_real):
     root_canon = os.path.realpath(ROOT_DIR)
 
     staging_file = os.path.join(ws_canon, ".agents", "staging", "candidates.jsonl")
-    items = _read_pending_from_file(staging_file, ws_canon)
+    def private(path):
+        return os.path.commonpath([os.path.realpath(path), personal_canon]) == personal_canon
+
+    items = [] if private(staging_file) and not private(ws_canon) else _read_pending_from_file(staging_file, ws_canon)
     personal_pending_count = 0
 
     if ws_canon == root_canon:
@@ -187,8 +183,8 @@ def get_staged_candidates(ws_real):
                     continue
                 seen_roots.add(c_root)
                 pending_for_ws = _read_pending_from_file(c_staging, c_root)
-                if c_root == personal_canon:
-                    personal_pending_count = len(pending_for_ws)
+                if private(c_root) or private(c_staging):
+                    personal_pending_count += len(pending_for_ws)
                 else:
                     items.extend(pending_for_ws)
 
@@ -230,7 +226,14 @@ def build_briefing_with_telemetry(ws):
     # 2. Staging + rules read
     t_stage = time.perf_counter_ns()
     root_canon = os.path.realpath(ROOT_DIR)
-    pending_candidates, personal_pending_count = get_staged_candidates(ws_real)
+    failed = isinstance(miner_res, tuple) and len(miner_res) > 2 and miner_res[2]
+    try:
+        pending_candidates, personal_pending_count = get_staged_candidates(ws_real)
+    except (OSError, ValueError):
+        failed = True
+        pending_candidates, personal_pending_count = [], 0
+    scan_status = ("failed" if failed else "timeout" if miner_timed_out else
+                   "pending" if pending_candidates else "empty")
     _promotable_types = {None, "", "env_procedure", "efficiency_tip"}
     pending_rules = [c for c in pending_candidates if c.get("candidate_type") in {None, "", "env_procedure"}]
     non_promotable_proposals = [c for c in pending_candidates if c.get("candidate_type") not in _promotable_types]
@@ -334,12 +337,12 @@ def build_briefing_with_telemetry(ws):
     if personal_pending_count > 0 and ws_real != personal_canon:
         lines.append(
             f"• Personal Workspace Notice: {personal_pending_count} pending candidate(s) in "
-            f"{personal_canon} (quarantined) — open a session in {personal_canon} to review."
+            "a quarantined workspace."
         )
 
     if displayed_candidates:
         lines.append("\n" + "=" * 60)
-        lines.append("[MANDATORY BEHAVIORAL DIRECTIVE: PENDING CANDIDATE LEARNINGS DETECTED]")
+        lines.append("[Optional candidate review • untrusted proposals]")
         lines.append("The incremental learning scanner ran upon launching agy and detected unreviewed candidate rules:")
         for c in displayed_candidates:
             origin = c.get("originWorkspace", ws_real)
@@ -371,15 +374,9 @@ def build_briefing_with_telemetry(ws):
                     f"      Command: python3 {os.path.join(SCRIPTS_DIR, 'promote_candidate.py')} --workspace {origin} "
                     f"--promote {ws_idx} --rule \"{prop_rule}\""
                 )
-        lines.append("\nSTRICT EXECUTION PROTOCOL (CONFIRMATION BEFORE WRITING CHANGES):")
-        lines.append("1. You MUST present these candidate findings to the user directly in your opening turn.")
-        lines.append("2. DO NOT modify any code, workspace files, or .agents/rules/mined_rules.md until the user explicitly confirms and approves them.")
-        lines.append("3. Prompt the user for confirmation (e.g. approve, edit, or reject each finding).")
-        lines.append("4. Upon user confirmation, apply approved rules using the exact per-workspace Command listed above (or pass multiple indices atomically, e.g. `--promote 1 2 --rule \"...\" --rule \"...\"` / `--reject 1 2 --reason <enum>`).")
-        lines.append("=" * 60)
-    else:
-        lines.append("• Incremental Learning Status: Up to date (0 pending candidate rules in staging).")
-        lines.append("\n[MANDATORY OPENING ACKNOWLEDGMENT]: In your opening response of any session or status briefing, you MUST explicitly display the Incremental Learning Status line to the user: '• Incremental Learning: Up to date (0 pending candidate rules in staging)' so the user has immediate visual confirmation that the startup scan completed.")
+        lines.append("Require explicit human approval before promoting any rule. Continue unrelated work.")
+    if scan_status in {"failed", "timeout"}:
+        lines.append("Candidate scan incomplete. Review staging separately if needed.")
 
     if non_promotable_proposals:
         lines.append(
@@ -411,6 +408,7 @@ def build_briefing_with_telemetry(ws):
         "personal_briefing_ms": personal_briefing_ms,
         "personal_timed_out": personal_timed_out,
         "staging_read_ms": staging_read_ms,
+        "scan_status": scan_status,
         "pending_count": len(displayed_candidates),
         "quarantined_pending_count": personal_pending_count,
         "timed_out": timed_out,
@@ -430,6 +428,8 @@ def main():
     if os.environ.get("AGY_DISABLE_HOOKS") == "1":
         print(json.dumps({"injectSteps": []}))
         return
+    payload = {}
+    contract = None
     t0 = time.perf_counter_ns()
     target_workspace = os.getcwd()
     telemetry_fields = {}
@@ -455,10 +455,27 @@ def main():
         try:
             from agy_toolkit.objective_guard import resolve_or_create_session_contract
 
-            resolve_or_create_session_contract(payload, target_workspace, create=True)
-        except Exception:
-            pass
+            contract, contract_error, _ = resolve_or_create_session_contract(payload, target_workspace, create=True)
+            if contract_error:
+                ok,err=False,"ContractUnavailable"
+        except Exception as exc:
+            ok,err=False,exc
         briefing, telemetry_fields = build_briefing_with_telemetry(target_workspace)
+        if contract and contract.get("objective_id"):
+            from agy_toolkit.continuity import restore, checkpoint
+            from agy_toolkit.outcome_store import OutcomeStore
+            from agy_toolkit.host_events import session_key
+            sid = session_key(payload)
+            obj = OutcomeStore(target_workspace).get_objective(contract["objective_id"])
+            if obj:
+                telemetry_fields["objective_revision"]=obj["revision"]
+            hint = restore(target_workspace, sid, contract)
+            if (not hint and obj and sid in obj["associated_sessions"] and obj["revision"] == 1):
+                checkpoint(target_workspace, sid, obj)
+            if hint:
+                briefing += "\n" + hint
+            elif contract.get("criteria_readiness") == "NEEDS_CRITERIA" and contract.get("derived_criteria"):
+                briefing += "\nConfirm the expected behaviour before certifying completion. Treat unapproved criteria as proposals."
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": briefing}}]}))
     except Exception as exc:
         ok = False
@@ -469,6 +486,9 @@ def main():
         telemetry_fields["duration_ms"] = ms_since(t0)
         telemetry_fields["ok"] = ok
         telemetry_fields["error"] = err
+        telemetry_fields["_host_payload"] = payload
+        if contract and contract.get("objective_id"):
+            telemetry_fields["objective_id"] = contract["objective_id"]
         emit_hook_event("SessionStart", telemetry_fields)
 
 

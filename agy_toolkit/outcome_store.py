@@ -349,7 +349,7 @@ def _has_authoritative_verification(
     required_level = _criterion_required_level(criterion)
     refs = set(evidence_refs or [])
     rows = conn.execute(
-        "SELECT verification_id, verification_level, behavioural_evidence_json, "
+        "SELECT verification_id, executed_at, verification_level, behavioural_evidence_json, "
         "impl_fingerprint, test_fingerprint, "
         "evidence_envelope_json, source_event_id FROM verification_records "
         "WHERE objective_id = ? AND criterion_id = ? AND evidence_status = 'VALID' "
@@ -361,7 +361,11 @@ def _has_authoritative_verification(
     ).hexdigest()
     expected_oracle = spec.get("expected_behavior_spec")
     expected_oracle_id = str(expected_oracle.get("oracle_id") or "") if isinstance(expected_oracle, dict) else ""
+    cutoff = max((event["created_at"] for event in objective.get("events", [])
+                  if event["event_type"] == "CRITERIA_UPDATED"), default=0)
     for row in rows:
+        if row["executed_at"] <= cutoff:
+            continue
         verification_id = str(row["verification_id"])
         if refs and verification_id not in refs:
             continue
@@ -744,6 +748,7 @@ class OutcomeStore:
             for er in evt_rows
         ]
         return {
+            "criteria_epoch": max((e["objective_revision"] for e in events if e["event_type"] == "CRITERIA_UPDATED"), default=1),
             "objective_id": row["objective_id"],
             "workspace": row["workspace"],
             "title": row["title"],
@@ -986,6 +991,14 @@ class OutcomeStore:
             if expected_revision is not None and cur_rev != expected_revision:
                 raise RevisionConflictError(f"Revision conflict updating criteria for {objective_id}")
             new_rev = cur_rev + 1
+            previous = {c["criterion_id"]: c["spec"] for c in obj["criteria"]}
+            changed_plan = verification_plan is not None and verification_plan != obj["verification_plan"]
+            changed = changed_plan
+            if changed_plan:
+                conn.execute("UPDATE criteria SET state='PENDING', evidence_refs_json='[]', "
+                             "revision=revision+1, updated_at=? WHERE objective_id=?", (now, objective_id))
+                conn.execute("UPDATE verification_records SET evidence_status='STALE', revision=revision+1 "
+                             "WHERE objective_id=? AND evidence_status='VALID'", (objective_id,))
             for idx, crit in enumerate(criteria, 1):
                 cid = str(crit.get("criterion_id") or crit.get("id") or f"crit_{idx}")
                 desc = str(crit.get("description") or cid)
@@ -995,7 +1008,12 @@ class OutcomeStore:
                 cstate = CriterionState(str(crit.get("state") or CriterionState.PENDING.value)).value
                 if cstate == CriterionState.VERIFIED.value:
                     raise InvalidTransitionError("Criteria must be verified by the evidence ledger")
-                ev_refs = list(crit.get("evidence_refs") or [])
+                if previous.get(cid) == crit:
+                    continue
+                changed = True
+                ev_refs = []
+                conn.execute("UPDATE verification_records SET evidence_status='STALE', revision=revision+1 "
+                             "WHERE objective_id=? AND criterion_id=? AND evidence_status='VALID'", (objective_id,cid))
                 conn.execute(
                     """
                     INSERT INTO criteria (
@@ -1008,11 +1026,16 @@ class OutcomeStore:
                         spec_json = excluded.spec_json,
                         provenance = excluded.provenance,
                         mandatory = excluded.mandatory,
+                        state = excluded.state, evidence_refs_json = '[]',
                         revision = criteria.revision + 1,
                         updated_at = excluded.updated_at
                     """,
                     (cid, objective_id, desc, ctype, json.dumps(crit), prov, mandatory, cstate, json.dumps(ev_refs), now),
                 )
+            if not changed and criteria_readiness == obj["criteria_readiness"]:
+                return obj
+            if obj["lifecycle_state"] == ObjectiveLifecycle.COMPLETED.value:
+                conn.execute("UPDATE objectives SET lifecycle_state='REOPENED', completion_reason='' WHERE objective_id=?", (objective_id,))
             vp_json = json.dumps(verification_plan if verification_plan is not None else obj["verification_plan"])
             res = conn.execute(
                 """
@@ -1172,7 +1195,8 @@ class OutcomeStore:
                         mandatory_criteria = [c for c in obj["criteria"] if c.get("mandatory", True)]
                         if not mandatory_criteria:
                             raise InvalidTransitionError("Cannot complete objective with zero mandatory criteria")
-                        unmet = [c["criterion_id"] for c in mandatory_criteria if c["state"] != CriterionState.VERIFIED.value]
+                        unmet = [c["criterion_id"] for c in mandatory_criteria if c["state"] != CriterionState.VERIFIED.value
+                                 or not _has_authoritative_verification(conn, obj, c)]
                         if unmet:
                             raise InvalidTransitionError(f"Cannot complete objective with unverified mandatory criteria: {unmet}")
                         comp_reason = transition_reason

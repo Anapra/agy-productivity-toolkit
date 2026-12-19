@@ -21,6 +21,12 @@ from agy_toolkit.hook_telemetry import emit_hook_event, ms_since  # noqa: E402
 from agy_toolkit.miner_core import resolve_target_workspace, run_stop_mine_with_stats  # noqa: E402
 
 
+from agy_toolkit.host_events import session_key  # noqa: E402
+
+# Installed hooks must keep isolated imports in child workers as well.
+_WORKER_PYTHON = [sys.executable, "-I"] if sys.flags.isolated else [sys.executable]
+
+
 def _run_or_defer_efficiency_advisory(workspace_dir: str, new_steps_delta: int = 0) -> int:
     """Keep Stop hook lightweight: update throttle state and defer scans to a detached worker."""
     ea_mod = sys.modules.get("agy_toolkit.efficiency_advisor")
@@ -84,7 +90,7 @@ def _run_or_defer_efficiency_advisory(workspace_dir: str, new_steps_delta: int =
         atomic_write_text(state_path, json.dumps(adv_state, indent=2) + "\n")
 
         subprocess.Popen(
-            [sys.executable, "-m", "agy_toolkit.efficiency_advisor", "--workspace", ws_real],
+            [*_WORKER_PYTHON, "-m", "agy_toolkit.efficiency_advisor", "--workspace", ws_real],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -110,6 +116,7 @@ def _normalize_method_id(method_kind: str, command: str) -> str:
 def _correlate_post_tool_records(
     workspace: str,
     session_id: str,
+    objective: dict,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Load, deduplicate, and strictly correlate PostToolUse records for the session."""
     from agy_toolkit.post_tool_use import load_post_tool_records
@@ -120,8 +127,26 @@ def _correlate_post_tool_records(
     gaps: list[str] = []
     seen_keys: set[tuple[str, str]] = set()
 
+    deliveries = {}
+    conflicts = set()
+    for item in raw:
+        call_id = item.get("tool_call_id")
+        if call_id:
+            signature = {k:v for k,v in item.items() if k != "ts"}
+            if deliveries.setdefault(call_id,signature) != signature:
+                conflicts.add(call_id)
+
     for rec in raw:
-        if not isinstance(rec, dict):
+        if rec.get("objective_id") and rec["objective_id"] != objective["objective_id"]:
+            continue
+        if rec.get("tool_call_id") in conflicts:
+            gaps.append("conflicting_post_tool_delivery")
+            continue
+        if not rec.get("objective_id") or not rec.get("criteria_epoch") or not rec.get("session_id") or not rec.get("tool_call_id"):
+            if "ambiguous_post_tool_correlation" not in gaps:
+                gaps.append("ambiguous_post_tool_correlation")
+            continue
+        if rec["criteria_epoch"] != objective["criteria_epoch"]:
             continue
         rec_sess = str(rec.get("session_id") or "").strip()
         if rec_sess and session_id and rec_sess != session_id:
@@ -143,7 +168,7 @@ def _correlate_post_tool_records(
         correlated.append(rec)
 
         outcome = str(rec.get("outcome") or "unknown")
-        if outcome == "unknown":
+        if outcome not in ("succeeded","failed"):
             if tname == "run_command" and "unclassified_command_outcome" not in gaps:
                 gaps.append("unclassified_command_outcome")
             elif tname.startswith("mcp_") and "mcp_capture_incomplete" not in gaps:
@@ -250,18 +275,18 @@ def ingest_runtime_evidence_for_stop(
     cm = ContradictionMemory(ostore)
     criteria = list(durable_obj.get("criteria") or [])
 
-    correlated_ptu, ptu_obs, capture_gaps = _correlate_post_tool_records(workspace, session_id)
+    correlated_ptu, ptu_obs, capture_gaps = _correlate_post_tool_records(workspace, session_id, durable_obj)
 
     observed_writes: list[str] = []
     write_positions: list[tuple[int, float]] = []
     for ev in trusted_evidence:
-        if ev.get("tool_name") in _WRITE_TOOLS and ev.get("outcome") != "failed":
+        if ev.get("tool_name") in _WRITE_TOOLS and ev.get("outcome") == "succeeded":
             tp = str(ev.get("target_path") or "").strip()
             if tp:
                 observed_writes.append(tp)
             write_positions.append((int(ev.get("step_index") or 0), float(ev.get("ts") or 0.0)))
     for rec in correlated_ptu:
-        if rec.get("tool_name") in _WRITE_TOOLS and rec.get("outcome") != "failed":
+        if rec.get("tool_name") in _WRITE_TOOLS and rec.get("outcome") == "succeeded":
             for cp in rec.get("changed_paths") or []:
                 s_cp = str(cp or "").strip()
                 if s_cp and not s_cp.startswith("["):
@@ -315,8 +340,10 @@ def ingest_runtime_evidence_for_stop(
     prev_comp = str(durable_obj.get("capture_completeness") or "unknown")
     cs_res: dict[str, Any] = {}
     has_material_cs = cs["fingerprint"] != "unwatched_empty" or bool(capture_gaps) or bool(observed_writes)
-    if has_material_cs and (cs["fingerprint"] != prev_fp or cs["capture_completeness"] != prev_comp or observed_writes or capture_gaps):
-        cs_key = f"cs:{objective_id}:{cs['fingerprint']}:{cs['capture_completeness']}"
+    if has_material_cs and (cs["fingerprint"] != prev_fp or cs["capture_completeness"] != prev_comp):
+        previous = next((e["event_id"] for e in reversed(durable_obj["events"])
+                         if e["event_type"] == "CHANGE_SET_RECORDED"), "initial")
+        cs_key = f"cs:{objective_id}:{previous}:{cs['fingerprint']}:{cs['capture_completeness']}"
         cs_res = ledger.record_change_set(
             objective_id,
             cs,
@@ -366,7 +393,7 @@ def ingest_runtime_evidence_for_stop(
                 )
             timeline.append((s_idx, t_val, 1, "verification_cmd", command_evidence))
     for rec in correlated_ptu:
-        if rec.get("tool_name") == "run_command" and rec.get("command_summary"):
+        if rec.get("tool_name") == "run_command" and rec.get("command_summary") and rec.get("outcome") in ("failed", "succeeded") and rec.get("command_exit_code") is not None:
             s_idx = int(rec.get("step_idx") or 0) if rec.get("step_idx") is not None else 0
             cmd_s = str(rec["command_summary"])
             if (s_idx, cmd_s) in transcript_cmd_keys and rec.get("command_exit_code") is not None:
@@ -472,7 +499,7 @@ def ingest_runtime_evidence_for_stop(
                 spec = crit_dict.get("spec") if isinstance(crit_dict.get("spec"), dict) else {}
                 cscope = str(spec.get("criterion_scope") or "")
                 mid = _normalize_method_id(method_kind, item["command"])
-                idem = f"ver:{objective_id}:{cid}:{item['evidence_ref']}:{impl_fp_for_run}"
+                idem = f"ver:{objective_id}:{session_id}:{cid}:{item['evidence_ref']}"
 
                 # Fast-path: avoid re-running subprocess trace/baseline probes when idempotency key already recorded
                 with ostore._tx(write=False) as conn:
@@ -666,6 +693,8 @@ def main():
     if os.environ.get("AGY_DISABLE_HOOKS") == "1":
         print(json.dumps({"decision": "stop"}))
         return
+    payload = {}
+    contract = None
     t0 = time.perf_counter_ns()
     stats = {
         "workspace": os.getcwd(),
@@ -692,6 +721,9 @@ def main():
         except Exception:
             payload = {}
 
+        if not payload:
+            print(json.dumps({"decision":"stop"}))
+            return
         stats["workspace"] = resolve_target_workspace(payload)
         _, stats = run_stop_mine_with_stats(payload, budget_seconds=0.075)
         miner_staged = int(stats.get("candidates_staged", 0))
@@ -736,7 +768,7 @@ def main():
                 )
                 if contract and not contract_err:
                     obj_id = str(contract.get("objective_id", "default"))
-                    sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
+                    sess_id = (session_key(payload) or "default")
                     safe_obj = _safe_session_id(obj_id) or "default"
                     safe_sess = _safe_session_id(sess_id) or "default"
                     store = ObservationStore(stats["workspace"])
@@ -748,7 +780,8 @@ def main():
                         tp_path,
                         checkpoint_path=cp_path,
                         stats_out=tp_stats,
-                        task_summary=str(contract.get("objective_summary") or ""),
+                        task_summary=str(contract.get("original_requirements") or contract.get("objective_summary") or ""),
+                        require_boundary=contract.get("task_seq",1)>1,
                     )
 
                     ostore = OutcomeStore(stats["workspace"])
@@ -758,6 +791,9 @@ def main():
                         session_id=sess_id,
                         outcome_store=ostore,
                     )
+                    if durable.get("criteria_epoch", 1) > 1:
+                        cutoff = max(e["created_at"] for e in durable["events"] if e["event_type"] == "CRITERIA_UPDATED")
+                        trusted_evidence = [e for e in trusted_evidence if (e.get("ts") or 0) > cutoff]
                     ingest_summary = ingest_runtime_evidence_for_stop(
                         ostore=ostore,
                         objective_id=obj_id,
@@ -831,7 +867,7 @@ def main():
                             prov = str((top_env_signal or {}).get("provider") or "gcp")
                             subprocess.Popen(
                                 [
-                                    sys.executable,
+                                    *_WORKER_PYTHON,
                                     "-m",
                                     "agy_toolkit.env_platform_intel",
                                     "--reason",
@@ -849,7 +885,12 @@ def main():
                             pass
 
                     host_dec = "continue" if stop_out.get("decision") == "continue" else "stop"
-                    refreshed = durable or {}
+                    refreshed = ostore.get_objective(obj_id) or durable or {}
+                    try:
+                        from agy_toolkit.continuity import checkpoint
+                        checkpoint(stats["workspace"], sess_id, refreshed)
+                    except (ValueError, OSError, TypeError) as exc:
+                        sup_telemetry["persistence_error"] = type(exc).__name__
                     eff_rev = int(sup_decision.objective_revision or refreshed.get("revision") or 1)
                     eff_fp = str(ingest_summary.get("change_fingerprint") or refreshed.get("current_change_fingerprint") or "")
                     worker_job_id = ""
@@ -884,7 +925,7 @@ def main():
                                 and os.environ.get("AGY_DISABLE_ASYNC_WORKER") != "1"
                             ):
                                 subprocess.Popen(
-                                    [sys.executable, "-m", "agy_toolkit.async_jobs", "--workspace", stats["workspace"], "--objective-id", obj_id],
+                                    [*_WORKER_PYTHON, "-m", "agy_toolkit.async_jobs", "--workspace", stats["workspace"], "--objective-id", obj_id],
                                     stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL,
@@ -898,6 +939,8 @@ def main():
                         "objective_id": safe_obj,
                         "objective_revision": eff_rev,
                         "contract_available": True,
+                        "user_turns": len(tp_stats.get("new_user_steps", [])) if tp_stats.get("valid") else None,
+                        "corrections": ingest_summary.get("contradictions_recorded") if tp_stats.get("valid") else None,
                         "criteria_readiness": str(refreshed.get("criteria_readiness") or contract.get("criteria_readiness") or "READY"),
                         "criteria_summary": sup_decision.criteria_summary,
                         "evidence_count": len(trusted_evidence) + len(all_obs),
@@ -912,13 +955,13 @@ def main():
                             if getattr(sup_decision, "internal_decision", None)
                             else sup_decision.state.value
                         ),
-                        "decision_reason": str(sup_decision.reason or "")[:160],
+                        "decision_reason": (sup_decision.intervention or {}).get("code",sup_decision.state.value),
                         "redirect_count": int(sup_decision.redirect_count),
                         "decision": host_dec,
                         "host_response_decision": host_dec,
                         "worker_job_id": worker_job_id,
                         "escalation_reason": (
-                            str(sup_decision.reason or "")[:160]
+                            sup_decision.state.value
                             if sup_decision.state == SupervisorState.ESCALATE
                             else ""
                         ),
@@ -928,15 +971,16 @@ def main():
                         try:
                             from agy_toolkit.discover import record_pending_discovery_trigger
 
-                            record_pending_discovery_trigger(
-                                stats["workspace"],
-                                trigger_type=(disc_reason if disc_trigger else "") or f"supervisor_{sup_decision.state.value.lower()}",
-                                objective_ref=obj_id,
-                                evidence_ref=sup_decision.reason,
-                            )
-                        except Exception:
-                            pass
+                            kinds = [disc_reason] if disc_trigger and disc_reason else []
+                            if sup_decision.state in (SupervisorState.REDIRECT, SupervisorState.ESCALATE):
+                                kinds.append(f"supervisor_{sup_decision.state.value.lower()}")
+                            for kind in kinds:
+                                record_pending_discovery_trigger(stats["workspace"],trigger_type=kind,
+                                    objective_ref=obj_id, evidence_ref=f"{eff_fp}:{len(all_obs)}:{len(trusted_evidence)}")
+                        except (OSError, ValueError, KeyError) as exc:
+                            sup_telemetry["persistence_error"] = type(exc).__name__
             except Exception as sup_exc:
+                ok = False
                 err = sup_exc
                 stop_out = {"decision": "stop"}
                 sup_telemetry["persistence_error"] = type(sup_exc).__name__
@@ -944,14 +988,13 @@ def main():
             try:
                 from agy_toolkit.discover import record_pending_discovery_trigger
 
-                t_type = "advisor_friction" if advisor_staged > 0 else "env_recovery_pattern"
-                record_pending_discovery_trigger(
-                    stats["workspace"],
-                    trigger_type=t_type,
-                    evidence_ref=f"miner={miner_staged},advisor={advisor_staged}",
-                )
-            except Exception:
-                pass
+                for kind, count in (("advisor_friction", advisor_staged), ("env_recovery_pattern", miner_staged)):
+                    if count:
+                        record_pending_discovery_trigger(stats["workspace"],trigger_type=kind,
+                            objective_ref=str(sup_telemetry.get("objective_id","")),
+                            evidence_ref=f"{session_key(payload)}:{payload.get('stepIdx')}:{count}:{stats.get('new_steps_delta')}")
+            except (OSError, ValueError, KeyError) as exc:
+                sup_telemetry["persistence_error"] = type(exc).__name__
         print(json.dumps(stop_out))
     except Exception as exc:
         ok = False
@@ -959,6 +1002,7 @@ def main():
         print(json.dumps({"decision": "stop"}))
     finally:
         telemetry_payload = {
+            "_host_payload": payload,
             "workspace": stats.get("workspace"),
             "duration_ms": ms_since(t0),
             "ok": ok,
@@ -1023,7 +1067,7 @@ def _parse_iso_epoch(raw_ts: Any) -> float | None:
         return None
 
 
-def _slice_steps_to_current_task(steps: list[dict], task_summary: str | None) -> list[dict]:
+def _slice_steps_to_current_task(steps: list[dict], task_summary: str | None, require_boundary: bool = False) -> list[dict]:
     """When starting a task checkpoint at offset==0, drop transcript steps before the matching USER_INPUT."""
     target = (task_summary or "").strip()
     if not target or not steps:
@@ -1045,7 +1089,7 @@ def _slice_steps_to_current_task(steps: list[dict], task_summary: str | None) ->
             continue
         if unwrap_user_request(raw_txt)[:200].strip() == norm_target:
             match_idx = idx
-    return steps[match_idx:] if match_idx is not None else steps
+    return steps[match_idx:] if match_idx is not None else ([] if require_boundary else steps)
 
 
 def extract_trusted_evidence_from_transcript(
@@ -1054,6 +1098,7 @@ def extract_trusted_evidence_from_transcript(
     checkpoint_path: str | None = None,
     stats_out: dict | None = None,
     task_summary: str | None = None,
+    require_boundary: bool = False,
 ) -> list[dict]:
     """Parse host-generated Antigravity transcript records incrementally into trusted supervisor evidence."""
     from agy_toolkit.miner_core import file_lock, validate_transcript_path
@@ -1077,7 +1122,10 @@ def extract_trusted_evidence_from_transcript(
             try:
                 with open(checkpoint_path, "r", encoding="utf-8") as cp_fh:
                     cp = json.load(cp_fh)
-                if isinstance(cp, dict) and cp.get("tp_real") == tp_real:
+                if (isinstance(cp, dict) and cp.get("tp_real") == tp_real and cp.get("version")==2
+                        and cp.get("inode")==os.stat(tp_real).st_ino and isinstance(cp.get("evidence"),list)
+                        and all(isinstance(event,dict) for event in cp["evidence"])
+                        and type(cp.get("offset")) is int and cp["offset"]>=0):
                     offset = int(cp.get("offset", 0))
                     if isinstance(cp.get("evidence"), list):
                         cached_evidence = cp["evidence"]
@@ -1128,7 +1176,9 @@ def extract_trusted_evidence_from_transcript(
             return cached_evidence
 
         if is_initial_read and task_summary:
-            steps = _slice_steps_to_current_task(steps, task_summary)
+            steps = _slice_steps_to_current_task(steps, task_summary, require_boundary)
+            if require_boundary and not steps:
+                return []
 
         if stats_out is not None:
             stats_out["new_user_steps"] = [s for s in steps if s.get("type") in ("USER_INPUT", "user")]
@@ -1141,19 +1191,21 @@ def extract_trusted_evidence_from_transcript(
                         stats_out["latest_agent_claim"] = raw_resp[:800]
                         break
 
+        if stats_out is not None:
+            stats_out["valid"] = True
         new_evidence: list[dict] = []
         _WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
         for inv, res_step in _pair_invocations_with_results(steps):
             tname = str(inv.get("tool_name") or "")
             content_str = str(res_step.get("content") or "")
             if tname in _WRITE_TOOLS and inv.get("path"):
-                step_status = str(res_step.get("status") or "").upper()
+                from agy_toolkit.host_events import terminal
                 ev_w: dict = {
                     "source": "host_transcript",
                     "trusted_host_verified": True,
                     "tool_name": tname,
                     "target_path": str(inv["path"]),
-                    "outcome": "failed" if step_status == "ERROR" or res_step.get("error") else "succeeded",
+                    "outcome": terminal(res_step),
                 }
                 if res_step.get("step_index") is not None:
                     ev_w["step_index"] = res_step.get("step_index")
@@ -1164,10 +1216,13 @@ def extract_trusted_evidence_from_transcript(
                 continue
             if tname != "run_command" or not inv.get("command"):
                 continue
-            m_code = _EXIT_CODE_RE.search(content_str)
-            if not m_code:
+            codes = set(_EXIT_CODE_RE.findall(content_str))
+            if len(codes) != 1:
                 continue
-            code = int(m_code.group(1))
+            code = int(codes.pop())
+            from agy_toolkit.host_events import terminal
+            if terminal(res_step, code) != "succeeded" and code == 0:
+                continue
             from agy_toolkit.miner_core import _excerpt
 
             ev_item: dict = {
@@ -1198,7 +1253,7 @@ def extract_trusted_evidence_from_transcript(
                 os.makedirs(cp_dir, exist_ok=True)
                 fd, tmp_path = tempfile.mkstemp(prefix=".cp_", dir=cp_dir, text=True)
                 with os.fdopen(fd, "w", encoding="utf-8") as cfh:
-                    json.dump({"tp_real": tp_real, "offset": new_offset, "evidence": combined}, cfh)
+                    json.dump({"tp_real": tp_real, "offset": new_offset, "evidence": combined,"version":2,"inode":os.stat(tp_real).st_ino}, cfh)
                     cfh.flush()
                     os.fsync(cfh.fileno())
                 os.chmod(tmp_path, 0o600)

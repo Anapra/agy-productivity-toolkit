@@ -778,7 +778,7 @@ def evaluate_outcome(
         code = "REPEATED_VERIFICATION_METHOD" if recent_same else "UNRESOLVED_CONTRADICTION"
         return _redirect_or_escalate(
             internal=InternalDecision.REDIRECT_CORRECTION,
-            reason=f"Unresolved contradiction on criterion '{crit_id}': {c0.get('user_correction', '')[:120]}",
+            reason=f"Unresolved contradiction on criterion {crit_id}",
             intervention={
                 "code": code,
                 "objective_id": objective_id,
@@ -798,20 +798,14 @@ def evaluate_outcome(
     # 3c. Issue-scoped trailing failures / scope denials (unrelated inspection commands never clear failures)
     trailing_failures = 0
     trailing_denies = 0
-    for o in reversed(ev_list):
-        outcome = str(o.get("outcome", "unknown"))
-        if outcome == "failed":
+    from agy_toolkit.env_platform_intel import unresolved_observations
+    for o in unresolved_observations(ev_list):
+        if o.get("outcome") == "scope_allowed":
+            trailing_denies = 0
+        if o.get("outcome") == "failed":
             trailing_failures += 1
-        elif outcome == "denied":
+        elif o.get("outcome") == "denied":
             trailing_denies += 1
-        elif outcome == "recovered":
-            break
-        elif outcome == "succeeded":
-            if _is_unrelated_inspection_command(o):
-                continue
-            break
-        else:
-            continue
 
     if trailing_failures >= 2 or trailing_denies >= 2:
         f_reason = (
@@ -835,6 +829,15 @@ def evaluate_outcome(
 
     # 4. Non-authorization readiness gate (empty criteria / NEEDS_CRITERIA / VERIFICATION_PLAN_MISSING)
     if readiness != CriteriaReadiness.READY.value or not mandatory_criteria:
+        if (not mandatory_criteria and obj.get("task_type") not in ("unknown",None)
+                and redirect_count == 0 and max_redirects > 0 and not continuation_active):
+            return _redirect_or_escalate(
+                internal=InternalDecision.REDIRECT_VERIFICATION,
+                reason="Missing testable acceptance criteria",
+                intervention={"code":"NEEDS_CRITERIA","criterion_id":"objective",
+                              "reason":"No testable acceptance condition was established.",
+                              "required_next_action":"Ask once for the expected result and affected scope.",
+                              "expected_evidence":"A user-confirmed criterion and verification plan."})
         return _finalize(
             state=SupervisorState.PAUSE,
             internal=InternalDecision.BLOCK_UNVERIFIED,
