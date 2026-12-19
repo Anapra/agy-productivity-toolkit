@@ -3,6 +3,7 @@
 Step 1A Safety, Quarantine, Unwrapping, and Auto-Approval Verification Suite.
 Compatible with both `python3 -m unittest` and `pytest`.
 """
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os
@@ -29,6 +30,10 @@ from agy_toolkit import universal_session_start  # noqa: E402
 
 
 class TestAutoApproveHardening(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.multiple(auto_approve_command, ROOT_DIR="/workspace-root",
+                                              PERSONAL_DIR="/workspace-root/private-workspace"))
+
     def _eval(self, cmd, cwd="/workspace-root/workspace-alpha"):
         return auto_approve_command.evaluate_command(cmd, {"cwd": cwd})["decision"]
 

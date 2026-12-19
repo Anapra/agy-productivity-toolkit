@@ -6,6 +6,7 @@ Multi-Block Extraction, and Mode/Sandbox/Timeout Handling.
 """
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import subprocess

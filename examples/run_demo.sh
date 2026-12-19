@@ -11,6 +11,9 @@ DEMO_DIR="$(mktemp -d /tmp/agy-demo.XXXXXX)"
 trap 'rm -rf "$DEMO_DIR"' EXIT
 
 unset AGY_DISABLE_HOOKS || true
+unset AGY_OBJECTIVE_CONTRACT
+export HOME="$DEMO_DIR" TMPDIR="$DEMO_DIR" AGY_SUPERVISOR_STATE_DIR="$DEMO_DIR/supervisor"
+export AGY_STOP_SYNC_ADVISORY=1 AGY_DISABLE_ASYNC_WORKER=1
 export AGY_WORKSPACE_ROOT="$DEMO_DIR/workspaces"
 export AGY_PRIVATE_DIR="$DEMO_DIR/workspaces/private-workspace"
 export AGY_CLI_HOME="$DEMO_DIR/cli-home"

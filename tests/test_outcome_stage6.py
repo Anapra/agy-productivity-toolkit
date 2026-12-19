@@ -1,6 +1,7 @@
 """Stage 6 Acceptance & Integration Tests: Advisory Reviewer, Host Contract Boundaries & Latency."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

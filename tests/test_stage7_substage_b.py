@@ -1,6 +1,7 @@
 """Stage 7 Substage B Tests: Live Stop Hook Uses evaluate_outcome() as Authoritative Decision."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

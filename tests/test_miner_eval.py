@@ -5,6 +5,7 @@ Compatible with both `python3 -m unittest` and `pytest`.
 """
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os
@@ -48,7 +49,7 @@ class TestMinerCorpusAndEval(unittest.TestCase):
                     f.write(json.dumps(s) + "\n")
 
         # 1. Personal conversation (must be excluded)
-        add_conv("c-personal", json.dumps(["file:///workspace-root/private-workspace"]), [
+        add_conv("c-personal", json.dumps(["file://" + os.environ["AGY_PRIVATE_DIR"]]), [
             {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "Response"},
             {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCorrection: personal secret rule.\n</USER_REQUEST>"},
         ])

@@ -1,3 +1,4 @@
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import unittest
 
 from agy_eval.redact import LeakError, assert_clean, redact_obj, redact_text, scan_for_leaks

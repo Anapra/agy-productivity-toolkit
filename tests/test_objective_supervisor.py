@@ -1,3 +1,4 @@
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import subprocess

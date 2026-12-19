@@ -5,6 +5,7 @@ Compatible with both `python3 -m unittest` and `pytest`.
 """
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import stat

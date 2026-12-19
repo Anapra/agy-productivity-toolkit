@@ -1,6 +1,7 @@
 """Stage 7 Substage A Tests: Structured High-Risk Authorization & Hardened PostToolUse Persistence."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

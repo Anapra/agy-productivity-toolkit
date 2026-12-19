@@ -8,6 +8,7 @@ Stop throttling, and personal workspace quarantine.
 """
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import sqlite3

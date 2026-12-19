@@ -1,6 +1,7 @@
 """Stage 2 Acceptance & Integration Tests: Evidence Ledger, Change-Set Correlation, and Provenance."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

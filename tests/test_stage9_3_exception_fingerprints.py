@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import os
 import subprocess
 import sys

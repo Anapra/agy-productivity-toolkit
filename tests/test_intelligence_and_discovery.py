@@ -1,4 +1,5 @@
 """Tests for Capability Inventory migration, Goal Intelligence, Workspace Intelligence, Stop triggers, and agy-discover."""
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import statistics

@@ -1,6 +1,7 @@
 """Stage 8 deployment integration, PostToolUse registration, and Section 7 E2E replay tests."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

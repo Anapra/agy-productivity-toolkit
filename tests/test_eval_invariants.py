@@ -1,3 +1,4 @@
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import unittest
 
 from agy_eval.invariants import (CHECKS, PolicyError, build_policy, percentile, run_invariants)
