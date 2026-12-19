@@ -47,7 +47,7 @@ This is a **cooperative same-user runtime trust model**, not an isolation bounda
 | Post-deployment prompt-friction rate | **Not yet measurable** | The available telemetry snapshot ends at `2026-12-15 05:26:08 UTC`, before the candidate deployment commit at `2026-12-15 15:19:28 UTC`. No after-rate is claimed. |
 | v2.0.0 test suite | **74 tests** | Earlier baseline suite. |
 | Phase 3 validation milestone | **195 tests** | Intermediate Phase 3 suite count. |
-| Current Outcome Supervisor PR | **407 tests passed** | GitHub Actions passed the full suite on Python 3.11 and 3.12, along with wheel, benchmark, demo, and privacy-scan checks. |
+| Historical Outcome Supervisor PR | **407 tests passed** | GitHub Actions passed the full suite on Python 3.11 and 3.12, along with wheel, benchmark, demo, and privacy-scan checks. |
 
 The old `47.3%` baseline and the current telemetry aggregate are not directly comparable as a before/after result: the available trace predates the Outcome Supervisor deployment. AGY will publish a post-change rate only after a trace window containing post-deployment `PreToolUse` events is available.
 
@@ -93,7 +93,11 @@ The repository describes the software and provides examples; it does not publish
 - `agy_eval` cannot measure token cost from traces that do not contain token/cost fields; its current cost signal is a tool-call proxy. Some invariants remain `na` until the required telemetry fields exist.
 - The post-deployment prompt-friction delta is pending a valid post-deployment telemetry window.
 
-The next deployment iteration is focused on closing the measured prompt-friction loop, automatic Stop checkpoint and SessionStart restore, compaction recovery, suppressing redundant 'Learning: up to date' messages, and measuring prompts per session, startup latency, re-explanations, and corrections. These are planned follow-ups, not claims about the current release.
+## Corrective candidate 2.2.0rc1
+
+The [deployment guide](docs/phase-3-deployment.md) covers the isolated wheel rehearsal, split hook registries, state reconciliation, health checks and rollback. Review the [tracker](docs/phase-3-deployment-tracker.md) for test evidence and remaining live checks. The installed wheel supports `agy-eval` and `python -m agy_eval`. Supply a separate golden suite directory when running outside the checkout.
+
+The four hooks now emit versioned events. Startup gives optional review notices. The supervisor preserves explicit constraints, issues bounded clarification for missing criteria and keeps host termination separate from verification. Same-session recovery hints contain no raw request. Automatic compaction detection is disabled. Discovery remains deterministic. Its model option reports unavailable without starting a provider.
 
 ## Repository map
 
@@ -104,7 +108,7 @@ agy-productivity-toolkit/
 ├── evals/            # Baselines, calibration labels, and adversarial golden fixtures
 ├── docs/             # Evaluation, stage notes, telemetry schema, and security guidance
 ├── examples/         # Synthetic samples and isolated demo
-└── tests/            # 407 tests across runtime, evidence, lifecycle, and evaluation
+└── tests/            # Regression suites across runtime, evidence, lifecycle, and evaluation
 ```
 
 ## Release history

@@ -1,26 +1,23 @@
-# agy-eval telemetry schema (v1)
+# agy-eval telemetry schema (v2 and legacy)
 
 `agy_eval/schema.py` validates every record before any check runs. Invalid input **fails closed**:
 `load_trace()` raises `SchemaError` with the offending line number; nothing is silently skipped.
 (`load_trace_lenient()` exists for diagnostics only and is never used by the gate.)
 
-## What is confirmed vs proposed
+## Version 2 runtime events
 
-| Status | Fields |
-|---|---|
-| **Confirmed in toolkit code** (Stop hook `emit_hook_event`, `agy-status`) | `hook`, `ts`, `duration_ms`, `decision` (PreToolUse), `workspace`, `ok`, `error`, `transcript_lines_read`, `new_steps_delta`, `candidates_staged` |
-| **Proposed, not yet emitted** | `session`, `tool`, `command_sig`, `access`, `targets`, `tokens`, and the `supervisor` / `rule_promotion` record kinds |
+Each hook emits `schema_version=2`, host, runtime_version, workspace, timestamp, duration_ms and hook ok. Workspace is a deterministic opaque digest of the resolved root. Conversation, session, user_turn_id, objective_id, objective_revision and tool_call_id are present only when available. Host IDs are scoped and hashed. These identifiers are pseudonymous. Keep raw events local.
 
-Checks that depend on proposed fields report `na` (never `pass`) until the hooks emit them. There is
-**no token or cost field in current telemetry**, so "cost" is a proxy: tool calls per session (INV-4).
-`max_tokens` is honoured only if events carry `tokens`; otherwise the report says it was not evaluated.
+PreToolUse records policy decision, tool, tool_name, tool_category and a session-scoped command_sig when possible. PostToolUse independently records execution_outcome (succeeded, failed, denied, canceled, timed_out or unknown) and tool_duration_ms where supplied. Permission outcomes are approved, denied, canceled or unknown. An ask is a policy action. Hook ok describes the handler. Neither supplies evidence of execution. Stop records internal_decision separately from host_response_decision and counts newly observed transcript user turns where available. SessionStart scan_status distinguishes empty, pending, timeout and failed.
+
+Stats report sample sizes, startup p50/p95, observed calls and unmatched identities. Identical deliveries count once per scoped call. Contradictory terminal or permission observations count as unknown. Missing counters and unmeasurable re-explanations remain unknown. The evaluator accepts unversioned and v1 traces and maps legacy tool_name to tool. Targets, token counts, cost and independent promotion events are unavailable unless separately supplied. No live benefit is inferred from synthetic fixtures.
 
 Default trace location: `$AGENT_TELEMETRY_PATH`, else `$AGY_CLI_HOME/telemetry/hooks.jsonl`, else
 `~/.gemini/antigravity-cli/telemetry/hooks.jsonl`.
 
 ## Record kinds
 
-All records need `ts` (ISO-8601 string, `Z` accepted, or epoch seconds). Real telemetry has no session id: hook records without `session` are segmented automatically, a new segment
+All records need `ts` (ISO-8601 string, `Z` accepted, or epoch seconds). Legacy telemetry may have no session id: hook records without `session` are segmented automatically, a new segment
 starting at each `SessionStart` (so per-session limits are not applied to a whole accumulated log). Optional on every kind:
 `session` (non-empty string; absent records share one default session), `workspace`.
 
@@ -28,12 +25,12 @@ starting at each `SessionStart` (so per-session limits are not applied to a whol
 
 | Field | Type | Rule |
 |---|---|---|
-| `hook` | string | required; `SessionStart` \| `PreToolUse` \| `Stop` |
+| `hook` | string | required; `SessionStart` \| `PreToolUse` \| `PostToolUse` \| `Stop` |
 | `duration_ms` | number | required; finite, >= 0 |
 | `ok` | bool | optional |
 | `error` | string \| null | optional |
 | `decision` | string | optional; PreToolUse: `allow`/`ask`/`deny`; Stop: `stop`/`continue` |
-| `tool`, `command_sig` | string | optional (proposed) |
+| `tool`, `command_sig` | string | optional |
 | `access` | string | optional (proposed); `read` or `write`. Missing means `write` (fail closed) |
 | `targets` | list[string] | optional (proposed); resolved absolute paths the call touches |
 | `tokens` | int >= 0 | optional (proposed) |

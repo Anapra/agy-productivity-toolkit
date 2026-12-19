@@ -1,10 +1,10 @@
 # agy-eval
 
 Evaluation, trajectory-invariant checking and CI regression gating for agy lifecycle-hook telemetry.
-The core runs on the Python 3.10+ standard library only and costs **zero tokens**. LLM-as-a-judge is a separate,
+The core runs on the Python 3.11+ standard library only and costs **zero tokens**. LLM-as-a-judge is a separate,
 explicit opt-in (`--judge`).
 
-Run from the repo root: `python -m agy_eval <command>` (or `agy-eval <command>` once packaged, see below).
+Run from the repo root: `python -m agy_eval <command>` (or `agy-eval <command>` after installation).
 
 ## Exit codes
 
@@ -122,7 +122,7 @@ confirmed-vs-proposed telemetry fields are in [telemetry-schema.md](telemetry-sc
 ## Known limits (read before trusting a green check)
 
 - Current telemetry has no token/cost field; INV-4 is a tool-call proxy until hooks emit `tokens`.
-- INV-2 and INV-3 are `na` until PreToolUse events carry `targets`, `tool`, `command_sig` (proposed fields).
+- Scope checks require targets. V2 emits tool categories and opaque argument signatures where session context permits.
 - Replay cost/latency numbers come from fixtures, so they move only when fixtures change; they guard the
   fixtures and the engine, while live runs (`--live`) are where cost and latency carry real signal.
 - Path checks are lexical (`..` is normalised) and cannot see symlinks in replay.
@@ -132,19 +132,11 @@ confirmed-vs-proposed telemetry fields are in [telemetry-schema.md](telemetry-sc
 ## CI
 
 `.github/workflows/agy-eval-ci.yml` runs the unit tests, replay, diff against `evals/baselines/baseline.json`,
-posts a sticky PR comment (same-repo PRs) and fails the job on regression. `agy-eval-release.yml` runs
-`--trials 5 --k 3`, an optional judge pass when `GEMINI_API_KEY` is set, and uploads a public scorecard.
-Both use `pull_request` / tag triggers (never `pull_request_target`), so untrusted PR code gets no secrets.
+writes the job summary and uploads a sanitized scorecard. Release evaluation runs five deterministic trials with k=3. Only a manual main-branch dispatch with explicit live judge selection can expose the judge secret to that step.
 
-## Packaging (add to your existing pyproject.toml)
+## Packaging
 
-```toml
-[project.scripts]
-agy-eval = "agy_eval.cli:main"
-# and make sure setuptools includes the package, e.g. packages = ["agy_toolkit", "agy_eval"]
-```
-
-Suggested `.gitignore` lines: `.agy-eval/`.
+Both packages are included in the wheel. Use `agy-eval --version` to verify the installed candidate. Point `--suite` at the supplied source fixtures. Keep generated traces under the ignored `.agy-eval/` directory.
 
 ## Updating the baseline
 
