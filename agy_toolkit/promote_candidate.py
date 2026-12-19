@@ -141,7 +141,7 @@ def scan_all_workspaces(caller_cwd: str | None = None) -> None:
         if not pending:
             continue
         total_found += len(pending)
-        if ws_real == personal_canon and not in_personal:
+        if os.path.commonpath([ws_real, personal_canon]) == personal_canon and not in_personal:
             print(
                 f"\n🔒 Workspace: {ws_real} ({len(pending)} pending — quarantined; "
                 f"review inside {personal_canon} or with --workspace {personal_canon} --list)"
@@ -575,14 +575,14 @@ def compute_online_stats(
 
     if workspace_filter:
         ws_real = os.path.realpath(workspace_filter)
-        if ws_real == personal_canon and not in_personal:
+        if os.path.commonpath([ws_real, personal_canon]) == personal_canon and not in_personal:
             workspaces: list[str] = []
         else:
             workspaces = [ws_real]
     else:
         workspaces = [
             ws for ws in discover_all_workspaces()
-            if in_personal or os.path.realpath(ws) != personal_canon
+            if in_personal or os.path.commonpath([os.path.realpath(ws), personal_canon]) != personal_canon
         ]
 
     per_detector: dict[str, dict[str, int]] = defaultdict(lambda: {

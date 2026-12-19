@@ -374,7 +374,7 @@ def build_quality_report(
         targets = []
         for ws in discover_all_workspaces():
             ws_real = os.path.realpath(ws)
-            if ws_real == personal_canon and not in_personal:
+            if os.path.commonpath([ws_real, personal_canon]) == personal_canon and not in_personal:
                 quarantined_workspaces.append(ws_real)
                 continue
             targets.append(ws_real)
