@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 /path/to/agy-productivity-toolkit/agy_toolkit/universal_session_start.py"
+        "command": "python3 -m agy_toolkit.universal_session_start"
       }
     ]
   },
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /path/to/agy-productivity-toolkit/agy_toolkit/auto_approve_command.py"
+            "command": "python3 -m agy_toolkit.auto_approve_command"
           }
         ]
       }
@@ -38,7 +38,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 /path/to/agy-productivity-toolkit/agy_toolkit/universal_stop_miner.py"
+        "command": "python3 -m agy_toolkit.universal_stop_miner"
       }
     ]
   }
