@@ -1,3 +1,4 @@
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import contextlib
 import io
 import json

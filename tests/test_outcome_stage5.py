@@ -1,6 +1,7 @@
 """Stage 5 Acceptance & Integration Tests: Environment & Platform Intelligence."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import os
 import tempfile
 import unittest

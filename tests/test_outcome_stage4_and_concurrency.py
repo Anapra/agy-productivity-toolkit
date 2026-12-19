@@ -1,6 +1,7 @@
 """Stage 4 & Section 8 Acceptance Tests: Outcome Supervisor, Structured Interventions, Telemetry & Concurrency."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

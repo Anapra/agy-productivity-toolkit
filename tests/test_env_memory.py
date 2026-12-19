@@ -7,6 +7,7 @@ AGY_PRIVATE_DIR quarantine, pre/post promotion tracking, and read-only replay.
 """
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import sqlite3

@@ -1,6 +1,7 @@
 """Stage 1 Acceptance & Integration Tests: Persistent Objective Tracking, Criteria Policy, and Migration."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import stat

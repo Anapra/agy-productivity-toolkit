@@ -15,6 +15,8 @@ class TaskType(str, Enum):
     CONFIG_CHANGE = "config_change"
     SECURITY_CHANGE = "security_change"
     DATA_PIPELINE = "data_pipeline"
+    TROUBLESHOOT = "troubleshooting"
+    VERIFICATION = "verification"
     UNKNOWN = "unknown"
 
 
@@ -165,6 +167,26 @@ def validate_authorization(
     return True, "authorized"
 
 
+def request_intent(text: str) -> str:
+    """Classify request form before interpreting domain keywords."""
+    text = re.sub(r"^(?:#+\s*|please\s+|(?:can|could|would) you\s+|(?:new|next) task:\s*)+", "", text.strip().lower())
+    if re.match(r"(write|create|build|make) (?:me )?(?:an? )?(email|poem|story|letter|summary|message|presentation|list)\b",text):
+        return "advisory"
+    if re.match(r"(review|audit|inspect|assess)\b", text):
+        return "review"
+    if re.match(r"(research|compare|look up|explore|find out)\b", text):
+        return "research"
+    if re.match(r"(how|what|why|when|where|should|explain|recommend|suggest|advise|describe|plan)\b", text):
+        return "advisory"
+    if re.match(r"(diagnose|debug|troubleshoot|investigate|reproduce)\b", text):
+        return "troubleshooting"
+    if re.match(r"(run|verify|test|validate)\b", text):
+        return "verification"
+    if re.match(r"(implement|fix|repair|resolve|correct|patch|add|create|build|update|change|modify|edit|write|refactor|rename|replace|remove|migrate|integrate|optimize|enable|disable|deploy|configure|harden|improve|extend|upgrade|install)\b", text):
+        return "implementation"
+    return "conversation"
+
+
 def classify_task_type(requirements_text: str) -> TaskType:
     """Deterministically classify a requirement into a structured TaskType."""
     text = (requirements_text or "").strip()
@@ -172,6 +194,11 @@ def classify_task_type(requirements_text: str) -> TaskType:
         return TaskType.UNKNOWN
     if _SECURITY_RE.search(text):
         return TaskType.SECURITY_CHANGE
+    intent = request_intent(text)
+    if intent == "troubleshooting":
+        return TaskType.TROUBLESHOOT
+    if intent == "verification":
+        return TaskType.VERIFICATION
     if _DATA_PIPELINE_RE.search(text):
         return TaskType.DATA_PIPELINE
     if _CONFIG_RE.search(text) and not _NEW_FEATURE_RE.search(text) and not _BUG_FIX_RE.search(text):
@@ -186,6 +213,8 @@ def classify_task_type(requirements_text: str) -> TaskType:
         return TaskType.CONFIG_CHANGE
     if _REFACTOR_RE.search(text):
         return TaskType.REFACTORING
+    if intent == "implementation":
+        return TaskType.NEW_FEATURE
     return TaskType.UNKNOWN
 
 
@@ -320,6 +349,14 @@ def _default_criteria_for_task_type(
             "Rounding rule is ambiguous: specify rounding mode (e.g., half-up, half-even, floor/ceil) and decimal precision."
         )
         return [], questions, {}
+
+    if task_type in (TaskType.TROUBLESHOOT, TaskType.VERIFICATION):
+        description = ("Reproduce the symptom and verify the diagnosis against a control."
+                       if task_type == TaskType.TROUBLESHOOT else "Verify the requested checks and report failures.")
+        return [{"criterion_id": "requested_check", "description": description,
+                 "criterion_type": "project_acceptance_tests", "mandatory": True,
+                 "required_level": 5, "provenance": RequirementProvenance.AGENT_PROPOSED.value}], [], {
+                     "required_methods": ["project_acceptance_tests"], "steps": [description]}
 
     if task_type == TaskType.BUG_FIX:
         impl_paths, test_paths = _extract_relevant_paths_from_text(text, workspace_dir)

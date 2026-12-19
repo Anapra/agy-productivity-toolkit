@@ -1,7 +1,7 @@
 """Versioned telemetry schema validation. Stdlib only; fails closed on any invalid record.
 
 Three record kinds are understood:
-  hook            SessionStart / PreToolUse / Stop events as emitted by emit_hook_event()
+  hook            SessionStart / PreToolUse / PostToolUse / Stop events as emitted by emit_hook_event()
   supervisor      objective-supervisor state transitions
   rule_promotion  env-memory rule staging / human promotion log
 Unknown extra keys are tolerated (forward compatibility) but known keys are type-checked.
@@ -18,7 +18,7 @@ from typing import Iterable
 from . import SCHEMA_VERSION  # noqa: F401  (re-exported for callers)
 
 KINDS = ("hook", "supervisor", "rule_promotion")
-HOOKS = ("SessionStart", "PreToolUse", "Stop")
+HOOKS = ("SessionStart", "PreToolUse", "PostToolUse", "Stop")
 PRE_DECISIONS = ("allow", "ask", "deny", "force_ask")  # force_ask: seen in real telemetry; treated as non-allow
 STOP_DECISIONS = ("stop", "continue")
 SUPERVISOR_STATES = ("Continue", "Redirect", "Escalate", "Pause", "Completed")
@@ -121,10 +121,28 @@ def _validate_hook(d: dict) -> None:
     if "decision" in d:
         if hook == "PreToolUse":
             _opt_str(d, "decision", PRE_DECISIONS)
+        elif hook == "PostToolUse":
+            raise SchemaError("Policy decisions do not describe execution")
         elif hook == "Stop":
             _opt_str(d, "decision", STOP_DECISIONS)
         else:
             _opt_str(d, "decision")
+    if "schema_version" in d and (not _is_int(d["schema_version"]) or d["schema_version"] not in (1,2)):
+        raise SchemaError("Unsupported hook schema")
+    if d.get("schema_version") == 2:
+        for key in ("host","workspace"):
+            if not isinstance(_need(d,key), str) or not d[key]:
+                raise SchemaError("Missing hook identity")
+    for key in ("host","workspace","conversation","tool_call_id","tool_category","objective_id","tool_name","user_turn_id"):
+        _opt_str(d,key)
+    for key in ("user_turns","corrections"):
+        if d.get(key) is not None:
+            _opt_nonneg_int(d,key)
+    _opt_nonneg_int(d, "objective_revision")
+    _opt_str(d,"permission_outcome",("approved","denied","canceled","unknown"))
+    _opt_str(d,"execution_outcome",("succeeded","failed","denied","canceled","timed_out","unknown"))
+    if "tool_duration_ms" in d and (not _is_num(d["tool_duration_ms"]) or d["tool_duration_ms"] < 0):
+        raise SchemaError("Invalid execution latency")
     _opt_str(d, "tool")
     _opt_str(d, "command_sig")
     _opt_str(d, "access", ACCESS_MODES)
@@ -180,6 +198,8 @@ def validate_record(obj) -> TraceRecord:
     _opt_str(obj, "workspace", allow_none=True)
     {"hook": _validate_hook, "supervisor": _validate_supervisor,
      "rule_promotion": _validate_promotion}[kind](obj)
+    if kind == "hook" and obj.get("tool_name") and not obj.get("tool"):
+        obj = dict(obj, tool=obj["tool_name"])
     return TraceRecord(kind=kind, ts=ts, data=dict(obj))
 
 

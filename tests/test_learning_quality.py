@@ -6,6 +6,7 @@ Compatible with both `python3 -m unittest` and `pytest`.
 """
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import sqlite3
@@ -241,6 +242,8 @@ class TestStage4LearningQuality(unittest.TestCase):
             self.assertEqual(good_rep["graduation_queue"][0]["rule_id"], "R-002")
 
     def test_5_auto_approve_gating_for_retire_force_and_quality_report(self):
+        self.enterContext(mock.patch.multiple(auto_approve_command, ROOT_DIR="/workspace-root",
+                                              PERSONAL_DIR="/workspace-root/private-workspace"))
         self.assertEqual(
             auto_approve_command.evaluate_command(
                 f"python3 {PKG_DIR}/learning_quality_report.py --all-workspaces --json",

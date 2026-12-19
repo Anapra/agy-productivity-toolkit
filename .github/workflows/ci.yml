@@ -10,6 +10,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -22,28 +25,32 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+        with:
+          persist-credentials: false
+
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install test-only dependencies
-        run: python3 -m pip install pytest
+        run: python3 -m pip install pytest build setuptools wheel
 
       - name: Run unit test suite
-        run: python3 -m unittest discover -s tests -v
+        run: python3 -m unittest discover -s tests -t .
 
-      - name: Verify clean-install wheel in isolated venv
+      - name: Build distributions and rehearse deployment
         run: |
-          python3 -m pip install --upgrade pip setuptools wheel
-          TMP_VENV="$(mktemp -d)"
-          trap 'rm -rf "$TMP_VENV"' EXIT
-          python3 -m pip wheel --no-deps --no-build-isolation -w "$TMP_VENV/dist" .
-          python3 -m venv "$TMP_VENV/venv"
-          "$TMP_VENV/venv/bin/pip" install --no-index "$TMP_VENV/dist/"*.whl
-          (cd "$TMP_VENV" && "$TMP_VENV/venv/bin/agy-eval-models" --suite v2 --dry-run)
-          (cd "$TMP_VENV" && "$TMP_VENV/venv/bin/agy-eval-models" --suite holdout --dry-run)
-          (cd "$TMP_VENV" && "$TMP_VENV/venv/bin/agy-routed" --category bigquery_sql --print-route)
+          python3 -m build
+          wheel=$(echo dist/*.whl)
+          python3 scripts/verify-wheel.py "$wheel" "$(sha256sum "$wheel" | cut -d' ' -f1)"
+          python3 -m agy_eval run --suite evals/golden --out .agy-eval/candidate.json
+          python3 -m agy_eval diff --baseline evals/baselines/baseline.json --candidate .agy-eval/candidate.json
+          python3 -m agy_eval report --artifact .agy-eval/candidate.json --public --out-dir dist
+          cp docs/phase-3-release-notes.md dist/
+          git rev-parse HEAD > dist/COMMIT
+          python3 scripts/audit-release.py dist
+          (cd dist && sha256sum * > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - name: Run V2 25-task benchmark dry-run
         run: python3 agy_toolkit/eval_models.py --dry-run
@@ -84,3 +91,10 @@ jobs:
               sys.exit(1)
           print("CLEAN_ZERO_LEAKS")
           PY
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.python-version == '3.11'
+        with:
+          name: candidate-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error

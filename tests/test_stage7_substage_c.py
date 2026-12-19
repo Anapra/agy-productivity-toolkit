@@ -1,6 +1,7 @@
 """Stage 7 Substage C tests: Live runtime evidence, PostToolUse & contradiction ingestion."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

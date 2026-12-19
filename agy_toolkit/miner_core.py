@@ -358,7 +358,7 @@ def _excerpt(text, max_len=160, *, preserve_tail=False):
     return excerpt_text
 
 
-def get_workspace_conversations(workspace_dir, limit=10, db_path=DB_PATH):
+def get_workspace_conversations(workspace_dir, limit=10, db_path=DB_PATH, *, strict=False):
     """Fetch conversation IDs whose canonicalized workspace_uris match workspace_dir."""
     if not os.path.exists(db_path):
         return []
@@ -382,6 +382,8 @@ def get_workspace_conversations(workspace_dir, limit=10, db_path=DB_PATH):
                     break
         return matched
     except Exception:
+        if strict:
+            raise
         return []
 
 
@@ -463,7 +465,7 @@ def purge_foreign_conv_ids(workspace_dir, db_path=DB_PATH):
 def transcript_references_private_dir(transcript_path, workspace_uri="", private_dir=None):
     """Return True if workspace_uri or an empty-workspace transcript references the private dir."""
     priv = str(private_dir if private_dir is not None else PERSONAL_DIR or "").strip()
-    if uri_matches_workspace(workspace_uri, priv):
+    if priv and any(os.path.commonpath([ws,os.path.realpath(priv)]) == os.path.realpath(priv) for ws in parse_workspace_uris(workspace_uri)):
         return True
     if parse_workspace_uris(workspace_uri):
         return False
@@ -718,6 +720,8 @@ def _dedup_key(item):
     ctype = item.get("candidate_type")
     if ctype == "env_procedure" and item.get("tip_key"):
         return ("env_procedure", str(item.get("tip_key")).strip(), compute_procedure_fingerprint(item))
+    if ctype == "discovery_proposal" and item.get("tip_key"):
+        return (ctype, str(item["tip_key"]).strip())
     if ctype == "efficiency_tip" and item.get("tip_key"):
         return ("efficiency_tip", str(item.get("tip_key")).strip())
     cid = str(item.get("conversation_id") or "").strip()
@@ -1001,7 +1005,7 @@ def run_incremental_mine(workspace_dir, db_path=DB_PATH, brain_dir=BRAIN_DIR, bu
     processed = state.get("processed_convs", {})
     byte_offsets_in = state.get("byte_offsets", {}) if isinstance(state.get("byte_offsets"), dict) else {}
     agent_hints_in = state.get("last_agent_contents", {}) if isinstance(state.get("last_agent_contents"), dict) else {}
-    conv_ids = get_workspace_conversations(ws_real, db_path=db_path)
+    conv_ids = get_workspace_conversations(ws_real, db_path=db_path, strict=True)
 
     all_new_candidates = []
     updates = {}

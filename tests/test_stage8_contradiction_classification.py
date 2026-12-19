@@ -1,6 +1,7 @@
 """Stage 8 P2 tests: Accurate user contradiction and reproduction classification."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

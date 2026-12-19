@@ -1,6 +1,7 @@
 """Stage 8 P2 tests: Strict HTTPS allowlist & hop-by-hop redirect security."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import http.client
 import http.server
 import io

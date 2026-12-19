@@ -1,4 +1,5 @@
 """Regression tests for Phase 3 minimal supervisor activation, contract lifecycle, and Stop latency."""
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os
@@ -205,6 +206,7 @@ class TestPhase3Activation(unittest.TestCase):
              patch("sys.stdin.isatty", return_value=False), \
              patch("sys.stdout", io.StringIO()), \
              patch.object(universal_stop_miner, "emit_hook_event"), \
+             patch.dict(os.environ, {"AGY_STOP_SYNC_ADVISORY": "0"}), \
              patch("subprocess.Popen") as m_popen:
             universal_stop_miner.main()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

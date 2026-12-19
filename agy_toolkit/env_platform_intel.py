@@ -359,6 +359,25 @@ SOURCE_ALLOWLIST: dict[str, dict[str, Any]] = {
 _ALLOWED_HOSTS = frozenset(spec["host"] for spec in SOURCE_ALLOWLIST.values())
 
 
+def unresolved_observations(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Walk backwards so a later verified retry resolves only the same operation."""
+    resolved = set()
+    remaining = []
+    for event in reversed(events):
+        if not isinstance(event, dict):
+            continue
+        command = str(event.get("command") or "").strip()
+        key = (command, event.get("cwd"), event.get("provider"))
+        verified = (event.get("source") == "post_tool_use" or
+                    (event.get("source") == "host_transcript" and event.get("trusted_host_verified") is True))
+        if command and verified and event.get("outcome") in ("succeeded","recovered") and type(event.get("exit_code")) is int and event["exit_code"] == 0:
+            resolved.add(key)
+        elif key in resolved and event.get("outcome") in ("failed","denied"):
+            continue
+        remaining.append(event)
+    return remaining[::-1]
+
+
 def classify_observations_for_env(
     observations: list[dict[str, Any]],
     trusted_evidence: list[dict[str, Any]] | None = None,
@@ -370,12 +389,12 @@ def classify_observations_for_env(
     merged.sort(key=lambda x: (float(x.get("ts") or 0.0), int(x.get("step_index") or 0)))
 
     findings: list[dict[str, Any]] = []
-    for ev in reversed(merged[-20:]):
+    for ev in reversed(unresolved_observations(merged)[-20:]):
         if not isinstance(ev, dict):
             continue
         out = str(ev.get("outcome") or "unknown")
         if out == "recovered":
-            break
+            continue
         cmd = str(ev.get("command") or "")
         output = str(ev.get("output_excerpt") or ev.get("result_summary") or "")
         err = str(ev.get("error") or ev.get("reason") or "")

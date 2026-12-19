@@ -1,6 +1,7 @@
 """Stage 7 Substage D tests: Race-safe AsyncJobManager runtime & multiprocess concurrency."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

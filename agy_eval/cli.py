@@ -148,7 +148,7 @@ def cmd_stats(a) -> int:
     out = {"records": len(records), "kinds": {}, "hooks": {}, "sessions": {}}
     for r in records:
         out["kinds"][r.kind] = out["kinds"].get(r.kind, 0) + 1
-    for hook in ("SessionStart", "PreToolUse", "Stop"):
+    for hook in ("SessionStart", "PreToolUse", "PostToolUse", "Stop"):
         rs = [r for r in records if r.kind == "hook" and r.hook == hook]
         if not rs:
             continue
@@ -164,6 +164,42 @@ def cmd_stats(a) -> int:
         if r.kind == "hook" and r.hook == "PreToolUse":
             per[r.session] = per.get(r.session, 0) + 1
     out["sessions"] = {"segments": len({r.session for r in records}), "pretooluse_per_session": _dist(list(per.values()))}
+    from collections import Counter
+    calls = {}
+    permissions = {}
+    durations = {}
+    turns = set()
+
+    def consensus(values):
+        return next(iter(values)) if len(values) == 1 else "unknown"
+
+    for r in records:
+        scope = (r.get("host"), r.get("workspace"), r.session)
+        if r.get("user_turn_id"):
+            turns.add((*scope, r.get("user_turn_id")))
+        if not r.get("tool_call_id"):
+            continue
+        identity = (*scope, r.get("tool_call_id"))
+        observed = permissions.setdefault(identity, set())
+        if r.get("permission_outcome", "unknown") != "unknown":
+            observed.add(r.get("permission_outcome"))
+        if r.hook == "PostToolUse":
+            calls.setdefault(identity, set()).add(r.get("execution_outcome", "unknown"))
+            if r.get("tool_duration_ms") is not None:
+                durations.setdefault(identity, set()).add(r.get("tool_duration_ms"))
+    out["observations"] = {
+        "identified_user_turns": len(turns) or None,
+        "transcript_user_turns": sum(r.get("user_turns") or 0 for r in records)
+            if any(r.get("user_turns") is not None for r in records) else None,
+        "distinct_objectives": len({r.get("objective_id") for r in records if r.get("objective_id")}) or None,
+        "unmatched_calls": len(permissions.keys()-calls.keys()) if permissions else None,
+        "corrections": sum(r.get("corrections") or 0 for r in records)
+            if any(r.get("corrections") is not None for r in records) else None,
+        "repeated_requests": None, "re_explanations": None,
+        "permission_outcomes": dict(Counter(map(consensus, permissions.values()))) or None,
+        "execution_outcomes": dict(Counter(map(consensus, calls.values()))) or None,
+        "tool_duration_ms": _dist([next(iter(d)) for d in durations.values() if len(d) == 1]),
+    }
     if a.json:
         print(_dump(out), end="")
     else:

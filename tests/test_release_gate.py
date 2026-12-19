@@ -3,6 +3,7 @@
 These tests verify security, reliability, latency, and isolation invariants.
 Failures document confirmed defects or missing capabilities without modifying production code.
 """
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os

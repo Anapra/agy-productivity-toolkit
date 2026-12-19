@@ -9,6 +9,7 @@ verify `benchmarks/*.json` and `examples/*` are packaged properly.
 """
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import glob
 import importlib.util
 import json
@@ -27,7 +28,7 @@ def _copy_repo_for_build(src: str, dst: str) -> None:
     shutil.copytree(
         src,
         dst,
-        ignore=shutil.ignore_patterns(".git", "build", "dist", "*.egg-info", ".pytest_cache", "__pycache__", ".agents"),
+        ignore=shutil.ignore_patterns(".git", "build", "dist", "*.egg-info", ".pytest_cache", "__pycache__", ".agents", ".agy*", ".aws", ".codex", ".env*", "*.db*"),
     )
 
 
@@ -156,7 +157,7 @@ class TestCleanWheelPackaging(unittest.TestCase):
             clean_env["AGENT_TELEMETRY_PATH"] = os.path.join(cli_home, "telemetry", "hooks.jsonl")
             clean_env["AGY_STOP_SYNC_ADVISORY"] = "1"
 
-            # 1. Invoke all 3 hooks via `-m agy_toolkit.<hook>` from outside_cwd
+            # 1. Invoke all 4 hooks via `-m agy_toolkit.<hook>` from outside_cwd
             r_ss = subprocess.run(
                 [venv_python, "-m", "agy_toolkit.universal_session_start"],
                 input=json.dumps({"cwd": outside_cwd, "workspacePaths": [outside_cwd]}),
@@ -176,6 +177,15 @@ class TestCleanWheelPackaging(unittest.TestCase):
             self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
             self.assertEqual(json.loads(r_pre.stdout)["decision"], "allow")
 
+            post = subprocess.run(
+                [venv_python, "-I", "-m", "agy_toolkit.post_tool_use"],
+                input=json.dumps({"cwd": outside_cwd, "conversationId": "pkg-test-1",
+                                  "toolCall": {"id": "a", "name": "run_command"}, "exitCode": 0}),
+                cwd=outside_cwd, env=clean_env, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(post.stdout), {})
+            self.assertTrue(glob.glob(os.path.join(tmp, "sup_state", "*", "post_tool_events_*.jsonl")))
+            subprocess.run([os.path.join(venv_dir, "bin", "agy-eval"), "--help"],
+                           cwd=outside_cwd, env=clean_env, capture_output=True, check=True)
             tp = os.path.join(tmp, "t.jsonl")
             with open(tp, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": "ok"}) + "\n")
@@ -200,7 +210,7 @@ class TestCleanWheelPackaging(unittest.TestCase):
             self.assertTrue(os.path.exists(tel_file))
             with open(tel_file, "r", encoding="utf-8") as f:
                 hooks_seen = [json.loads(line)["hook"] for line in f if line.strip()]
-            self.assertEqual(hooks_seen, ["SessionStart", "PreToolUse", "Stop"])
+            self.assertEqual(hooks_seen, ["SessionStart", "PreToolUse", "PostToolUse", "Stop"])
 
             site_pkg_check = subprocess.run(
                 [

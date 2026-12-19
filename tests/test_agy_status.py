@@ -1,4 +1,5 @@
 """Regression tests for scripts/agy-status hook registration and telemetry detection."""
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import stat

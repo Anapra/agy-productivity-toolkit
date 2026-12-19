@@ -5,6 +5,8 @@ import re
 import time
 from typing import Any
 
+from agy_toolkit.host_events import session_key
+
 SECRET_BASENAME_PATTERNS = [
     r"^\.env(?:\..+)?$",
     r"^oauth_creds\.json$",
@@ -52,7 +54,10 @@ def load_objective_contract(contract_path: str | None) -> tuple[dict[str, Any] |
 
 def _safe_session_id(raw_id: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw_id or "").strip())
-    return cleaned[:64]
+    if cleaned != raw_id or len(cleaned) > 64:
+        import hashlib
+        return cleaned[:31] + "_" + hashlib.sha256(raw_id.encode()).hexdigest()[:32]
+    return cleaned
 
 
 def _supervisor_auth_dir(workspace_dir: str) -> str:
@@ -197,7 +202,7 @@ def resolve_or_create_session_contract(
     if not isinstance(payload, dict):
         return None, None, None
 
-    raw_sess = str(payload.get("conversationId") or payload.get("sessionId") or "").strip()
+    raw_sess = session_key(payload)
     if not raw_sess or raw_sess.lower() == "default":
         return None, None, None
     safe_sess = _safe_session_id(raw_sess)
@@ -207,7 +212,13 @@ def resolve_or_create_session_contract(
     auth_dir = _supervisor_auth_dir(workspace_dir)
     sess_contract_path = os.path.join(auth_dir, f"session_contract_{safe_sess}.json")
 
-    user_obj = _extract_trusted_user_objective(payload, workspace_dir)
+    from agy_toolkit.criteria_policy import request_intent
+    from agy_toolkit import config
+    private_dir = private_dir or config.get_private_dir()
+    if _is_in_dir(os.path.realpath(workspace_dir), os.path.realpath(private_dir)):
+        return None, None, None
+    user_obj = _unwrap_user_request_text(_extract_trusted_user_objective(payload, workspace_dir))
+    intent = request_intent(user_obj)
     now_ts = time.time()
 
     existing: dict[str, Any] | None = None
@@ -220,13 +231,22 @@ def resolve_or_create_session_contract(
             if exp is None or exp > now_ts:
                 existing = loaded
 
+    if (intent in {"review", "advisory", "research"} and not _NEW_TASK_PREFIX_RE.match(user_obj)
+            or re.fullmatch(r"(?:hi|hello|thanks|thank you|good morning|bye)[!. ]*",user_obj,re.I)):
+        return None, None, None
     if existing is not None:
-        if not _is_explicit_new_task(user_obj, existing):
+        separate_request = (intent in {"implementation","troubleshooting"} and
+                            re.match(r"^(?:fix|implement|diagnose|debug|refactor|create|build)\s+",user_obj,re.I)
+                            and user_obj != existing.get("original_requirements"))
+        if not separate_request and not _is_explicit_new_task(user_obj, existing):
             return existing, None, sess_contract_path
 
     if not create:
-        return (existing, None, sess_contract_path) if existing is not None else (None, None, None)
+        return None, None, None
 
+    if intent == "conversation" and not any(pattern.match(user_obj) for pattern in (
+            _NEW_TASK_H1_RE, _NEW_TASK_PREFIX_RE, _NEW_TASK_SLASH_RE)):
+        return None, None, None
     if not user_obj:
         return None, None, None
 
@@ -248,6 +268,9 @@ def resolve_or_create_session_contract(
         "objective_id": obj_id,
         "objective_summary": user_obj[:200],
         "original_requirements": user_obj,
+        "request_intent": intent,
+        "explicit_constraints": [line.strip() for line in user_obj.splitlines()
+                                 if re.search(r"\b(?:must|never|only|without|preserve|avoid|do not|don.t)\b", line, re.I)],
         "task_type": derived["task_type"],
         "requirement_provenance": derived["requirement_provenance"],
         "criteria_readiness": derived["readiness"],
@@ -270,6 +293,12 @@ def resolve_or_create_session_contract(
 
         os.makedirs(auth_dir, exist_ok=True)
         with file_lock(sess_contract_path):
+            if os.path.isfile(sess_contract_path):
+                current, _ = load_objective_contract(sess_contract_path)
+                if current and int(current.get("task_seq") or 1) > prev_seq:
+                    if current.get("original_requirements") == user_obj:
+                        return current, None, sess_contract_path
+                    return None, "Concurrent objective change", sess_contract_path
             fd, tmp_path = tempfile.mkstemp(prefix=".sc_", dir=auth_dir, text=True)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -282,14 +311,14 @@ def resolve_or_create_session_contract(
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)
                 raise
-    except Exception:
-        return None, None, None
+    except OSError:
+        return None, "Unable to persist objective", sess_contract_path
 
     if sync_store:
         try:
             sync_contract_to_outcome_store(contract, workspace_dir=ws_target, session_id=raw_sess)
         except Exception:
-            pass
+            return None, "Objective store unavailable", sess_contract_path
 
     return contract, None, sess_contract_path
 

@@ -1,6 +1,7 @@
 """Stage 7 Substage E tests: Local env classification, bounded external discovery, and PreToolUse safety."""
 from __future__ import annotations
 
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import io
 import json
 import os
@@ -81,7 +82,7 @@ class TestStage7SubstageE(unittest.TestCase):
         def _cap_emit(hook: str, data: dict, **_kwargs) -> None:
             captured_tel.update(data)
 
-        env_ov = {} if sync_env else {"AGY_STOP_SYNC_ADVISORY": "0"}
+        env_ov = {} if sync_env else {"AGY_STOP_SYNC_ADVISORY": "0", "AGY_DISABLE_ASYNC_WORKER": "0"}
         with patch.dict(os.environ, env_ov), \
              patch("sys.stdin", io.StringIO(json.dumps(payload))), \
              patch("sys.stdin.isatty", return_value=False), \

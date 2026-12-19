@@ -1,4 +1,5 @@
 """Tests for deterministic fail-closed quota circuit breaker (`agy_toolkit.quota_guard`)."""
+import tests._isolation  # noqa: F401  (flat unittest discovery)
 import json
 import os
 import subprocess
@@ -114,13 +115,17 @@ class TestQuotaGuard(unittest.TestCase):
         snap_untouched = _snapshot([
             {"id": "gemini-5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z", "window": "5h"}
         ])
-        self.assertTrue(evaluate_quota_snapshot(snap_untouched, bucket_id="gemini-5h")["allowed"])
+        # A sentinel cannot establish eligibility. An actual report must cover both windows.
+        self.assertFalse(evaluate_quota_snapshot(snap_untouched, bucket_id="gemini-5h")["allowed"])
+        reported = _snapshot([{"id":"gemini-5h","remaining_fraction":1.0},
+                              {"id":"gemini-weekly","remaining_fraction":1.0}])
+        self.assertTrue(evaluate_quota_snapshot(reported,bucket_id="gemini-5h")["allowed"])
 
         # Fallback succeeds when num_turns == 0
         def _fake_subproc_ok(cmd, **kwargs):
             if cmd[:2] == ["agy", "usage"]:
                 return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="unknown subcommand")
-            fb_payload = dict(snap_untouched)
+            fb_payload = dict(reported)
             fb_payload["num_turns"] = 0
             return subprocess.CompletedProcess(cmd, returncode=0, stdout=json.dumps(fb_payload), stderr="")
 
@@ -131,7 +136,7 @@ class TestQuotaGuard(unittest.TestCase):
         def _fake_subproc_billed(cmd, **kwargs):
             if cmd[:2] == ["agy", "usage"]:
                 return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="unknown")
-            fb_payload = dict(snap_untouched)
+            fb_payload = dict(reported)
             fb_payload["num_turns"] = 1
             return subprocess.CompletedProcess(cmd, returncode=0, stdout=json.dumps(fb_payload), stderr="")
 

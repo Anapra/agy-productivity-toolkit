@@ -78,6 +78,9 @@ SAFE_LOG_RE = re.compile(r"^/tmp/[\w.\-]+\.log$")
 PIPE_FILTER_CMDS = {"head", "tail", "grep", "wc", "cat"}
 
 
+from agy_toolkit.host_events import session_key
+
+
 def _resolve_caller_context(payload):
     cwd = str(payload.get("cwd", "") or "").strip()
     if not cwd and payload.get("workspacePaths"):
@@ -651,6 +654,9 @@ def main():
     if os.environ.get("AGY_DISABLE_HOOKS") == "1":
         print(json.dumps({"decision": "ask"}))
         return
+    payload = {}
+    contract = None
+    rec = {}
     t0 = time.perf_counter_ns()
     decision_dict = {"decision": "ask"}
     rule_id = "invalid_payload"
@@ -707,11 +713,11 @@ def main():
             if guard_decision is not None:
                 decision_dict = guard_decision
                 rule_id = "objective_scope_allow" if guard_decision.get("decision") == "allow" else "deny_objective_scope"
-                if rule_id == "deny_objective_scope" and contract is not None:
+                if contract is not None and session_key(payload):
                     try:
                         from agy_toolkit.objective_supervisor import ObservationStore
 
-                        sess_id = str(payload.get("conversationId") or payload.get("sessionId") or "default")
+                        sess_id = (session_key(payload) or "default")
                         ObservationStore(ws_for_log).append(
                             {
                                 "workspace": os.path.realpath(ws_for_log),
@@ -720,7 +726,7 @@ def main():
                                 "step_id": payload.get("stepIdx") or int(time.time() * 1000),
                                 "ts": time.time(),
                                 "tool_name": tool_name or "unknown",
-                                "outcome": "denied",
+                                "outcome": "denied" if rule_id == "deny_objective_scope" else "scope_allowed",
                                 "reason": str(guard_decision.get("reason", ""))[:200],
                             }
                         )
@@ -744,13 +750,19 @@ def main():
                     }
                     rule_id = "deny_objective_on_ask"
 
+        if contract and contract.get("objective_id") and not contract_err and session_key(payload):
+            from agy_toolkit.host_events import call_binding
+            rec = call_binding(
+                ws_for_log, payload, contract, register=True,
+                denied=decision_dict.get("decision") == "deny",
+            )
         print(json.dumps(decision_dict))
     except Exception as exc:
         ok = False
         err = exc
-        if os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip():
+        if contract or os.environ.get("AGY_OBJECTIVE_CONTRACT", "").strip():
             rule_id = "deny_guard_exception"
-            decision_dict = {"decision": "deny", "reason": f"Objective guard error: {exc}"}
+            decision_dict = {"decision": "deny", "reason": f"Objective guard error: {type(exc).__name__}"}
         else:
             rule_id = "invalid_payload"
             decision_dict = {"decision": "ask"}
@@ -760,6 +772,9 @@ def main():
             "PreToolUse",
             {
                 "workspace": ws_for_log,
+                "_host_payload": payload,
+                **({"objective_id": contract["objective_id"]} if contract and contract.get("objective_id") else {}),
+                **{key: rec[key] for key in ("objective_id", "objective_revision") if key in rec},
                 "duration_ms": ms_since(t0),
                 "ok": ok,
                 "error": err,

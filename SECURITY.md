@@ -1,6 +1,6 @@
 # Security Architecture & Known Boundaries
 
-This toolkit runs inside agent lifecycle hooks (`SessionStart`, `PreToolUse`, `Stop`) and isolated model benchmark subprocesses. It prioritizes **fail-closed defaults** and **human-supervised governance** rather than unconstrained autonomy.
+This toolkit runs inside agent lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`) and isolated model benchmark subprocesses. It prioritizes **fail-closed defaults** and **human-supervised governance** rather than unconstrained autonomy.
 
 ---
 
@@ -37,7 +37,7 @@ Set `AGY_PRIVATE_DIR` (defaults to `<AGY_WORKSPACE_ROOT>/private-workspace`) to 
 ## 3. Secret Scrubbing & Zero-PII Telemetry
 
 - **Candidate Staging Scrubbing (`miner_core.py`):** Before writing user corrections or prior agent excerpts into `.agents/staging/candidates.jsonl`, `SECRET_INPUT_PATTERNS` rejects or redacts API keys (`sk-*`, `sk-ant-*`, `AIza*`, `ghp_*`, `apify_api_*`, JWTs, Bearer tokens, and embedded URL credentials `user:pass@host`).
-- **Telemetry Whitelist (`hook_telemetry.py`):** Emits strictly allowlisted scalar metrics (`ts`, `hook`, `workspace` basename only, `duration_ms`, `ok`, `decision`, `rule_id`, `staged_count`, `timed_out`) written with `0600` permissions and atomic size rotation (`5 MB`). Raw prompts, shell commands, transcript content, and file paths are stripped.
+- **Telemetry Whitelist (`hook_telemetry.py`):** Emits strictly allowlisted scalar metrics (`ts`, `hook`, `workspace` opaque in v2, `duration_ms`, `ok`, `decision`, `rule_id`, `staged_count`, `timed_out`) written with `0600` permissions and atomic size rotation (`10 MiB`). Raw prompts, shell commands, transcript content, and file paths are stripped.
 
 ---
 
@@ -50,3 +50,9 @@ Set `AGY_PRIVATE_DIR` (defaults to `<AGY_WORKSPACE_ROOT>/private-workspace`) to 
   - `auto_approve_command.py` governs `run_command` tool calls initiated by the agent; it does not intercept interactive commands typed directly by the user in a shell.
   - File locking relies on POSIX `fcntl.flock` (Linux/WSL2/macOS). Native Windows without WSL2 requires adapting the file-lock wrapper.
   - Pattern-based secret scrubbing is defense-in-depth; always configure `.gitignore` and OS file permissions to prevent secrets from entering tracked files.
+
+## Corrective candidate boundary
+
+Runtime v2 telemetry uses opaque, deterministic identifiers. Treat them as linkable local data. Restrict access to the CLI home and supervisor root. Never share raw traces, checkpoint files, SQLite snapshots or hook configurations. Publish only synthetic replay scorecards after the artifact audit. Session-start candidates are untrusted suggestions. Human approval is required for promotion. A host stop, an allow decision or a successful hook does not prove that a tool executed.
+
+Use the [offline deployment procedure](docs/phase-3-deployment.md) to pin the interpreter and supervisor root across every registry. Keep the prepared bundle and installed environment outside the workspace, owned by the deploying user. Quiesce writers when backing up, activating or rolling back. The release manifest must be obtained through a trusted, independently verified release channel. A locally computed checksum alone cannot establish provenance.

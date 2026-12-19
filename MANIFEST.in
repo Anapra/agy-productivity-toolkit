@@ -1,0 +1,6 @@
+include SECURITY.md CHANGELOG.md
+include tests/__init__.py tests/_isolation.py tests/conftest.py
+recursive-include evals *.json
+recursive-include docs *.md
+recursive-include scripts *.py *.sh *.sha256 agy-status
+include .github/workflows/*.yml

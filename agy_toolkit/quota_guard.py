@@ -48,6 +48,11 @@ def extract_quota_buckets(snapshot: dict[str, Any] | None) -> dict[str, dict[str
                 continue
             bid = str(b.get("id") or "").strip()
             rem = b.get("remaining_fraction")
+            if (bid in buckets_out or b.get("reporting_disabled") is True or b.get("disabled") is True or b.get("enabled") is False or b.get("reporting_enabled") is False
+                    or str(b.get("status", "")).lower() in {"disabled","unavailable","unknown"}
+                    or str(b.get("reset_time","")).startswith("1970-01-01")):
+                buckets_out[bid] = {"disabled": True}
+                continue
             if not bid or isinstance(rem, bool) or not isinstance(rem, (int, float)):
                 continue
             rem_f = float(rem)
@@ -168,23 +173,22 @@ def evaluate_quota_snapshot(
     if captured_at is not None and max_age_seconds is not None:
         try:
             age = (now_ts if now_ts is not None else time.time()) - float(captured_at)
-            if age > float(max_age_seconds) or age < -60.0:
+            if not math.isfinite(age) or age > float(max_age_seconds) or age < -60.0:
                 return {"allowed": False, "reason": "stale_quota_snapshot", "bucket_id": target_bucket, "threshold": req_threshold}
         except (TypeError, ValueError):
             return {"allowed": False, "reason": "invalid_quota_timestamp", "bucket_id": target_bucket, "threshold": req_threshold}
 
     buckets = extract_quota_buckets(snapshot)
-    check_buckets = [target_bucket]
-    if not bucket_id:
-        family = "claude" if "claude" in (model or "").lower() else "gemini"
-        weekly_b = f"{family}-weekly"
-        if weekly_b not in check_buckets and weekly_b in buckets:
-            check_buckets.append(weekly_b)
-
+    family = target_bucket.rsplit("-",1)[0]
+    if target_bucket not in BUCKET_THRESHOLDS or (model and infer_bucket_id(model).split("-")[0] != family):
+        return dict(allowed=False, reason="provider_mismatch",bucket_id=target_bucket)
+    check_buckets = [f"{family}-weekly", f"{family}-5h"]
     for b_id in check_buckets:
         b_thresh = get_bucket_threshold(b_id, thresholds)
         if b_id not in buckets:
             return {"allowed": False, "reason": f"missing_quota_bucket:{b_id}", "bucket_id": b_id, "threshold": b_thresh}
+        if buckets[b_id].get("disabled"):
+            return dict(allowed=False,reason=f"disabled_quota_bucket:{b_id}",bucket_id=b_id,threshold=b_thresh)
         rem = buckets[b_id]["remaining_fraction"]
         if rem < b_thresh:
             return {

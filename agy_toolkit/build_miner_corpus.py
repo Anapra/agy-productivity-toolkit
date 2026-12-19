@@ -39,7 +39,6 @@ from agy_toolkit.miner_core import (  # noqa: E402
     parse_workspace_uris,
     transcript_references_private_dir,
     unwrap_user_request,
-    uri_matches_workspace,
 )
 
 DEFAULT_CORPUS_PATH = os.path.expanduser("~/.gemini/antigravity-cli/eval/miner_corpus.jsonl")
@@ -143,7 +142,7 @@ def collect_stratified_corpus(
     for cid, raw_uris in db_rows:
         parsed_uris = parse_workspace_uris(raw_uris)
         tp = os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
-        if uri_matches_workspace(raw_uris, PERSONAL_DIR) or (
+        if any(os.path.commonpath([ws, os.path.realpath(PERSONAL_DIR)]) == os.path.realpath(PERSONAL_DIR) for ws in parsed_uris) or (
             not parsed_uris and transcript_references_private_dir(tp, raw_uris)
         ):
             stats["excluded_personal_convs"] += 1

@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased — Outcome Supervisor and Engineering Evaluation
+## 2.2.0rc1 — Unreleased corrective candidate
+
+- Isolate both test runners and wheel subprocesses from inherited runtime destinations.
+- Ship the evaluator and verify installed hooks with a reversible split-registry deployment rehearsal.
+- Quarantine private descendants, remove blocking startup notices and replace free-text telemetry reasons.
+- Scope tool evidence by workspace, session, objective and criteria revision. Require explicit terminal success and invalidate obsolete proof.
+- Classify request intent, retain explicit constraints and restore bounded context once per eligible revision.
+- Queue distinct Discovery triggers, deduplicate proposals and fail closed on unavailable model research or missing provider limits.
+- Keep branch, PR and tag jobs offline. A separate manual job controls live judging.
+
+### Outcome Supervisor and Engineering Evaluation
 
 - **Objective supervision:** added durable objective tracking, criteria readiness and policy evaluation, with a single authoritative outcome decision path in the live Stop lifecycle.
 - **Evidence integrity:** added invocation-bound behavioural assertions, approved criterion-specific oracles, correlated exception and side-effect evidence, complete implementation/test fingerprints, replay rejection, and fail-closed ambiguity handling.
@@ -8,7 +18,7 @@
 - **Durable engineering memory:** added evidence ledger and outcome persistence, contradiction tracking, repro-state memory, and governed promotion/review workflows.
 - **Bounded asynchronous work:** added race-safe async job execution and lifecycle integration, with environment/platform intelligence as supporting evidence.
 - **`agy_eval`:** added deterministic golden replay, trace statistics and invariants, baseline comparison, regression scorecards, calibration, and optional LLM judging. Default replay is zero-token.
-- **CI and tests:** CI installs pytest only as a test dependency because runtime-evidence tests launch pytest subprocesses. The current suite contains 407 tests and passes on Python 3.11 and 3.12.
+- **CI and tests:** CI installs pytest only as a test dependency because runtime-evidence tests launch pytest subprocesses. The earlier supervisor suite contained 407 tests and passes on Python 3.11 and 3.12.
 - **Privacy fixtures:** redaction tests use neutral synthetic identities; actual local telemetry, transcripts, runtime state, and machine-specific deployment configuration remain outside the public repository.
 
 ## v2.1.0 — 2026-12-06

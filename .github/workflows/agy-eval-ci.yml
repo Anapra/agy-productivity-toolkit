@@ -22,7 +22,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,28 +48,12 @@ jobs:
 
       - name: Job summary
         if: always()
-        run: test -f .agy-eval/scorecard.md && cat .agy-eval/scorecard.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: cat .agy-eval/scorecard.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Sticky PR comment (same-repo PRs only; fork tokens are read-only)
-        if: always() && github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const marker = '<!-- agy-eval-scorecard -->';
-            let body;
-            try { body = fs.readFileSync('.agy-eval/scorecard.md', 'utf8'); }
-            catch (e) { body = marker + '\nagy-eval produced no scorecard; see the job log.'; }
-            const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
-            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
-            const prev = comments.find(c => c.body && c.body.includes(marker));
-            if (prev) await github.rest.issues.updateComment({ owner, repo, comment_id: prev.id, body });
-            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
-
+      - name: Sanitize public report
+        run: python -m agy_eval report --artifact .agy-eval/candidate.json --public --out-dir public
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: agy-eval-ci
-          path: .agy-eval/
-          if-no-files-found: ignore
+          path: public/
+          if-no-files-found: error
